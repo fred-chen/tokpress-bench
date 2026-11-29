@@ -1,0 +1,19 @@
+# ai4090 host SGLang instance.
+
+[request]
+endpoint = "http://ai4090:30000"
+model = "Qwen3.8-27B-INT4-SGL"
+timeout = 600.0
+
+prompt_tokens = 131072
+num_requests = 1
+mode = "prefill"
+label = "ai4090"
+
+request_extra = ['{"return_cached_tokens_details": true}']
+verify_dataset = true
+capture_raw = "first"
+
+[dataset]
+path = "datasets/dataset-Qwen3.8-27B-INT4-rows128-len1000000-b8e33ef4.ids"
+offset = 0

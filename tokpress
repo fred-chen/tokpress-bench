@@ -1,0 +1,2031 @@
+#!/usr/bin/env python3
+"""tokpress -- deterministic token-id sender that records raw server replies.
+
+tokpress only does three things:
+
+  * dataset: build/inspect a fixed, content-addressed token-id dataset;
+  * send: fire N deterministic requests that all carry exactly the same
+    number of token ids (request i uses dataset row offset+i, first
+    ``prompt_tokens`` ids, rows are never cycled);
+  * archive: write one result JSON/CSV per run, including the raw reply
+    fields (usage / provider extensions / first and last SSE events).
+
+tokpress is engine-agnostic on purpose.  It never classifies cache tiers,
+never calls engine control endpoints and never knows which inference engine
+is behind the endpoint.  Cache-tier attribution, telemetry, engine control
+and cross-engine reporting live in the ``kvpress`` wrapper, which reads these
+result files or invokes ``tokpress send`` as a subprocess.
+
+Dataset contract
+----------------
+<name>-<sha8>.ids: row-major little-endian uint32 payload, followed by
+metadata JSON, a uint32 metadata length and the 8-byte footer magic
+``TOKPRESS`` (see ``tokpress dataset make``).
+
+Usage
+-----
+  ./tokpress send --dataset datasets/ds-<sha8>.ids --prompt-tokens 8192 \
+      --num-requests 128 --endpoint http://host:8002 --model Qwen3-14B \
+      --request-extra '{"some_engine_flag": true}'
+  ./tokpress dataset make --tokenizer Qwen/Qwen3-14B
+  ./tokpress dataset show datasets/ds-<sha8>.ids
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import csv
+import gzip
+import hashlib
+import json
+import logging
+import mmap
+import os
+import re
+import shutil
+import sys
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import httpx
+import numpy as np
+
+VERSION = "0.1.0"
+RESULT_SCHEMA = "tokpress.result/1"
+MAX_CONCURRENCY = 128
+DEFAULT_ENDPOINT = "http://127.0.0.1:30000"
+
+# Dataset generation constants.
+IDS_FORMAT = "tokpress.ids/1"        # single file, metadata embedded
+IDS_META_MAGIC = b"TOKPRESS"         # 8-byte footer magic
+LEGACY_IDS_FORMAT = "kvcache-bench-ids-v2"
+LEGACY_IDS_META_MAGIC = b"KVDSMETA"  # accepted by `dataset convert` only
+GENERATOR = "uniform-normal-ids-v1"
+DEFAULT_ROWS = 128
+DEFAULT_ROW_TOKENS = 1_000_000
+DEFAULT_SEED = 1234
+CHUNK_TOKENS = 1_000_000
+DATASET_ROOT = Path("datasets")
+
+LOG = logging.getLogger("tokpress")
+
+
+# ---------------------------------------------------------------------------
+# small utilities
+# ---------------------------------------------------------------------------
+def setup_logging(verbose: bool) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(level=level, format="[tokpress] %(message)s", force=True)
+    LOG.setLevel(level)
+
+
+def normalize_endpoint(endpoint: str) -> str:
+    ep = (endpoint or "").strip().rstrip("/")
+    if not ep.startswith(("http://", "https://")):
+        ep = "http://" + ep
+    if ep.endswith("/v1"):
+        ep = ep[:-3].rstrip("/")
+    return ep
+
+
+def sha256_file(path: Path) -> str:
+    return sha256_file_head(path, path.stat().st_size)
+
+
+def sha256_file_head(path: Path, nbytes: int) -> str:
+    """sha256 of the first nbytes of a file (payload-only hashing)."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        remaining = int(nbytes)
+        while remaining > 0:
+            block = f.read(min(8 * 1024 * 1024, remaining))
+            if not block:
+                break
+            digest.update(block)
+            remaining -= len(block)
+    return digest.hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def append_ids_metadata(ids_path: Path, meta: Dict[str, Any]) -> None:
+    """Append the metadata footer: [payload][json][u32 len][magic 8B]."""
+    blob = (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    with open(ids_path, "ab") as f:
+        f.write(blob)
+        f.write(len(blob).to_bytes(4, "little"))
+        f.write(IDS_META_MAGIC)
+
+
+def read_ids_metadata(ids_path: Path,
+                      accept_legacy: bool = False) -> Tuple[Dict[str, Any], int]:
+    """Read the metadata footer of a dataset file.
+
+    Returns (meta, payload_bytes); the payload is the file prefix before
+    the footer, and only the payload participates in dataset_sha256.
+    ``accept_legacy`` also accepts the pre-rename footer magic and is used
+    by ``dataset convert`` only.
+    """
+    size = ids_path.stat().st_size
+    if size < 12 + 2:
+        raise SystemExit("dataset file too small to contain metadata: %s"
+                         % ids_path)
+    with open(ids_path, "rb") as f:
+        f.seek(-12, os.SEEK_END)
+        trailer = f.read(12)
+        magic = trailer[4:12]
+        allowed = {IDS_META_MAGIC}
+        if accept_legacy:
+            allowed.add(LEGACY_IDS_META_MAGIC)
+        if magic not in allowed:
+            raise SystemExit("dataset file has no tokpress metadata footer: %s"
+                             % ids_path)
+        meta_len = int.from_bytes(trailer[0:4], "little")
+        if meta_len <= 0 or 12 + meta_len > size:
+            raise SystemExit("dataset metadata footer is corrupt: %s"
+                             % ids_path)
+        f.seek(size - 12 - meta_len)
+        blob = f.read(meta_len)
+    try:
+        meta = json.loads(blob.decode("utf-8"))
+    except Exception as exc:
+        raise SystemExit("dataset metadata is not valid JSON: %s" % exc)
+    if not isinstance(meta, dict):
+        raise SystemExit("dataset metadata must be a JSON object")
+    return meta, size - 12 - meta_len
+
+
+def load_dataset_meta(path: Path) -> Optional[Tuple[Dict[str, Any], int, Path]]:
+    """Load dataset metadata from a single-file dataset.
+
+    Returns (meta, payload_bytes, ids_path), or None if the path is not a
+    recognizable dataset.  Legacy two-file directories are not supported;
+    use ``tokpress dataset convert`` on an old file first.
+    """
+    if not path.is_file():
+        return None
+    try:
+        meta, payload = read_ids_metadata(path)
+    except SystemExit:
+        return None
+    return meta, payload, path
+
+
+def meta_matches(meta: Dict[str, Any], tokenizer: str, rows: int,
+                 row_tokens: int, seed: int) -> bool:
+    tokenizer_info = meta.get("tokenizer") or {}
+    try:
+        return (
+            int(meta.get("row_count", -1)) == int(rows)
+            and int(meta.get("row_len", -1)) == int(row_tokens)
+            and int(meta.get("seed", -1)) == int(seed)
+            and str(tokenizer_info.get("name_or_path", "")) == str(tokenizer)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def deep_merge(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
+    """Recursively merge ``extra`` into ``base`` without mutating inputs."""
+    out = dict(base)
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _positive_arg(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
+
+
+def dataset_slug(tokenizer: str) -> str:
+    """Filesystem-safe short name for a HF repo id or local path."""
+    raw = str(tokenizer).rstrip("/").replace("\\", "/").split("/")[-1]
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-._")
+    return slug or "dataset"
+
+
+def default_dataset_dir(tokenizer: str, rows: int, row_tokens: int) -> Path:
+    """Default output base name; the final file gets the sha8 suffix."""
+    return DATASET_ROOT / ("dataset-%s-rows%d-len%d"
+                           % (dataset_slug(tokenizer), rows, row_tokens))
+
+
+def final_dataset_file(base: Path, dataset_sha: str) -> Path:
+    """Final dataset path for a base name: '<base>-<sha8>.ids'.
+
+    Idempotent: a base that already ends with '-<sha8>' is kept as-is, and
+    a trailing '.ids' or '.bin' on the base is not duplicated.
+    """
+    name = base.name
+    for suffix in (".ids", ".bin"):
+        if name.endswith(suffix):
+            name = name[:-len(suffix)]
+    tail = str(dataset_sha)[-8:]
+    if not name.endswith("-" + tail):
+        name = name + "-" + tail
+    return base.with_name(name + ".ids")
+
+
+def hash_suffix_of(path: Path) -> Optional[str]:
+    """Return the 8-hex hash suffix of a name, or None."""
+    m = re.search(r"-([0-9a-f]{8})$", path.name)
+    return m.group(1) if m else None
+
+
+def find_existing_dataset(base: Path, tokenizer: str, rows: int,
+                          row_tokens: int, seed: int) -> Optional[Path]:
+    """Locate an already-generated dataset for these parameters."""
+    base_name = base.name
+    for suffix in (".ids", ".bin"):
+        if base_name.endswith(suffix):
+            base_name = base_name[:-len(suffix)]
+    parent = base.parent
+    hex8 = "[0-9a-f]" * 8
+    candidates = [parent / (base_name + ".ids"), base]
+    try:
+        candidates += sorted(
+            q for q in parent.glob(base_name + "-" + hex8 + ".ids")
+            if q.is_file())
+    except (OSError, ValueError):
+        pass
+    seen = set()
+    for cand in candidates:
+        if cand in seen or not cand.is_file():
+            continue
+        seen.add(cand)
+        loaded = load_dataset_meta(cand)
+        if loaded is None:
+            continue
+        meta, _payload, _ids = loaded
+        if not meta_matches(meta, tokenizer, rows, row_tokens, seed):
+            continue
+        sha = str(meta.get("dataset_sha256") or "")
+        if not sha:
+            continue
+        suffix = hash_suffix_of(Path(cand.name[:-4]))
+        if suffix is None or suffix == sha[-8:]:
+            return cand
+    return None
+
+
+def tokenizer_identity(tok: Any, tokenizer_arg: str,
+                       revision: Optional[str]) -> Dict[str, Any]:
+    special_ids: List[int] = []
+    for item in getattr(tok, "all_special_ids", []) or []:
+        try:
+            special_ids.append(int(item))
+        except Exception:
+            pass
+    commit = None
+    init_kwargs = getattr(tok, "init_kwargs", None) or {}
+    if isinstance(init_kwargs, dict):
+        commit = init_kwargs.get("_commit_hash")
+    return {
+        "name_or_path": tokenizer_arg,
+        "resolved_name_or_path": getattr(tok, "name_or_path", None),
+        "class": tok.__class__.__name__,
+        "revision": revision,
+        "commit_hash": commit,
+        "vocab_size": int(getattr(tok, "vocab_size", 0) or 0),
+        "len": int(len(tok)),
+        "special_ids": sorted(special_ids),
+    }
+
+
+def eligible_token_ids(tok: Any) -> np.ndarray:
+    """All non-special ids from the base tokenizer vocabulary, sorted."""
+    try:
+        vocab = tok.get_vocab()
+    except Exception as exc:
+        raise SystemExit("tokenizer.get_vocab() failed: %s" % exc)
+    raw_ids = sorted({int(v) for v in vocab.values()})
+    if not raw_ids:
+        raise SystemExit("tokenizer has an empty vocabulary")
+    base_vocab_size = int(getattr(tok, "vocab_size", 0) or 0)
+    if base_vocab_size > 0:
+        raw_ids = [i for i in raw_ids if i < base_vocab_size]
+    if not raw_ids:
+        raise SystemExit("tokenizer has an empty base vocabulary")
+    if raw_ids[-1] > np.iinfo(np.uint32).max:
+        raise SystemExit("tokenizer vocabulary does not fit in uint32")
+    special = {int(x) for x in (getattr(tok, "all_special_ids", None) or [])}
+    eligible = np.asarray([i for i in raw_ids if i not in special], dtype=np.uint32)
+    if eligible.size == 0:
+        raise SystemExit("tokenizer has no non-special token ids")
+    return eligible
+
+
+def _load_tokenizer(tokenizer: str, revision: Optional[str],
+                    local_files_only: bool, trust_remote_code: bool) -> Any:
+    try:
+        from transformers import AutoTokenizer  # type: ignore
+    except Exception as exc:
+        raise SystemExit("--tokenizer requires transformers (pip install transformers): %s"
+                         % exc)
+    try:
+        return AutoTokenizer.from_pretrained(
+            tokenizer,
+            revision=revision,
+            local_files_only=local_files_only,
+            trust_remote_code=trust_remote_code,
+        )
+    except OSError as exc:
+        offline_env = os.environ.get("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes")
+        hint = ""
+        if local_files_only or offline_env:
+            hint = (
+                "\n\n"
+                "The tokenizer is not available in the local HuggingFace cache "
+                "for this Python environment.\n"
+                "Options:\n"
+                "  1. Run once without --local-files-only (and without "
+                "HF_HUB_OFFLINE=1) so the tokenizer is downloaded and cached.\n"
+                "  2. Pre-download it with huggingface-cli and pass the local "
+                "directory to --tokenizer.\n"
+                "  3. If the cache lives elsewhere, set HF_HOME/TRANSFORMERS_CACHE "
+                "to that directory.\n"
+                "The tokenizer is only needed by 'tokpress dataset make'; "
+                "'tokpress send' never loads a tokenizer."
+            )
+        raise SystemExit("could not load tokenizer %r: %s%s"
+                         % (tokenizer, exc, hint)) from exc
+
+
+def write_dataset(output: Path, ids_path: Path, rows: int, row_tokens: int,
+                  seed: int, eligible: np.ndarray) -> List[int]:
+    # Explicit PCG64 is stable across NumPy versions for the same seed.
+    rng = np.random.Generator(np.random.PCG64(seed))
+
+    # Sampling without replacement guarantees all row prefixes are distinct
+    # at their first token.  A rejection loop avoids Generator.choice(), whose
+    # internal permutation algorithm is not part of the stable API.
+    first_list: List[int] = []
+    seen_first: set = set()
+    while len(first_list) < rows:
+        candidate = int(eligible[int(rng.integers(0, eligible.size))])
+        if candidate in seen_first:
+            continue
+        seen_first.add(candidate)
+        first_list.append(candidate)
+    if len(set(first_list)) != rows:
+        raise SystemExit("internal error: first tokens are not unique")
+
+    remaining = row_tokens - 1
+    total = 0
+    started = time.time()
+    with open(ids_path, "wb", buffering=1024 * 1024) as f:
+        for row in range(rows):
+            first = np.asarray([first_list[row]], dtype="<u4")
+            first.tofile(f)
+            total += 1
+            left = remaining
+            while left:
+                n = min(CHUNK_TOKENS, left)
+                idx = rng.integers(0, eligible.size, size=n, dtype=np.int64)
+                chunk = eligible[idx]
+                chunk.astype("<u4", copy=False).tofile(f)
+                total += n
+                left -= n
+            elapsed = time.time() - started
+            if row == 0 or (row + 1) % max(1, rows // 10) == 0 or row + 1 == rows:
+                print("  row %d/%d  (%d ids, %.1fs)"
+                      % (row + 1, rows, total, elapsed), flush=True)
+
+    expected = rows * row_tokens * 4
+    actual = ids_path.stat().st_size
+    if actual != expected:
+        raise SystemExit("ids.bin size mismatch: expected %d, got %d"
+                         % (expected, actual))
+    return first_list
+
+
+def generate_dataset(tokenizer: str, output: Path, rows: int, row_tokens: int,
+                     seed: int, revision: Optional[str],
+                     local_files_only: bool, trust_remote_code: bool) -> Path:
+    """Generate a single-file dataset; return the final .ids path.
+
+    The payload (rows x row_tokens uint32 ids) is written to a staging file
+    first, hashed (payload only), then the metadata footer is appended and
+    the file is renamed to '<output>-<sha8>.ids'.  The file name and the
+    metadata therefore never affect dataset_sha256.
+    """
+    if rows < 1:
+        raise SystemExit("--rows must be >= 1")
+    if row_tokens < 1:
+        raise SystemExit("--row-tokens must be >= 1")
+    base_name = output.name
+    for suffix in (".ids", ".bin"):
+        if base_name.endswith(suffix):
+            base_name = base_name[:-len(suffix)]
+    parent = output.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    staging = parent / ("%s.partial-%d.ids" % (base_name, os.getpid()))
+    if staging.exists():
+        staging.unlink()
+    try:
+        print("loading tokenizer %s ..." % tokenizer, flush=True)
+        tok = _load_tokenizer(tokenizer, revision, local_files_only,
+                              trust_remote_code)
+        eligible = eligible_token_ids(tok)
+        if eligible.size < rows:
+            raise SystemExit("tokenizer has %d non-special ids; cannot make "
+                             "%d unique first tokens"
+                             % (eligible.size, rows))
+
+        size = rows * row_tokens * 4
+        print("generating %d rows x %d tokens = %d ids (~%.1f MiB)"
+              % (rows, row_tokens, rows * row_tokens,
+                 size / (1024.0 * 1024.0)), flush=True)
+        first_tokens = write_dataset(staging, staging, rows, row_tokens,
+                                     seed, eligible)
+        print("hashing %s ..." % staging, flush=True)
+        dataset_sha = sha256_file(staging)
+
+        meta: Dict[str, Any] = {
+            "format": IDS_FORMAT,
+            "generator": GENERATOR,
+            "rng": "PCG64",
+            "dtype": "uint32",
+            "endianness": "little",
+            "row_count": rows,
+            "row_len": row_tokens,
+            "total_tokens": rows * row_tokens,
+            "payload_bytes": size,
+            "dataset_sha256": dataset_sha,
+            "seed": seed,
+            "first_token_ids": first_tokens,
+            "first_tokens_unique": len(set(first_tokens)) == rows,
+            "tokenizer": tokenizer_identity(tok, tokenizer, revision),
+        }
+        append_ids_metadata(staging, meta)
+
+        final = final_dataset_file(output, dataset_sha)
+        if final.exists():
+            loaded = load_dataset_meta(final)
+            if (loaded is not None
+                    and str(loaded[0].get("dataset_sha256")) == dataset_sha
+                    and meta_matches(loaded[0], tokenizer, rows, row_tokens,
+                                     seed)):
+                staging.unlink()
+                print("dataset already exists and matches: %s" % final,
+                      flush=True)
+                print("dataset: %s" % final)
+                print("sha256:   %s" % dataset_sha, flush=True)
+                return final
+            staging.unlink()
+            raise SystemExit("%s already exists and does not match; choose a "
+                             "different --output" % final)
+        staging.rename(final)
+    except BaseException:
+        if staging.exists():
+            staging.unlink()
+        raise
+
+    print("dataset: %s" % final)
+    print("sha256:   %s" % dataset_sha, flush=True)
+    return final
+
+
+def percentile(values: Sequence[float], p: float) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = (len(ordered) - 1) * max(0.0, min(1.0, p))
+    lo = int(pos)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = pos - lo
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+
+def stat_block(values: Sequence[float]) -> Dict[str, Optional[float]]:
+    if not values:
+        return {"n": 0, "mean": None, "p50": None, "p90": None,
+                "p95": None, "p99": None, "min": None, "max": None}
+    vals = [float(v) for v in values]
+    return {
+        "n": len(vals),
+        "mean": sum(vals) / len(vals),
+        "p50": percentile(vals, 0.50),
+        "p90": percentile(vals, 0.90),
+        "p95": percentile(vals, 0.95),
+        "p99": percentile(vals, 0.99),
+        "min": min(vals),
+        "max": max(vals),
+    }
+
+
+def _ms(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    return round(value * 1000.0, 3)
+
+
+def _number(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    return round(float(value), 3)
+
+
+# ---------------------------------------------------------------------------
+# config: YAML defaults + CLI overrides
+# ---------------------------------------------------------------------------
+DEFAULTS: Dict[str, Any] = {
+    "endpoint": DEFAULT_ENDPOINT,
+    "model": "",
+    "api_key": "",
+    "timeout": 600.0,
+    "insecure": False,
+    "dataset": "",
+    "dataset_offset": 0,
+    "prompt_tokens": 8192,
+    "num_requests": 1,
+    "api": "completions",
+    "decode_tokens": 1,
+    "label": "",
+    "request_extra": [],
+    "capture_raw": "first",
+    "ignore_eos": True,
+    "verify_dataset": True,
+    "dry_run": False,
+    "verbose": False,
+}
+
+CONFIG_KEYS = set(DEFAULTS.keys())
+
+# TOML config sections: [request] holds endpoint/request settings,
+# [dataset] holds which dataset to read and which rows to use.
+REQUEST_SECTION_KEYS: Dict[str, str] = {
+    "endpoint": "endpoint",
+    "model": "model",
+    "api_key": "api_key",
+    "timeout": "timeout",
+    "insecure": "insecure",
+    "prompt_tokens": "prompt_tokens",
+    "num_requests": "num_requests",
+    "decode_tokens": "decode_tokens",
+    "label": "label",
+    "request_extra": "request_extra",
+    "capture_raw": "capture_raw",
+    "ignore_eos": "ignore_eos",
+    "verify_dataset": "verify_dataset",
+    "dry_run": "dry_run",
+    "verbose": "verbose",
+}
+
+DATASET_SECTION_KEYS: Dict[str, str] = {
+    "path": "dataset",
+    "offset": "dataset_offset",
+}
+
+CONFIG_SECTION_KEYS: Dict[str, Dict[str, str]] = {
+    "request": REQUEST_SECTION_KEYS,
+    "dataset": DATASET_SECTION_KEYS,
+}
+
+
+def _config_type_error(key: str, value: Any, expected: str) -> SystemExit:
+    return SystemExit("config key %r must be %s (got %r)"
+                      % (key, expected, value))
+
+
+def _coerce_config_value(key: str, value: Any) -> Any:
+    if value is None:
+        raise SystemExit("config key %r is null; remove it or give a value" % key)
+    if key in ("insecure", "ignore_eos", "verify_dataset",
+               "dry_run", "verbose"):
+        if not isinstance(value, bool):
+            raise _config_type_error(key, value, "a boolean")
+        return value
+    if key in ("prompt_tokens", "num_requests",
+               "decode_tokens", "dataset_offset"):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise _config_type_error(key, value, "an integer")
+        return int(value)
+    if key == "timeout":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise _config_type_error(key, value, "a number")
+        return float(value)
+    if key == "capture_raw":
+        if not isinstance(value, str) or value not in ("none", "first", "all"):
+            raise _config_type_error(key, value, "'none', 'first' or 'all'")
+        return value
+    if key == "request_extra":
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list) or any(
+                not isinstance(item, str) for item in value):
+            raise _config_type_error(key, value,
+                                     "a list of JSON object strings")
+        return list(value)
+    if key in ("endpoint", "model", "api_key", "dataset", "label"):
+        if not isinstance(value, str):
+            raise _config_type_error(key, value, "a string")
+        return value
+    raise SystemExit("unknown config key %r" % key)
+
+
+def _discover_config_path(argv: Sequence[str]) -> Optional[str]:
+    found: Optional[str] = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--config":
+            if i + 1 >= len(argv):
+                raise SystemExit("--config requires a path")
+            found = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--config="):
+            found = arg.split("=", 1)[1]
+        i += 1
+    return found
+
+
+def _load_toml(path: Path) -> Dict[str, Any]:
+    try:
+        import tomllib  # Python 3.11+
+        parser = tomllib
+    except ImportError:
+        try:
+            import tomli as parser  # type: ignore
+        except ImportError:
+            raise SystemExit(
+                "TOML config requires Python 3.11+ or the 'tomli' package "
+                "(pip install tomli)"
+            )
+    try:
+        with open(path, "rb") as f:
+            return parser.load(f)
+    except Exception as exc:
+        raise SystemExit("could not read TOML config %s: %s" % (path, exc))
+
+
+def load_config_defaults(path: Optional[str]) -> Dict[str, Any]:
+    defaults = dict(DEFAULTS)
+    if not path:
+        return defaults
+
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise SystemExit("config file not found: %s" % p)
+    data = _load_toml(p)
+    if data is None:
+        return defaults
+    if not isinstance(data, dict):
+        raise SystemExit("TOML config must contain [request] and/or [dataset]")
+
+    seen: Dict[str, str] = {}
+    for raw_section, raw_entries in data.items():
+        section = str(raw_section).strip().replace("-", "_")
+        if section not in CONFIG_SECTION_KEYS:
+            raise SystemExit(
+                "unknown TOML section [%s]; expected [request] and/or [dataset]"
+                % raw_section)
+        if not isinstance(raw_entries, dict):
+            raise SystemExit("TOML section [%s] must be a table" % raw_section)
+        mapping = CONFIG_SECTION_KEYS[section]
+        for raw_key, raw_value in raw_entries.items():
+            key = str(raw_key).strip().replace("-", "_")
+            if key not in mapping:
+                raise SystemExit(
+                    "unknown key %r in [%s]; allowed keys: %s"
+                    % (raw_key, section, ", ".join(sorted(mapping))))
+            canonical = mapping[key]
+            if canonical in seen:
+                raise SystemExit(
+                    "duplicate config value %r in [%s] and [%s]"
+                    % (canonical, seen[canonical], section))
+            seen[canonical] = section
+            value = _coerce_config_value(canonical, raw_value)
+            # Empty api_key means "do not override TOKPRESS_API_KEY/OPENAI_API_KEY".
+            if canonical == "api_key" and value == "":
+                continue
+            defaults[canonical] = value
+    return defaults
+
+
+def build_parser(defaults: Dict[str, Any],
+                 config_path: Optional[str]) -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="tokpress send",
+        description="Send deterministic token-id requests to an OpenAI-style "
+                    "POST /v1/completions endpoint and archive raw replies.",
+    )
+    p.add_argument("--config", default=config_path,
+                   help="TOML config with [request] and [dataset] sections")
+    p.add_argument("--version", action="version", version=VERSION)
+
+    p.add_argument("--endpoint", default=defaults["endpoint"],
+                   help="server base URL, e.g. http://host:30000")
+    p.add_argument("--model", default=defaults["model"],
+                   help="served model name; empty = auto-detect from /v1/models")
+    p.add_argument("--api-key", default=defaults["api_key"],
+                   help="bearer token; otherwise TOKPRESS_API_KEY/OPENAI_API_KEY")
+    p.add_argument("--timeout", type=float, default=defaults["timeout"],
+                   help="request timeout in seconds")
+    p.add_argument("--insecure", action=argparse.BooleanOptionalAction,
+                   default=defaults["insecure"],
+                   help="disable TLS certificate verification")
+
+    p.add_argument("--dataset", default=defaults["dataset"],
+                   help="dataset .ids file (create it with: "
+                        "tokpress dataset make)")
+    p.add_argument("--dataset-offset", type=int, default=defaults["dataset_offset"],
+                   help="start row for this run; request i uses row offset+i")
+    p.add_argument("--prompt-tokens", type=int, default=defaults["prompt_tokens"],
+                   help="number of prompt token ids per request; must fit in a row")
+    p.add_argument("--num-requests", type=int, default=defaults["num_requests"],
+                   help="number of measured requests, all in flight at once; "
+                        "request i uses dataset row offset+i")
+    p.add_argument("--api", choices=("completions", "generate"),
+                   default=defaults["api"],
+                   help="request transport: POST /v1/completions with a "
+                        "token-id prompt (default) or POST /generate with "
+                        "input_ids (endpoints whose completions schema "
+                        "rejects token ids, e.g. the SGLang router)")
+    p.add_argument("--decode-tokens", type=int, default=defaults["decode_tokens"],
+                   help="completion tokens per request (1 = prefill-only; "
+                        "the default)")
+    p.add_argument("--label", default=defaults["label"],
+                   help="label written into JSON output")
+
+    p.add_argument("--request-extra", action="append", default=None,
+                   metavar="JSON",
+                   help="extra request-body fields as a JSON object; repeatable "
+                        "and deep-merged in order (engine-specific flags such "
+                        "belong here)")
+    p.add_argument("--capture-raw", choices=("none", "first", "all"),
+                   default=defaults["capture_raw"],
+                   help="raw reply fields to keep: 'first' keeps first/last SSE "
+                        "events plus usage/provider blocks (default); 'all' "
+                        "also writes every event to raw/<label>.jsonl.gz; "
+                        "'none' keeps no raw blocks")
+    p.add_argument("--ignore-eos", action=argparse.BooleanOptionalAction,
+                   default=defaults["ignore_eos"],
+                   help="set ignore_eos for decode requests")
+    p.add_argument("--verify-dataset", action=argparse.BooleanOptionalAction,
+                   default=defaults["verify_dataset"],
+                   help="re-hash the dataset payload against its metadata")
+    p.add_argument("--dry-run", action=argparse.BooleanOptionalAction,
+                   default=defaults["dry_run"],
+                   help="validate dataset and show the request plan; send nothing")
+    p.add_argument("--verbose", action=argparse.BooleanOptionalAction,
+                   default=defaults["verbose"],
+                   help="verbose logging")
+
+    return p
+
+
+def prepare_args(args: argparse.Namespace,
+                 config_extras: Optional[Sequence[str]] = None) -> None:
+    if not args.endpoint or not str(args.endpoint).strip():
+        raise SystemExit("--endpoint must be non-empty")
+    if not args.dataset:
+        raise SystemExit(
+            "--dataset is required: pass a dataset .ids file, or create one "
+            "first with: tokpress dataset make --tokenizer <HF id>")
+    if args.prompt_tokens < 1:
+        raise SystemExit("--prompt-tokens must be >= 1")
+    if args.num_requests < 1:
+        raise SystemExit("--num-requests must be >= 1")
+    if args.num_requests > MAX_CONCURRENCY:
+        raise SystemExit("--num-requests must be <= %d (got %d)"
+                         % (MAX_CONCURRENCY, args.num_requests))
+    if args.dataset_offset < 0:
+        raise SystemExit("--dataset-offset must be >= 0 (got %d)"
+                         % args.dataset_offset)
+    if args.timeout <= 0:
+        raise SystemExit("--timeout must be > 0")
+
+    if args.request_extra is None:
+        args.request_extra = list(config_extras or [])
+    extras = list(args.request_extra or [])
+    merged: Dict[str, Any] = {}
+    for item in extras:
+        try:
+            parsed = json.loads(item)
+        except Exception as exc:
+            raise SystemExit("--request-extra is not valid JSON: %s (%s)"
+                             % (item, exc))
+        if not isinstance(parsed, dict):
+            raise SystemExit("--request-extra must be a JSON object: %s" % item)
+        merged = deep_merge(merged, parsed)
+    args.request_extra = merged
+    if args.decode_tokens < 1:
+        raise SystemExit("--decode-tokens must be >= 1")
+
+    args.endpoint = normalize_endpoint(str(args.endpoint))
+    args.dataset = os.path.expanduser(str(args.dataset))
+    if not args.api_key:
+        args.api_key = (os.environ.get("TOKPRESS_API_KEY")
+                        or os.environ.get("OPENAI_API_KEY") or "")
+
+
+# ---------------------------------------------------------------------------
+# dataset
+# ---------------------------------------------------------------------------
+class Dataset:
+    def __init__(self, path_arg: str, prompt_tokens: int, num_requests: int,
+                 dataset_offset: int, verify: bool) -> None:
+        self.path_arg = path_arg
+        self.prompt_tokens = int(prompt_tokens)
+        self.num_requests = int(num_requests)
+        self.dataset_offset = int(dataset_offset)
+        self.verify = bool(verify)
+        self.path = Path(path_arg).expanduser()
+        if not self.path.is_file():
+            raise SystemExit(
+                "dataset must be a single .ids file (got %s); create one with "
+                "'tokpress dataset make' or convert an old file with "
+                "'tokpress dataset convert'" % self.path)
+
+        try:
+            self.meta, payload_bytes = read_ids_metadata(self.path)
+        except SystemExit as exc:
+            raise SystemExit("%s (use 'tokpress dataset show' to inspect)" % exc)
+        fmt = self.meta.get("format")
+        if fmt != IDS_FORMAT:
+            raise SystemExit("unsupported embedded dataset format %r; "
+                             "run 'tokpress dataset convert <old file>' "
+                             "if this is a pre-rename dataset" % fmt)
+
+        if self.meta.get("dtype") != "uint32":
+            raise SystemExit("dataset dtype must be uint32")
+        if self.meta.get("endianness") != "little":
+            raise SystemExit("dataset must be little-endian")
+
+        try:
+            self.row_count = int(self.meta["row_count"])
+            self.row_len = int(self.meta["row_len"])
+        except Exception:
+            raise SystemExit("dataset metadata needs integer row_count and row_len")
+        if self.row_count < 1 or self.row_len < 1:
+            raise SystemExit("dataset row_count/row_len must be >= 1")
+        if self.prompt_tokens > self.row_len:
+            raise SystemExit("--prompt-tokens (%d) exceeds dataset row_len (%d)"
+                             % (self.prompt_tokens, self.row_len))
+        if self.dataset_offset + self.num_requests > self.row_count:
+            raise SystemExit(
+                "--dataset-offset (%d) + --num-requests (%d) exceeds dataset "
+                "row_count (%d); this tool never cycles rows"
+                % (self.dataset_offset, self.num_requests, self.row_count))
+
+        expected = self.row_count * self.row_len * 4
+        if payload_bytes != expected:
+            raise SystemExit("dataset payload size mismatch: expected %d "
+                             "bytes, got %d" % (expected, payload_bytes))
+        declared = self.meta.get("payload_bytes")
+        if declared not in (None, payload_bytes):
+            raise SystemExit("metadata payload_bytes does not match the "
+                             "ids payload size")
+
+        self.payload_bytes = payload_bytes
+        self.dataset_sha = self.meta.get("dataset_sha256")
+        self.actual_dataset_sha: Optional[str] = None
+        if self.verify:
+            if not isinstance(self.dataset_sha, str) or not self.dataset_sha:
+                raise SystemExit("metadata has no dataset_sha256; cannot verify dataset")
+            LOG.info("verifying dataset sha256 ...")
+            self.actual_dataset_sha = sha256_file_head(self.path,
+                                                       self.payload_bytes)
+            if self.actual_dataset_sha != self.dataset_sha:
+                raise SystemExit("dataset sha256 mismatch: metadata=%s actual=%s"
+                                 % (self.dataset_sha, self.actual_dataset_sha))
+        else:
+            LOG.warning("dataset hash verification disabled")
+
+        self._file = open(self.path, "rb")
+        self._mmap = mmap.mmap(self._file.fileno(), self.payload_bytes,
+                               access=mmap.ACCESS_READ)
+        self._flat = np.frombuffer(self._mmap, dtype="<u4",
+                                   count=self.row_count * self.row_len)
+        firsts = [int(self._flat[(self.dataset_offset + i) * self.row_len])
+                  for i in range(self.num_requests)]
+        if len(set(firsts)) != len(firsts):
+            raise SystemExit("selected dataset rows do not have unique first tokens; "
+                             "dataset violates the distinct-row contract")
+        self.selected_first_tokens = firsts
+
+    def row_prefix(self, index: int) -> List[int]:
+        start = (self.dataset_offset + index) * self.row_len
+        return self._flat[start:start + self.prompt_tokens].tolist()
+
+    def row_prefix_sha256(self, index: int) -> str:
+        start = (self.dataset_offset + index) * self.row_len * 4
+        end = start + self.prompt_tokens * 4
+        return sha256_bytes(self._mmap[start:end])
+
+    def close(self) -> None:
+        # numpy.frombuffer() exports a pointer into the mmap; release our view
+        # before closing the mapping, otherwise mmap.close() raises BufferError.
+        try:
+            self._flat = None  # type: ignore[assignment]
+            self._mmap.close()
+        finally:
+            try:
+                self._file.close()
+            except Exception:
+                pass
+
+    def summary(self) -> Dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "layout": "single-file",
+            "format": self.meta.get("format"),
+            "row_count": self.row_count,
+            "row_len": self.row_len,
+            "dataset_offset": self.dataset_offset,
+            "dataset_rows": "%d..%d" % (
+                self.dataset_offset,
+                self.dataset_offset + self.num_requests - 1),
+            "prompt_tokens": self.prompt_tokens,
+            "num_requests": self.num_requests,
+            "dataset_sha256": self.dataset_sha,
+            "dataset_sha256_actual": self.actual_dataset_sha,
+            "verified": self.actual_dataset_sha is not None,
+            "tokenizer": self.meta.get("tokenizer"),
+            "first_token_ids": self.selected_first_tokens,
+            "metadata": self.meta,
+        }
+
+
+# ---------------------------------------------------------------------------
+# request/response data
+# ---------------------------------------------------------------------------
+@dataclass
+class Sample:
+    index: int
+    dataset_row: int
+    target_prompt_tokens: int
+    ids_sha256: str
+    status: Optional[int] = None
+    ok: bool = False
+    error: Optional[str] = None
+
+    ttft_s: Optional[float] = None
+    ttft_basis: str = ""
+    first_chunk_s: Optional[float] = None
+    first_content_s: Optional[float] = None
+    last_content_s: Optional[float] = None
+    tpot_s: Optional[float] = None
+    latency_s: Optional[float] = None
+    prompt_tokens: Optional[int] = None
+    token_exact: Optional[bool] = None
+    completion_tokens: Optional[int] = None
+    completion_tokens_estimated: bool = False
+
+    # Only the engine-neutral total from the OpenAI-style usage block.
+    # Per-tier attribution is deliberately NOT computed here.
+    cached_tokens: Optional[int] = None
+
+    # Raw reply blocks, kept verbatim: every top-level object field of each
+    # SSE event (last value wins) plus the first and last event.  Anything the
+    # server chooses to add ends up here, so a new dialect never needs a
+    # tokpress change.
+    extras: Dict[str, Any] = field(default_factory=dict)
+
+    content_events: int = 0
+    chunks: int = 0
+    saw_usage: bool = False
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "index": self.index,
+            "dataset_row": self.dataset_row,
+            "ids_sha256": self.ids_sha256,
+            "ok": self.ok,
+            "http_status": self.status,
+            "error": self.error,
+            "prompt_tokens_target": self.target_prompt_tokens,
+            "prompt_tokens_server": self.prompt_tokens,
+            "token_exact": self.token_exact,
+            "ttft_ms": _ms(self.ttft_s),
+            "ttft_basis": self.ttft_basis,
+            "first_chunk_ms": _ms(self.first_chunk_s),
+            "first_content_ms": _ms(self.first_content_s),
+            "last_content_ms": _ms(self.last_content_s),
+            "latency_ms": _ms(self.latency_s),
+            "tpot_ms": _ms(self.tpot_s),
+            "output_tokens_per_s": (
+                round(1.0 / self.tpot_s, 3)
+                if self.tpot_s and self.tpot_s > 0 else None),
+            "completion_tokens": self.completion_tokens,
+            "completion_tokens_estimated": self.completion_tokens_estimated,
+            "cached_tokens": self.cached_tokens,
+            "extras": self.extras,
+            "content_events": self.content_events,
+            "chunks": self.chunks,
+        }
+
+
+def _extract_delta_text(evt: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    if isinstance(evt.get("text"), str) and evt["text"]:
+        parts.append(evt["text"])
+    choices = evt.get("choices")
+    if isinstance(choices, list):
+        for ch in choices:
+            if not isinstance(ch, dict):
+                continue
+            if isinstance(ch.get("text"), str) and ch["text"]:
+                parts.append(ch["text"])
+            delta = ch.get("delta")
+            if isinstance(delta, dict):
+                for key in ("content", "reasoning_content", "reasoning"):
+                    value = delta.get(key)
+                    if isinstance(value, str) and value:
+                        parts.append(value)
+                    elif isinstance(value, list):
+                        for piece in value:
+                            if isinstance(piece, dict) and isinstance(piece.get("text"), str):
+                                parts.append(piece["text"])
+    return "".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+def make_payload(ids: List[int], max_tokens: int, args: argparse.Namespace,
+                 model: str) -> bytes:
+    if getattr(args, "api", "completions") == "generate":
+        sampling: Dict[str, Any] = {"max_new_tokens": max(1, int(max_tokens)),
+                                    "temperature": 0.0, "top_p": 1.0}
+        if max_tokens > 1 and args.ignore_eos:
+            sampling["ignore_eos"] = True
+        body = {"input_ids": ids, "sampling_params": sampling, "stream": True}
+        if model:
+            body["model"] = model
+        extras = getattr(args, "request_extra", None) or {}
+        if extras:
+            forbidden = [key for key in ("input_ids", "stream")
+                         if key in extras]
+            if forbidden:
+                raise SystemExit(
+                    "--request-extra must not override %s: deterministic "
+                    "requests require an explicit token-id prompt and "
+                    "streaming replies" % ", ".join(forbidden))
+            body = deep_merge(body, extras)
+        return json.dumps(body, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+    body: Dict[str, Any] = {
+        "prompt": ids,
+        "max_tokens": int(max_tokens),
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if model:
+        body["model"] = model
+    if max_tokens > 1 and args.ignore_eos:
+        body["ignore_eos"] = True
+    extras = getattr(args, "request_extra", None) or {}
+    if extras:
+        forbidden = [key for key in ("prompt", "stream") if key in extras]
+        if forbidden:
+            raise SystemExit(
+                "--request-extra must not override %s: deterministic requests "
+                "require an explicit token-id prompt and streaming replies"
+                % ", ".join(forbidden))
+        body = deep_merge(body, extras)
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+async def discover_model(client: httpx.AsyncClient, base: str,
+                         model: str) -> Tuple[str, str]:
+    """Return (served model name, source) where source is cli/auto/empty."""
+    if model:
+        return model, "cli"
+    try:
+        r = await client.get(base + "/v1/models", timeout=10.0)
+        if r.status_code == 200:
+            data = r.json()
+            items = data.get("data") if isinstance(data, dict) else None
+            if isinstance(items, list) and items and isinstance(items[0], dict):
+                candidate = str(items[0].get("id") or "")
+                if candidate:
+                    LOG.info("auto-detected model: %s", candidate)
+                    return candidate, "auto"
+    except Exception as exc:
+        LOG.debug("model discovery failed: %r", exc)
+    return "", "empty"
+
+
+async def execute_one(client: httpx.AsyncClient, url: str, raw: bytes,
+                      index: int, dataset_row: int, target: int,
+                      args: argparse.Namespace,
+                      raw_writer: Optional[Any] = None) -> Sample:
+    sample = Sample(index=index, dataset_row=dataset_row,
+                    target_prompt_tokens=target, ids_sha256="")
+    t0 = time.perf_counter()
+    last_event_abs: Optional[float] = None
+    capture = args.capture_raw
+
+    def keep_blocks(evt: Dict[str, Any]) -> None:
+        if capture == "none":
+            return
+        blocks = sample.extras.setdefault("blocks", {})
+        for key, value in evt.items():
+            if isinstance(value, dict) and value:
+                blocks[key] = value
+
+    try:
+        async with client.stream(
+            "POST", url, content=raw,
+            headers={"Content-Type": "application/json"},
+            timeout=httpx.Timeout(args.timeout, connect=min(30.0, args.timeout)),
+        ) as response:
+            sample.status = response.status_code
+            if response.status_code != 200:
+                body = await response.aread()
+                try:
+                    text = body.decode("utf-8", "replace")
+                except Exception:
+                    text = repr(body[:500])
+                sample.error = "HTTP %d: %s" % (response.status_code, text[:1000])
+                sample.latency_s = time.perf_counter() - t0
+                return sample
+
+            async for line in response.aiter_lines():
+                now_abs = time.perf_counter()
+                sample.chunks += 1
+                if sample.first_chunk_s is None:
+                    sample.first_chunk_s = now_abs - t0
+                if not line:
+                    continue
+                line = line.strip()
+                if not line or line.startswith(":"):
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str:
+                    continue
+                if data_str == "[DONE]":
+                    last_event_abs = now_abs
+                    break
+                try:
+                    evt = json.loads(data_str)
+                except Exception:
+                    continue
+                if not isinstance(evt, dict):
+                    continue
+                if raw_writer is not None:
+                    raw_writer(index, now_abs - t0, evt)
+                if "error" in evt and not evt.get("choices") and "text" not in evt:
+                    sample.error = "server error event: %s" % json.dumps(
+                        evt, ensure_ascii=False)[:1000]
+                    break
+
+                if capture != "none":
+                    if "first_event" not in sample.extras:
+                        sample.extras["first_event"] = evt
+                    sample.extras["last_event"] = evt
+                    keep_blocks(evt)
+
+                text = _extract_delta_text(evt)
+                if text:
+                    sample.content_events += 1
+                    sample.last_content_s = now_abs - t0
+                    if sample.first_content_s is None:
+                        sample.first_content_s = now_abs - t0
+
+                meta = evt.get("meta_info")
+                if isinstance(meta, dict):
+                    sample.saw_usage = True
+                    pt = meta.get("prompt_tokens")
+                    if isinstance(pt, int):
+                        sample.prompt_tokens = pt
+                    ct = meta.get("completion_tokens")
+                    if isinstance(ct, int):
+                        sample.completion_tokens = ct
+                    cached = meta.get("cached_tokens")
+                    if isinstance(cached, int):
+                        sample.cached_tokens = max(sample.cached_tokens or 0,
+                                                   cached)
+
+                usage = evt.get("usage")
+                if isinstance(usage, dict):
+                    sample.saw_usage = True
+                    pt = usage.get("prompt_tokens")
+                    if isinstance(pt, int):
+                        sample.prompt_tokens = pt
+                    ct = usage.get("completion_tokens")
+                    if isinstance(ct, int):
+                        sample.completion_tokens = ct
+                    details = usage.get("prompt_tokens_details")
+                    if isinstance(details, dict):
+                        cached = details.get("cached_tokens")
+                        if isinstance(cached, int):
+                            sample.cached_tokens = max(sample.cached_tokens or 0,
+                                                       cached)
+
+                last_event_abs = now_abs
+    except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
+        sample.error = "timeout: %r" % (exc,)
+        sample.latency_s = time.perf_counter() - t0
+        return sample
+    except Exception as exc:
+        sample.error = "%s: %s" % (type(exc).__name__, exc)
+        sample.latency_s = time.perf_counter() - t0
+        return sample
+
+    end_abs = last_event_abs if last_event_abs is not None else time.perf_counter()
+    sample.latency_s = end_abs - t0
+    first_content = sample.first_content_s
+    first_chunk = sample.first_chunk_s
+    if first_content is not None:
+        sample.ttft_s = first_content
+        sample.ttft_basis = "content"
+    elif first_chunk is not None:
+        sample.ttft_s = first_chunk
+        sample.ttft_basis = "chunk"
+    if sample.completion_tokens is None:
+        sample.completion_tokens = sample.content_events
+        sample.completion_tokens_estimated = True
+    last_content = sample.last_content_s
+    if (first_content is not None and last_content is not None
+            and sample.completion_tokens and sample.completion_tokens > 1):
+        span = max(0.0, last_content - first_content)
+        sample.tpot_s = span / (sample.completion_tokens - 1)
+    if sample.error is None and sample.content_events == 0 and not sample.completion_tokens:
+        sample.error = "stream ended without generated content"
+    if sample.prompt_tokens is None:
+        sample.error = sample.error or "server did not report prompt_tokens"
+    elif sample.prompt_tokens != target:
+        sample.error = (sample.error or "") + (
+            "prompt token mismatch: server=%d target=%d"
+            % (sample.prompt_tokens, target)
+        )
+    sample.token_exact = (sample.prompt_tokens == target
+                          if sample.prompt_tokens is not None else None)
+    sample.ok = sample.error is None
+    return sample
+
+
+def run_digest(args: argparse.Namespace, dataset: Dataset,
+               model: str) -> str:
+    """Hash of the run's determinism-relevant inputs (not paths/time)."""
+    payload = {
+        "endpoint": args.endpoint,
+        "model": model,
+        "prompt_tokens": args.prompt_tokens,
+        "num_requests": args.num_requests,
+        "api": args.api,
+        "decode_tokens": args.decode_tokens,
+        "request_extra": args.request_extra or {},
+        "dataset_sha256": dataset.dataset_sha,
+        "dataset_offset": args.dataset_offset,
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + sha256_bytes(blob.encode("utf-8"))
+
+
+async def run_async(args: argparse.Namespace, dataset: Dataset,
+                    raw_path: Optional[Path] = None) -> Dict[str, Any]:
+    headers: Dict[str, str] = {}
+    if args.api_key:
+        headers["Authorization"] = "Bearer " + args.api_key
+    limits = httpx.Limits(max_connections=max(1, args.num_requests),
+                          max_keepalive_connections=max(1, args.num_requests))
+    timeout = httpx.Timeout(args.timeout, connect=min(30.0, args.timeout))
+
+    raw_fh = None
+    raw_writer = None
+    if raw_path is not None:
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_fh = gzip.open(raw_path, "wt", encoding="utf-8")
+
+        def _write(index: int, t_ms: float, event: Dict[str, Any]) -> None:
+            raw_fh.write(json.dumps({"index": index, "t_ms": round(t_ms, 6),
+                                     "event": event},
+                                    ensure_ascii=False) + "\n")
+
+        raw_writer = _write
+
+    try:
+        async with httpx.AsyncClient(headers=headers, verify=not args.insecure,
+                                     limits=limits, timeout=timeout,
+                                     follow_redirects=False) as client:
+            model, model_source = await discover_model(client, args.endpoint,
+                                                       args.model)
+            url = args.endpoint + ("/generate" if args.api == "generate"
+                                   else "/v1/completions")
+            sem = asyncio.Semaphore(args.num_requests)
+            started = time.perf_counter()
+
+            async def one(index: int) -> Sample:
+                async with sem:
+                    sample = Sample(index=index,
+                                    dataset_row=dataset.dataset_offset + index,
+                                    target_prompt_tokens=args.prompt_tokens,
+                                    ids_sha256="")
+                    try:
+                        ids = dataset.row_prefix(index)
+                        ids_sha256 = dataset.row_prefix_sha256(index)
+                        raw = make_payload(
+                            ids, args.decode_tokens,
+                            args, model)
+                        sample = await execute_one(
+                            client, url, raw, index,
+                            dataset.dataset_offset + index,
+                            args.prompt_tokens, args,
+                            raw_writer=raw_writer)
+                        sample.ids_sha256 = ids_sha256
+                    except Exception as exc:
+                        sample.error = "%s: %s" % (type(exc).__name__, exc)
+                        sample.ok = False
+                    return sample
+
+            samples = await asyncio.gather(*(one(i) for i in range(args.num_requests)))
+            wall_s = time.perf_counter() - started
+    finally:
+        if raw_fh is not None:
+            raw_fh.close()
+
+    ok = [s for s in samples if s.ok]
+    ttft = [s.ttft_s for s in ok if s.ttft_s is not None]
+    latency = [s.latency_s for s in ok if s.latency_s is not None]
+    completion = [s.completion_tokens for s in ok if s.completion_tokens is not None]
+
+    ttft_stats = stat_block([v * 1000.0 for v in ttft])
+    latency_stats = stat_block([v * 1000.0 for v in latency])
+    # TPOT and per-request output throughput only exist for requests that
+    # decoded more than one token; prefill-only runs leave both empty.
+    tpot = [s.tpot_s for s in ok if s.tpot_s is not None]
+    out_tps = [1.0 / s.tpot_s for s in ok
+               if s.tpot_s is not None and s.tpot_s > 0]
+    tpot_stats = stat_block([v * 1000.0 for v in tpot])
+    out_tps_stats = stat_block(out_tps)
+    prompt_tokens_total = sum(
+        s.prompt_tokens for s in ok if s.prompt_tokens is not None)
+    cached_total = sum(s.cached_tokens or 0 for s in ok)
+    summary = {
+        "requests": len(samples),
+        "ok": len(ok),
+        "failed": len(samples) - len(ok),
+        "wall_s": round(wall_s, 6),
+        "rps": round(len(ok) / wall_s, 3) if wall_s > 0 else None,
+        "prompt_tokens_total": prompt_tokens_total,
+        "cached_tokens_total": (
+            None if all(s.cached_tokens is None for s in samples)
+            else cached_total),
+        "prefill_compute_tokens": (
+            None if all(s.cached_tokens is None for s in samples)
+            else max(0, prompt_tokens_total - cached_total)),
+        "cache_hit_token_rate": (
+            round(cached_total / prompt_tokens_total, 6)
+            if prompt_tokens_total and any(s.cached_tokens is not None
+                                           for s in samples) else None),
+        "prompt_tokens_per_s": round(len(ok) * args.prompt_tokens / wall_s, 3)
+        if wall_s > 0 else None,
+        "prefill_tokens_per_s": round(prompt_tokens_total / wall_s, 3)
+        if wall_s > 0 else None,
+        "decode_tokens_total": sum(completion),
+        "completion_tokens_per_s": round(sum(completion) / wall_s, 3)
+        if wall_s > 0 else None,
+        "ttft_ms": {k: _number(v) for k, v in ttft_stats.items()},
+        "latency_ms": {k: _number(v) for k, v in latency_stats.items()},
+        "tpot_ms": {k: _number(v) for k, v in tpot_stats.items()},
+        "output_tokens_per_s": {k: _number(v) for k, v in out_tps_stats.items()},
+        "prompt_tokens_exact_all_ok": all(s.token_exact is True for s in ok),
+        "prompt_tokens_mismatch": sum(
+            1 for s in samples if s.token_exact is False),
+        "cached_tokens_total": (
+            None if all(s.cached_tokens is None for s in samples)
+            else sum(s.cached_tokens or 0 for s in samples)),
+        "capture_raw": args.capture_raw,
+    }
+    config = {k: v for k, v in vars(args).items()
+              if k not in ("api_key", "config", "raw_path", "stamp")}
+    return {
+        "schema": RESULT_SCHEMA,
+        "version": VERSION,
+        "run": {
+            "label": args.label,
+            "started_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                            time.gmtime()),
+            "endpoint": args.endpoint,
+            "model": model,
+            "model_source": model_source,
+            "config_digest": run_digest(args, dataset, model),
+        },
+        "config": config,
+        "server": {
+            "endpoint": args.endpoint,
+            "model": model,
+            "model_source": model_source,
+        },
+        "dataset": dataset.summary(),
+        "summary": summary,
+        "samples": [s.to_json() for s in samples],
+    }
+
+
+# ---------------------------------------------------------------------------
+# outputs
+# ---------------------------------------------------------------------------
+def timestamped_output_path(path: str, stamp: str) -> Path:
+    """Insert a local timestamp before the suffix, avoiding overwrites."""
+    p = Path(path).expanduser()
+    suffix = p.suffix
+    stem = p.name[:-len(suffix)] if suffix else p.name
+    candidate = p.with_name("%s-%s%s" % (stem, stamp, suffix))
+    counter = 2
+    while candidate.exists():
+        candidate = p.with_name("%s-%s-%d%s" % (stem, stamp, counter, suffix))
+        counter += 1
+    return candidate
+
+
+def write_json(path: str, result: Dict[str, Any]) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                 encoding="utf-8")
+    LOG.info("wrote JSON: %s", p)
+
+
+def write_csv(path: str, samples: Sequence[Dict[str, Any]]) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    columns = ["index", "dataset_row", "ids_sha256", "http_status", "ok", "error",
+               "prompt_tokens_target", "prompt_tokens_server", "token_exact",
+               "ttft_ms", "ttft_basis", "first_chunk_ms", "first_content_ms",
+               "last_content_ms", "latency_ms", "tpot_ms", "completion_tokens",
+               "completion_tokens_estimated", "cached_tokens",
+               "content_events", "chunks"]
+    with open(p, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
+        writer.writeheader()
+        for row in samples:
+            writer.writerow({k: row.get(k) for k in columns})
+    LOG.info("wrote CSV: %s", p)
+
+
+def print_summary(result: Dict[str, Any]) -> None:
+    s = result["summary"]
+    print("dataset: %s" % result["dataset"]["path"])
+    print("model:   %s" % (result["server"].get("model") or "<unspecified>"))
+    print("requests: %d ok / %d failed | wall %.3fs"
+          % (s["ok"], s["failed"], s["wall_s"]))
+    if s["ttft_ms"]["n"]:
+        print("TTFT ms: mean=%s p50=%s p95=%s p99=%s"
+              % (s["ttft_ms"]["mean"], s["ttft_ms"]["p50"],
+                 s["ttft_ms"]["p95"], s["ttft_ms"]["p99"]))
+    print("cached tokens (server-reported total): %s"
+          % s.get("cached_tokens_total", 0))
+    if s["prompt_tokens_mismatch"]:
+        print("WARNING: %d request(s) reported a prompt-token mismatch"
+              % s["prompt_tokens_mismatch"])
+    if s["failed"]:
+        bad = [x for x in result["samples"] if not x["ok"]][:5]
+        for x in bad:
+            print("  request %d failed: %s" % (x["index"], x["error"]))
+
+
+# ---------------------------------------------------------------------------
+# Markdown report (printed to stdout, ready to paste into a .md file)
+# ---------------------------------------------------------------------------
+def _md_escape(value: Any) -> str:
+    if value is None:
+        return "-"
+    text = str(value)
+    return (text.replace("|", "\\|")
+                .replace("\r", " ")
+                .replace("\n", "<br>"))
+
+
+def _display_width(text: str) -> int:
+    """Approximate terminal display width, including CJK wide characters."""
+    width = 0
+    for char in text:
+        if unicodedata.combining(char):
+            continue
+        if char in ("\t",):
+            width += 4
+        elif char in ("\x00", "\x01", "\x02", "\x03", "\x04", "\x05", "\x06"):
+            continue
+        else:
+            width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return width
+
+
+def _pad_cell(text: str, width: int) -> str:
+    return text + " " * max(0, width - _display_width(text))
+
+
+def _md_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
+    """Return a Markdown table whose source is column-aligned on a terminal.
+
+    Markdown rendering does not depend on the spaces, but padding the source
+    makes the output easier to inspect and copy from a terminal.  Widths are
+    measured in display columns, not Python characters, so CJK labels do not
+    shift the table.
+    """
+    escaped_headers = [_md_escape(h) for h in headers]
+    escaped_rows = [[_md_escape(value) for value in row] for row in rows]
+    widths = []
+    for column in range(len(escaped_headers)):
+        candidates = [_display_width(escaped_headers[column])]
+        for row in escaped_rows:
+            if column < len(row):
+                candidates.append(_display_width(row[column]))
+        widths.append(max(3, max(candidates)))
+
+    out = [
+        "| " + " | ".join(_pad_cell(h, widths[i])
+                          for i, h in enumerate(escaped_headers)) + " |",
+        "| " + " | ".join("-" * widths[i] for i in range(len(widths))) + " |",
+    ]
+    for row in escaped_rows:
+        cells = [row[i] if i < len(row) else "" for i in range(len(widths))]
+        out.append("| " + " | ".join(_pad_cell(cell, widths[i])
+                                    for i, cell in enumerate(cells)) + " |")
+    return "\n".join(out)
+
+
+def _md_number(value: Any, digits: int = 3) -> str:
+    if value is None or value == "":
+        return "-"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return ("%." + str(digits) + "f") % value
+    return str(value)
+
+
+def _md_short(text: Any, limit: int = 140) -> str:
+    if text is None:
+        return "-"
+    value = str(text)
+    if len(value) > limit:
+        return value[:limit] + "..."
+    return value
+
+
+def _md_sha(text: Any) -> str:
+    if not text:
+        return "-"
+    value = str(text)
+    return value[:16] + "..." if len(value) > 16 else value
+
+
+def _md_percentile(values: Sequence[float], q: float) -> Optional[float]:
+    return percentile(values, q)
+
+
+def print_markdown_report(result: Dict[str, Any]) -> None:
+    """Print a self-contained Markdown report suitable for copy/paste."""
+    s = result.get("summary") or {}
+    run = result.get("run") or {}
+    config = result.get("config") or {}
+    dataset = result.get("dataset") or {}
+    server = result.get("server") or {}
+    samples = result.get("samples") or []
+
+    print()
+    print("### tokpress run report")
+    print()
+    print("#### Run")
+    print()
+    dataset_hash = dataset.get("dataset_sha256_actual") or dataset.get("dataset_sha256")
+    extras_preview = json.dumps(config.get("request_extra") or {},
+                                ensure_ascii=False, sort_keys=True)
+    info_rows = [
+        ["schema", result.get("schema") or "-"],
+        ["label", run.get("label") or "-"],
+        ["started (UTC)", run.get("started_at_utc") or "-"],
+        ["endpoint", server.get("endpoint") or "-"],
+        ["model", "%s (%s)" % (server.get("model") or "-",
+                               server.get("model_source") or "-")],
+        ["config digest", run.get("config_digest") or "-"],
+        ["dataset", dataset.get("path") or "-"],
+        ["dataset sha256", dataset_hash or "-"],
+        ["dataset verified", "true" if dataset.get("verified") else "false"],
+        ["rows x row_len", "%s x %s" % (dataset.get("row_count", "-"),
+                                       dataset.get("row_len", "-"))],
+        ["dataset rows", dataset.get("dataset_rows") or "-"],
+        ["prompt tokens / request", config.get("prompt_tokens", "-")],
+        ["requests", config.get("num_requests", "-")],
+        ["request extras", extras_preview if extras_preview else "-"],
+        ["raw capture", s.get("capture_raw") or "-"],
+        ["wall", "%s s" % _md_number(s.get("wall_s"))],
+        ["ok / failed", "%s / %s" % (s.get("ok", "-"), s.get("failed", "-"))],
+        ["RPS", _md_number(s.get("rps"))],
+        ["prompt tok/s", _md_number(s.get("prompt_tokens_per_s"))],
+        ["output tok/s", _md_number(s.get("completion_tokens_per_s"))],
+        ["cached tokens (server total)", s.get("cached_tokens_total", "-")],
+        ["prompt tokens exact", _md_number(s.get("prompt_tokens_exact_all_ok"))],
+        ["prompt token mismatches", s.get("prompt_tokens_mismatch", "-")],
+    ]
+    print(_md_table(("item", "value"), info_rows))
+    print()
+
+    print("#### TTFT / latency")
+    print()
+    stat_headers = ["metric", "n", "mean", "p50", "p90", "p95", "p99", "min", "max"]
+    stat_rows: List[List[Any]] = []
+    for label, key in (("TTFT (ms)", "ttft_ms"), ("Latency (ms)", "latency_ms")):
+        block = s.get(key) or {}
+        stat_rows.append([
+            label, block.get("n", 0),
+            _md_number(block.get("mean")), _md_number(block.get("p50")),
+            _md_number(block.get("p90")), _md_number(block.get("p95")),
+            _md_number(block.get("p99")), _md_number(block.get("min")),
+            _md_number(block.get("max")),
+        ])
+    print(_md_table(stat_headers, stat_rows))
+    print()
+
+    keys: Dict[str, int] = {}
+    for row in samples:
+        for key in (row.get("extras") or {}):
+            keys[key] = keys.get(key, 0) + 1
+    if keys:
+        print("#### Raw reply blocks")
+        print()
+        print(_md_table(("block", "requests with block"),
+                        [[key, keys[key]] for key in sorted(keys)]))
+        print()
+
+    print("#### Per-request")
+    print()
+    sample_rows: List[List[Any]] = []
+    for row in samples:
+        target = row.get("prompt_tokens_target")
+        served = row.get("prompt_tokens_server")
+        prompt = "%s / %s" % (target if target is not None else "-",
+                              served if served is not None else "-")
+        sample_rows.append([
+            row.get("index", "-"),
+            row.get("dataset_row", "-"),
+            "ok" if row.get("ok") else "FAILED",
+            row.get("http_status", "-"),
+            prompt,
+            _md_number(row.get("ttft_ms")),
+            row.get("ttft_basis") or "-",
+            _md_number(row.get("first_chunk_ms")),
+            _md_number(row.get("latency_ms")),
+            row.get("completion_tokens") if row.get("completion_tokens") is not None else "-",
+            ("-" if row.get("cached_tokens") is None
+             else row.get("cached_tokens")),
+            _md_sha(row.get("ids_sha256")),
+            _md_short(row.get("error")),
+        ])
+    print(_md_table(
+        ("#", "row", "status", "http", "prompt (target/server)", "TTFT ms",
+         "basis", "first chunk ms", "latency ms", "completion",
+         "cached", "ids sha256", "error"),
+        sample_rows,
+    ))
+    print()
+
+    outputs = result.get("outputs") or {}
+    if outputs:
+        print("#### Outputs")
+        print()
+        for kind in ("json", "csv", "raw"):
+            if outputs.get(kind):
+                print("- %s: `%s`" % (kind.upper(), outputs[kind]))
+        print()
+
+
+def print_dry_run(args: argparse.Namespace, dataset: Dataset) -> None:
+    print("dry-run: no requests will be sent")
+    print("dataset: %s" % dataset.path)
+    print("rows: %d row_len: %d" % (dataset.row_count, dataset.row_len))
+    print("dataset_offset: %d (rows %d..%d)"
+          % (dataset.dataset_offset,
+             dataset.dataset_offset,
+             dataset.dataset_offset + args.num_requests - 1))
+    print("prompt_tokens: %d num_requests: %d (all in flight)"
+          % (args.prompt_tokens, args.num_requests))
+    print("decode_tokens: %s" % args.decode_tokens)
+    tokenizer = (dataset.meta or {}).get("tokenizer") or {}
+    print("dataset tokenizer: %s%s"
+          % (tokenizer.get("name_or_path") or "<none>",
+             (" (" + tokenizer.get("class") + ")") if tokenizer.get("class") else ""))
+    print("first token ids: %s" % dataset.selected_first_tokens)
+    extras = args.request_extra or {}
+    print("request extras: %s" % (json.dumps(extras, ensure_ascii=False,
+                                             sort_keys=True) if extras else "-"))
+    print("capture raw: %s" % args.capture_raw)
+    if args.verbose:
+        for i in range(args.num_requests):
+            print("  request %d -> row %d ids_sha256=%s"
+                  % (i, dataset.dataset_offset + i, dataset.row_prefix_sha256(i)))
+
+
+def send_main(argv: Optional[Sequence[str]] = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    config_path = _discover_config_path(argv)
+    defaults = load_config_defaults(config_path)
+    parser = build_parser(defaults, config_path)
+    args = parser.parse_args(argv)
+    setup_logging(bool(args.verbose))
+    prepare_args(args, defaults.get("request_extra"))
+
+    dataset = Dataset(args.dataset, args.prompt_tokens,
+                      args.num_requests, args.dataset_offset,
+                      args.verify_dataset)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    base = "tokpress" if not args.label else "tokpress-%s" % dataset_slug(args.label)
+    runs_dir = Path("runs")
+    json_path = timestamped_output_path(str(runs_dir / ("%s.json" % base)),
+                                        stamp)
+    csv_path = timestamped_output_path(str(runs_dir / ("%s.csv" % base)),
+                                       stamp)
+    raw_final: Optional[Path] = None
+    raw_tmp: Optional[Path] = None
+    if args.capture_raw == "all":
+        raw_final = json_path.with_name(json_path.name[:-5] + "-events.jsonl.gz")
+        raw_tmp = raw_final.with_name(raw_final.name + ".partial")
+        if raw_tmp.exists():
+            raw_tmp.unlink()
+    try:
+        if args.dry_run:
+            print_dry_run(args, dataset)
+            return 0
+        result = asyncio.run(run_async(args, dataset, raw_path=raw_tmp))
+    finally:
+        dataset.close()
+
+    if raw_tmp is not None and raw_tmp.exists():
+        raw_tmp.replace(raw_final)  # type: ignore[arg-type]
+
+    outputs: Dict[str, str] = {"json": str(json_path), "csv": str(csv_path)}
+    if raw_final is not None:
+        outputs["raw"] = str(raw_final)
+    result["outputs"] = outputs
+    write_json(str(json_path), result)
+    write_csv(str(csv_path), result["samples"])
+    print_summary(result)
+    print_markdown_report(result)
+    return 0 if result["summary"]["failed"] == 0 else 1
+
+
+def build_dataset_make_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="tokpress dataset make",
+        description="Generate a deterministic uint32 token-id dataset.",
+    )
+    p.add_argument("--tokenizer", required=True,
+                   help="HF tokenizer id or local tokenizer directory")
+    p.add_argument("--output", "-o", default=None,
+                   help="base output name; the final file gets the last "
+                        "8 hex chars of the dataset sha256 appended "
+                        "('-<sha8>.ids'), e.g. ds-1a2b3c4d.ids")
+    p.add_argument("--rows", type=_positive_arg, default=DEFAULT_ROWS,
+                   help="number of rows (default: %d)" % DEFAULT_ROWS)
+    p.add_argument("--row-tokens", type=_positive_arg,
+                   default=DEFAULT_ROW_TOKENS,
+                   help="token ids per row (default: %d)" % DEFAULT_ROW_TOKENS)
+    p.add_argument("--seed", type=int, default=DEFAULT_SEED,
+                   help="deterministic dataset seed (default: %d)" % DEFAULT_SEED)
+    p.add_argument("--revision", default=None,
+                   help="tokenizer revision; pin it for cross-machine reproducibility")
+    p.add_argument("--local-files-only", action="store_true",
+                   help="only use an already-downloaded tokenizer in the local HF cache")
+    p.add_argument("--trust-remote-code", action="store_true",
+                   help="allow custom tokenizer code")
+    return p
+
+
+def dataset_make_main(argv: Sequence[str]) -> int:
+    args = build_dataset_make_parser().parse_args(list(argv))
+    if args.seed < 0:
+        raise SystemExit("--seed must be >= 0")
+    output = (Path(args.output).expanduser() if args.output else
+              default_dataset_dir(args.tokenizer, args.rows, args.row_tokens))
+    existing = find_existing_dataset(output, args.tokenizer, args.rows,
+                                     args.row_tokens, args.seed)
+    if existing is not None:
+        print("dataset already exists and matches: %s" % existing)
+        print("output file: %s" % existing)
+        return 0
+    final = generate_dataset(
+        tokenizer=args.tokenizer,
+        output=output,
+        rows=args.rows,
+        row_tokens=args.row_tokens,
+        seed=args.seed,
+        revision=args.revision,
+        local_files_only=args.local_files_only,
+        trust_remote_code=args.trust_remote_code,
+    )
+    print("output file: %s" % final)
+    return 0
+
+
+def build_dataset_convert_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="tokpress dataset convert",
+        description="Rewrite a pre-rename dataset file with the TOKPRESS "
+                    "metadata footer; the payload and its sha256 are kept.",
+    )
+    p.add_argument("path", help="old dataset file (.bin or .ids)")
+    p.add_argument("--output", "-o", default=None,
+                   help="base output name; default keeps the old base name")
+    return p
+
+
+def dataset_convert_main(argv: Sequence[str]) -> int:
+    args = build_dataset_convert_parser().parse_args(list(argv))
+    src = Path(args.path).expanduser()
+    if not src.is_file():
+        raise SystemExit("dataset file not found: %s" % src)
+    try:
+        meta, payload_bytes = read_ids_metadata(src, accept_legacy=True)
+    except SystemExit as exc:
+        raise SystemExit("%s (dataset convert only accepts a single-file "
+                         "dataset with a metadata footer)" % exc)
+    sha = str(meta.get("dataset_sha256") or "")
+    if not sha:
+        raise SystemExit("dataset metadata has no dataset_sha256: %s" % src)
+    actual = sha256_file_head(src, payload_bytes)
+    if actual != sha:
+        raise SystemExit("dataset sha256 mismatch, refusing to convert: "
+                         "metadata=%s actual=%s" % (sha, actual))
+
+    base = (Path(args.output).expanduser() if args.output
+            else src.with_name(src.name))
+    final = final_dataset_file(base, sha)
+    if final.exists():
+        loaded = load_dataset_meta(final)
+        if loaded is not None and str(loaded[0].get("dataset_sha256")) == sha:
+            print("dataset already converted: %s" % final)
+            return 0
+        raise SystemExit("%s exists and does not match; pass a different "
+                         "--output" % final)
+
+    meta = dict(meta)
+    meta["format"] = IDS_FORMAT
+    staging = final.with_name(final.name + ".partial")
+    if staging.exists():
+        staging.unlink()
+    try:
+        with open(src, "rb") as fin, open(staging, "wb") as fout:
+            left = payload_bytes
+            while left:
+                chunk = fin.read(min(8 * 1024 * 1024, left))
+                if not chunk:
+                    raise SystemExit("unexpected EOF while copying payload")
+                fout.write(chunk)
+                left -= len(chunk)
+        append_ids_metadata(staging, meta)
+        staging.replace(final)
+    except BaseException:
+        if staging.exists():
+            staging.unlink()
+        raise
+    print("converted: %s" % src)
+    print("dataset:   %s" % final)
+    print("sha256:    %s (payload unchanged)" % sha)
+    return 0
+
+
+TOP_HELP = """usage: tokpress <command> [options]
+
+Commands:
+  send        send deterministic token-id requests and archive raw replies
+  dataset     dataset operations
+              make      generate a single-file .ids dataset
+              show      print the metadata embedded in a dataset file
+              convert   rewrite a pre-rename dataset file with the new footer
+
+Examples:
+  ./tokpress send --config config.example.toml
+  ./tokpress send --dataset datasets/ds-<sha8>.ids --prompt-tokens 8192 --num-requests 8 --endpoint http://host:8002 --model Qwen3-14B
+  ./tokpress dataset make --tokenizer Qwen/Qwen3-14B
+"""
+
+
+
+
+def build_dataset_show_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="tokpress dataset show",
+        description="Print the metadata embedded in a dataset file.",
+    )
+    p.add_argument("path",
+                   help="dataset .ids file")
+    p.add_argument("--json", action="store_true",
+                   help="print the raw metadata JSON")
+    p.add_argument("--verify", action="store_true",
+                   help="re-hash the payload and compare with the metadata")
+    return p
+
+
+def dataset_show_main(argv: Sequence[str]) -> int:
+    args = build_dataset_show_parser().parse_args(list(argv))
+    path = Path(args.path).expanduser()
+    loaded = load_dataset_meta(path)
+    if loaded is None:
+        raise SystemExit("not a tokpress dataset (need a .ids file with a "
+                         "TOKPRESS metadata footer): %s" % path)
+    meta, payload_bytes, ids_path = loaded
+    layout = "single-file"
+    if args.json:
+        print(json.dumps(meta, ensure_ascii=False, indent=2))
+    else:
+        size_mib = payload_bytes / (1024.0 * 1024.0)
+        print("dataset:   %s" % ids_path)
+        print("layout:    %s" % layout)
+        print("format:    %s" % meta.get("format"))
+        print("rows:      %d x %d tokens (%.1f MiB payload + metadata)"
+              % (int(meta.get("row_count", 0)), int(meta.get("row_len", 0)),
+                 size_mib))
+        print("dtype:     %s %s-endian" % (meta.get("dtype"),
+                                           meta.get("endianness")))
+        print("seed:      %s" % meta.get("seed"))
+        sha = str(meta.get("dataset_sha256") or "")
+        print("sha256:    %s" % sha)
+        if sha:
+            print("sha tail:  %s" % sha[-8:])
+        tok = meta.get("tokenizer") or {}
+        print("tokenizer: %s (%s)" % (tok.get("name_or_path"),
+                                     tok.get("class")))
+        for key in ("resolved_name_or_path", "revision", "commit_hash",
+                    "vocab_size", "len"):
+            if tok.get(key) not in (None, ""):
+                print("  %s: %s" % (key, tok.get(key)))
+        firsts = meta.get("first_token_ids") or []
+        preview = ", ".join(str(x) for x in firsts[:8])
+        more = " ..." if len(firsts) > 8 else ""
+        print("first tokens unique: %s (%d rows)"
+              % (meta.get("first_tokens_unique"), len(firsts)))
+        print("first_token_ids: [%s%s]" % (preview, more))
+    if args.verify:
+        print("verifying payload sha256 ...")
+        actual = sha256_file_head(ids_path, payload_bytes)
+        expected = str(meta.get("dataset_sha256") or "")
+        if actual != expected:
+            print("sha256 MISMATCH: metadata=%s actual=%s"
+                  % (expected, actual))
+            return 1
+        print("sha256 ok: %s" % actual)
+    return 0
+
+
+def dataset_main(argv: Sequence[str]) -> int:
+    argv = list(argv)
+    if not argv or argv[0] in ("-h", "--help"):
+        print("usage: tokpress dataset <command> [options]")
+        print("commands:")
+        print("  make     generate a single-file dataset (payload + metadata)")
+        print("  show     print the metadata embedded in a dataset file")
+        print("  convert  rewrite a pre-rename dataset file with the new footer")
+        return 0
+    command = argv[0]
+    rest = argv[1:]
+    if command == "make":
+        return dataset_make_main(rest)
+    if command == "show":
+        return dataset_show_main(rest)
+    if command == "convert":
+        return dataset_convert_main(rest)
+    raise SystemExit("unknown dataset command %r; use "
+                     "'dataset make|show|convert'" % command)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    argv = list(argv)
+    if not argv or argv[0] in ("-h", "--help"):
+        print(TOP_HELP)
+        return 0
+    if argv[0] in ("--version", "-V"):
+        print("tokpress %s" % VERSION)
+        return 0
+    command = argv[0]
+    rest = argv[1:]
+    if command == "send":
+        return send_main(rest)
+    if command == "dataset":
+        return dataset_main(rest)
+    raise SystemExit("unknown command %r; use 'send' or 'dataset'" % command)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        raise SystemExit(130)

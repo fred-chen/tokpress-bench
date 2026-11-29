@@ -1,0 +1,21 @@
+# SGLang host (a100).  Update endpoint / model / dataset path for the host.
+
+[request]
+endpoint = "http://192.0.2.10:8002"
+model = "Qwen3-14B"
+timeout = 600.0
+
+prompt_tokens = 8192
+num_requests = 1
+mode = "prefill"
+label = "a100"
+
+request_extra = ['{"return_cached_tokens_details": true}']
+verify_dataset = true
+capture_raw = "first"
+
+[dataset]
+# regenerate for this model with:
+#   ./tokpress dataset make --tokenizer Qwen/Qwen3-14B
+path = "datasets/dataset-Qwen3-14B-rows128-len1000000-6a89afd6.ids"
+offset = 0

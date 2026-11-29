@@ -1,0 +1,143 @@
+# tokpress
+
+确定性 token-id 发送器 + 原始回执归档。它是整个工具链的**核心**：只负责把固定的
+token id 精确打给一个 OpenAI 兼容的 `/v1/completions` 端点，并把服务端回来的东西
+原样存下来。
+
+tokpress **不知道**引擎是 SGLang 还是 vLLM，不做缓存分层判断，不调用任何引擎控制
+接口。引擎探测、层级归属、telemetry、跨引擎报告在 `kvpress`（见
+[README_kvpress.md](README_kvpress.md)）。
+
+## 快速开始
+
+```bash
+# 1) 生成固定数据集（内容寻址，同名即同内容）
+./tokpress dataset make --tokenizer Qwen/Qwen3-14B
+#    -> datasets/dataset-Qwen3-14B-rows128-len1000000-6a89afd6.ids
+
+# 2) 查看元数据
+./tokpress dataset show datasets/dataset-Qwen3-14B-rows128-len1000000-6a89afd6.ids
+
+# 3) 发送
+./tokpress send \
+  --dataset datasets/dataset-Qwen3-14B-rows128-len1000000-6a89afd6.ids \
+  --prompt-tokens 8192 --num-requests 8 \
+  --endpoint http://192.0.2.10:19000 --model qwen3.8-27b-int4 \
+  --request-extra '{"return_cached_tokens_details": true}'
+```
+
+或用 TOML：`./tokpress send --config config.sglang.toml`。
+
+## 确定性保证
+
+| 约束 | 实现 |
+|---|---|
+| 每个请求 token 数相同 | 一律取数据集行的前 `prompt_tokens` 个 id，服务端回报数不符即判失败 |
+| 请求之间内容不同 | 请求 *i* 用第 `offset + i` 行，**绝不循环** |
+| 输入可复现 | 数据集内容寻址（`dataset_sha256` 只覆盖 ids 载荷），文件名带 sha8 |
+| 解码确定性 | `temperature=0`、`top_p=1`、不传 seed（贪心） |
+| 无隐式重试 | 失败就是失败，不会悄悄重发 |
+
+## 数据集格式
+
+```text
+<name>-<sha8>.ids
+┌────────────────────────────┬──────────────┬─────────┬──────────┐
+│ ids 载荷 (rows×row_len×4B) │ 元数据 JSON  │ u32 长度 │ TOKPRESS │
+└────────────────────────────┴──────────────┴─────────┴──────────┘
+```
+
+- 载荷：行主序、little-endian `uint32`，`rows × row_len` 个 id；
+- 元数据：生成参数、tokenizer 指纹、`dataset_sha256` 等，**不参与哈希**；
+- 文件名后缀 = `dataset_sha256` 前 8 位十六进制。
+
+子命令：
+
+```bash
+./tokpress dataset make    --tokenizer <HF id|目录> [--rows 128] [--row-tokens 1000000] [--seed 1234]
+./tokpress dataset show    <file.ids> [--json] [--verify]
+./tokpress dataset convert <old.bin>          # 旧文件只换 footer，载荷不动
+```
+
+`make` 的默认输出基名是 `datasets/dataset-<slug>-rows<N>-len<M>`，最终文件名自动加
+`-<sha8>.ids`。相同参数（tokenizer/rows/row-tokens/seed）永远得到同一个文件名。
+
+## send 参数
+
+| 参数 | 说明 |
+|---|---|
+| `--endpoint` | 服务端基址；`.../v1` 会自动去掉 |
+| `--model` | 模型名；空则从 `/v1/models` 自动取 |
+| `--dataset` | 数据集 `.ids` 文件（必填，或用 `[dataset].path`） |
+| `--dataset-offset` | 起始行；请求 *i* 用 `offset+i` |
+| `--prompt-tokens` | 每请求 token id 数，必须 ≤ 行宽 |
+| `--num-requests` | 请求数 = 同时在途并发数（1..128） |
+| `--mode` | `prefill`（`max_tokens=1`）或 `decode` |
+| `--decode-tokens` | decode 的 `max_tokens` |
+| `--request-extra` | 附加请求体字段（JSON），可重复、深合并；引擎专属字段只走这里 |
+| `--capture-raw` | `none` / `first`（默认，存首尾事件+usage/sglext/meta_info）/ `all`（另写 `-events.jsonl.gz`） |
+| `--label` | 结果文件名标签 |
+| `--api-key` | Bearer；否则读 `TOKPRESS_API_KEY` / `OPENAI_API_KEY` |
+| `--verify-dataset` | 发送前重算载荷 sha256 |
+| `--dry-run` / `--verbose` | 只打印计划 / 详细日志 |
+
+`--request-extra` 不允许覆盖 `prompt` 和 `stream`：显式 token-id 输入与流式回执是
+这个工具的契约。
+
+## 输出
+
+每次运行必然写一对文件到 `runs/`，报表末尾打印路径：
+
+```text
+runs/tokpress-<label>-<stamp>.json
+runs/tokpress-<label>-<stamp>.csv
+runs/tokpress-<label>-<stamp>-events.jsonl.gz   # 仅 --capture-raw all
+```
+
+JSON 结构（`tokpress.result/1`）：
+
+```json
+{
+  "schema": "tokpress.result/1",
+  "version": "0.1.0",
+  "run": {"label": "...", "endpoint": "...", "model": "...",
+          "model_source": "cli|auto|empty", "config_digest": "sha256:..."},
+  "dataset": {"path": "...", "dataset_sha256": "...", "rows": 128, "row_len": 1000000},
+  "summary": {"ok": 8, "failed": 0, "wall_s": 0.42,
+              "ttft_ms": {...}, "latency_ms": {...},
+              "cached_tokens_total": 4032},
+  "samples": [{
+    "index": 0, "dataset_row": 0, "ids_sha256": "...", "ok": true,
+    "http_status": 200, "error": null,
+    "prompt_tokens_target": 8192, "prompt_tokens_server": 8192, "token_exact": true,
+    "ttft_ms": 543.2, "ttft_basis": "content",
+    "first_chunk_ms": 540.1, "first_content_ms": 543.2, "last_content_ms": 550.0,
+    "latency_ms": 560.0, "tpot_ms": null,
+    "completion_tokens": 1, "completion_tokens_estimated": false,
+    "cached_tokens": 4032,
+    "extras": {"blocks": {"usage": {...}, "sglext": {...}},
+               "first_event": {...}, "last_event": {...}}
+  }]
+}
+```
+
+- `extras.blocks` 按事件里出现的键**原样**保存（同名键后者覆盖），`first_event` /
+  `last_event` 保留首尾事件。新引擎的私有块直接进这里，因此加引擎不需要改 tokpress。
+- `cached_tokens` 只取标准字段 `usage.prompt_tokens_details.cached_tokens`；服务端
+  不报就是 `null`（`summary.cached_tokens_total` 也随之是 `null`）。
+- 没有 `cache_source`、没有 `cached_device/host/storage`——层级归属属于 `kvpress`。
+
+## 关于缓存分层
+
+tokpress 只能看到服务端给出的总数。**三层的拆分（device/host/storage）只有 SGLang
+提供**（`sglext.cached_tokens_details`，需要 `--enable-cache-report`）；vLLM 只给
+总数，甚至可能完全不给。所以不要把层级判断写进 tokpress，用 `kvpress`。
+
+## 测试
+
+```bash
+# 测试需要 httpx / numpy / pytest；若系统 Python 受 PEP 668 保护，用 venv：
+python3 -m venv /tmp/kvtest-venv
+/tmp/kvtest-venv/bin/pip install pytest httpx numpy
+/tmp/kvtest-venv/bin/python -m pytest tests -q
+```

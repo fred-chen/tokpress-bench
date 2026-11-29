@@ -1,0 +1,28 @@
+# tokpress TOML config.  CLI options override these values.
+# Sections: [request] (endpoint + request shape) and [dataset].
+
+[request]
+endpoint = "http://127.0.0.1:30000"
+model = ""                 # empty = auto-detect from /v1/models
+api_key = ""               # or TOKPRESS_API_KEY / OPENAI_API_KEY
+timeout = 600.0
+insecure = false
+
+prompt_tokens = 8192       # exactly this many token ids per request
+num_requests = 8           # requests in flight; request i uses row offset+i
+mode = "prefill"           # prefill (max_tokens=1) | decode
+decode_tokens = 1
+
+label = "example"
+verify_dataset = true
+ignore_eos = true
+capture_raw = "first"      # none | first | all
+dry_run = false
+verbose = false
+
+# Engine-specific body fields belong here, not in tokpress code:
+# request_extra = ['{"return_cached_tokens_details": true}']
+
+[dataset]
+path = "datasets/dataset-Qwen3.8-27B-INT4-rows128-len1000000-b8e33ef4.ids"
+offset = 0

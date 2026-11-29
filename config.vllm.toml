@@ -1,0 +1,19 @@
+# vLLM instance at 192.0.2.10:8000 (Qwen3.5-397B-A17B).
+# vLLM exposes only an aggregate cached-token count, so no request_extra is set.
+
+[request]
+endpoint = "http://192.0.2.10:8000"
+model = "Qwen3.5-397B-A17B"
+timeout = 600.0
+
+prompt_tokens = 131072
+num_requests = 1
+mode = "prefill"
+label = "vllm-8000"
+
+verify_dataset = true
+capture_raw = "first"
+
+[dataset]
+path = "datasets/dataset-Qwen3.8-27B-INT4-rows128-len1000000-b8e33ef4.ids"
+offset = 0
