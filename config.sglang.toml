@@ -8,7 +8,6 @@ timeout = 600.0
 
 prompt_tokens = 250000
 num_requests = 1
-mode = "prefill"
 label = "sglang-19000"
 
 request_extra = ['{"return_cached_tokens_details": true}']

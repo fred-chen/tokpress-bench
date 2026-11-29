@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
+<rect x="0" y="0" width="960" height="540" fill="#F6F7F9"/>
+<text x="64.00" y="58.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#0E7C7B" font-weight="600">LIFECYCLE</text>
+<text x="64.00" y="92.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="29" fill="#16202C" font-weight="600">一次 tokpress send 的六个步骤</text>
+<text x="64.00" y="118.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#6B7A8A">从哈希校验到样本判定，全程无隐式动作</text>
+<line x1="76" y1="160" x2="76" y2="400" stroke="#DCE4EC" stroke-width="1"/>
+<circle cx="76" cy="168" r="11" fill="#FFFFFF"/>
+<text x="76.00" y="171.78" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0E7C7B" font-weight="600" text-anchor="middle">1</text>
+<circle cx="76" cy="168" r="11" fill="none" stroke="#0E7C7B" stroke-width="1"/>
+<text x="102.00" y="165.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="13.5" fill="#16202C" font-weight="600">校验 dataset</text>
+<text x="102.00" y="183.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">读内嵌元数据，核对 dataset_sha256</text>
+<circle cx="76" cy="214" r="11" fill="#FFFFFF"/>
+<text x="76.00" y="217.78" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0E7C7B" font-weight="600" text-anchor="middle">2</text>
+<circle cx="76" cy="214" r="11" fill="none" stroke="#0E7C7B" stroke-width="1"/>
+<text x="102.00" y="211.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="13.5" fill="#16202C" font-weight="600">选行</text>
+<text x="102.00" y="229.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">row = dataset_offset + i，首 token 必须唯一</text>
+<circle cx="76" cy="260" r="11" fill="#FFFFFF"/>
+<text x="76.00" y="263.78" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0E7C7B" font-weight="600" text-anchor="middle">3</text>
+<circle cx="76" cy="260" r="11" fill="none" stroke="#0E7C7B" stroke-width="1"/>
+<text x="102.00" y="257.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="13.5" fill="#16202C" font-weight="600">截取 id</text>
+<text x="102.00" y="275.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">每行前 prompt_tokens 个 id</text>
+<circle cx="76" cy="306" r="11" fill="#FFFFFF"/>
+<text x="76.00" y="309.78" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0E7C7B" font-weight="600" text-anchor="middle">4</text>
+<circle cx="76" cy="306" r="11" fill="none" stroke="#0E7C7B" stroke-width="1"/>
+<text x="102.00" y="303.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="13.5" fill="#16202C" font-weight="600">编码并发送</text>
+<text x="102.00" y="321.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">只有 prompt 数组 + max_tokens</text>
+<circle cx="76" cy="352" r="11" fill="#FFFFFF"/>
+<text x="76.00" y="355.78" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0E7C7B" font-weight="600" text-anchor="middle">5</text>
+<circle cx="76" cy="352" r="11" fill="none" stroke="#0E7C7B" stroke-width="1"/>
+<text x="102.00" y="349.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="13.5" fill="#16202C" font-weight="600">流式读取</text>
+<text x="102.00" y="367.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">首个非空内容块即 TTFT</text>
+<circle cx="76" cy="398" r="11" fill="#FFFFFF"/>
+<text x="76.00" y="401.78" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0E7C7B" font-weight="600" text-anchor="middle">6</text>
+<circle cx="76" cy="398" r="11" fill="none" stroke="#0E7C7B" stroke-width="1"/>
+<text x="102.00" y="395.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="13.5" fill="#16202C" font-weight="600">判定样本</text>
+<text x="102.00" y="413.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">token 精确性 / 命中层级 / 失败原因</text>
+<rect x="500" y="150" width="396" height="246" rx="10" fill="#0F1E33" stroke="#0F1E33" stroke-width="1"/>
+<text x="524.00" y="178.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#5E7C96" font-weight="600">请求体</text>
+<text x="524.00" y="208.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10" fill="#4FD1C5">POST /v1/completions</text>
+<text x="524.00" y="227.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10" fill="#D6E4F0">{ "prompt": [148511, 1203, ...],</text>
+<text x="524.00" y="246.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10" fill="#D6E4F0">  "max_tokens": 1,</text>
+<text x="524.00" y="265.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10" fill="#D6E4F0">  "stream": true,</text>
+<text x="524.00" y="284.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10" fill="#D6E4F0">  "stream_options": {"include_usage": true},</text>
+<text x="524.00" y="303.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10" fill="#D6E4F0">  "return_cached_tokens_details": true }</text>
+<line x1="524" y1="332" x2="872" y2="332" stroke="#27405C" stroke-width="1"/>
+<text x="524.00" y="356.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#5E7C96" font-weight="600">样本字段</text>
+<text x="524.00" y="378.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#8FA9C4">ttft_ms · latency_ms · completion_tokens</text>
+<rect x="500" y="412" width="396" height="44" rx="8" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="520.00" y="438.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">失败不重试；长度不一致即该样本失败</text>
+<text x="524.00" y="400.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="8.5" fill="#5E7C96">return_cached_tokens_details 由 kvpress 注入</text>
+<line x1="64" y1="496" x2="896" y2="496" stroke="#E4E8ED" stroke-width="1"/>
+<text x="64.00" y="516.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="9.5" fill="#A7B2BF">tokpress · kvpress — deterministic token-id runner</text>
+<text x="896.00" y="516.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="9.5" fill="#A7B2BF" font-weight="500" text-anchor="end">08 / 14</text>
+</svg>

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
+<rect x="0" y="0" width="960" height="540" fill="#F6F7F9"/>
+<text x="64.00" y="58.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#0E7C7B" font-weight="600">OUTPUTS</text>
+<text x="64.00" y="92.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="29" fill="#16202C" font-weight="600">输出：可机读，也可直接贴进文档</text>
+<text x="64.00" y="118.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#6B7A8A">同一次运行，三种消费方式</text>
+<rect x="64" y="146" width="264" height="118" rx="10" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="86.00" y="176.00" font-family="SFMono-Regular, Menlo, monospace" font-size="14" fill="#16202C" font-weight="600">result.json</text>
+<text x="86.00" y="200.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="11" fill="#6B7A8A">schema + config + dataset + summary +</text>
+<text x="86.00" y="217.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="11" fill="#6B7A8A">逐请求样本与原始块</text>
+<text x="86.00" y="248.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#0E7C7B" font-weight="500">tokpress · runs/</text>
+<rect x="348" y="146" width="264" height="118" rx="10" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="370.00" y="176.00" font-family="SFMono-Regular, Menlo, monospace" font-size="14" fill="#16202C" font-weight="600">result.csv</text>
+<text x="370.00" y="200.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="11" fill="#6B7A8A">逐请求一行，含 cached_tokens /</text>
+<text x="370.00" y="217.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="11" fill="#6B7A8A">http_status</text>
+<text x="370.00" y="248.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#0E7C7B" font-weight="500">tokpress · runs/</text>
+<rect x="632" y="146" width="264" height="118" rx="10" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="654.00" y="176.00" font-family="SFMono-Regular, Menlo, monospace" font-size="14" fill="#16202C" font-weight="600">analysis.json</text>
+<text x="654.00" y="200.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="11" fill="#6B7A8A">引擎探测证据 + 层级归属 + telemetry + 告</text>
+<text x="654.00" y="217.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="11" fill="#6B7A8A">警</text>
+<text x="654.00" y="248.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#0E7C7B" font-weight="500">kvpress · runs/</text>
+<rect x="64" y="288" width="560" height="168" rx="10" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="86.00" y="312.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#8A97A6" font-weight="600">stdout · Markdown 报告片段</text>
+<text x="86.00" y="340.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#16202C">### tokpress run report</text>
+<text x="86.00" y="360.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#16202C">| metric        | n   | mean    | p95     |</text>
+<text x="86.00" y="380.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#16202C">| TTFT (ms)     | 4.0 | 543.382 | 807.857 |</text>
+<text x="86.00" y="400.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#16202C"></text>
+<text x="86.00" y="420.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#16202C">#### Cache attribution   (kvpress)</text>
+<text x="86.00" y="440.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#16202C">| tier    | requests | cached tokens |</text>
+<text x="86.00" y="460.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#16202C">| storage | 3        | 20408         |</text>
+<rect x="640" y="288" width="256" height="168" rx="10" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="662.00" y="314.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#16202C" font-weight="600">命名与退出码</text>
+<text x="662.00" y="340.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">文件名自动加时间戳</text>
+<text x="662.00" y="358.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9" fill="#0E7C7B">result-a100-20261114-011225.json</text>
+<text x="662.00" y="388.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0E7C7B" font-weight="600">0</text>
+<text x="680.00" y="388.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">全部成功且 token 精确</text>
+<text x="662.00" y="414.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#C9772F" font-weight="600">1</text>
+<text x="680.00" y="414.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">有失败 / 长度不匹配</text>
+<line x1="64" y1="496" x2="896" y2="496" stroke="#E4E8ED" stroke-width="1"/>
+<text x="64.00" y="516.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="9.5" fill="#A7B2BF">tokpress · kvpress — deterministic token-id runner</text>
+<text x="896.00" y="516.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="9.5" fill="#A7B2BF" font-weight="500" text-anchor="end">10 / 14</text>
+</svg>

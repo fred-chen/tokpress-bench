@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -143,8 +144,12 @@ def _vllm_counter_delta(before: Any, after: Any,
 
 
 def _label(experiment: Dict[str, Any]) -> str:
-    label = experiment["run"].get("label") or "run"
-    return str(label)
+    """Effective label, slugged exactly like tokpress names its result
+    files (dataset_slug) so the runs/tokpress-<label>-*.json glob always
+    matches what tokpress actually wrote."""
+    label = str(experiment["run"].get("label") or "").strip()
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-._")
+    return slug or "run"
 
 
 def _existing(label: str) -> set:
@@ -185,6 +190,7 @@ def run_experiment(experiment: Dict[str, Any], dry_run: bool = False,
              % json.dumps(extras, ensure_ascii=False, sort_keys=True))
 
     label = _label(experiment)
+    run_cfg["label"] = label  # tokpress must name its result after it
     before_files = _existing(label)
     argv = [str(TOKPRESS)] + tokspress_argv(run_cfg, target, extras)
     if dry_run:

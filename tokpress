@@ -1745,7 +1745,7 @@ def send_main(argv: Optional[Sequence[str]] = None) -> int:
                       args.num_requests, args.dataset_offset,
                       args.verify_dataset)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
-    base = "tokpress" if not args.label else "tokpress-%s" % dataset_slug(args.label)
+    base = "tokpress-%s" % dataset_slug(args.label or "run")
     runs_dir = Path("runs")
     json_path = timestamped_output_path(str(runs_dir / ("%s.json" % base)),
                                         stamp)

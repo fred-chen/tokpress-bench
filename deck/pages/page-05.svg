@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
+<rect x="0" y="0" width="960" height="540" fill="#F6F7F9"/>
+<text x="64.00" y="58.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#0E7C7B" font-weight="600">CLI</text>
+<text x="64.00" y="92.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="29" fill="#16202C" font-weight="600">两个可执行：发送器与探针层解耦</text>
+<text x="64.00" y="118.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#6B7A8A">tokpress 可独立使用；kvpress 默认自动探测引擎</text>
+<rect x="64" y="150" width="150" height="42" rx="8" fill="#FFFFFF" stroke="#E3F1F0" stroke-width="1"/>
+<text x="139.00" y="176.00" font-family="SFMono-Regular, Menlo, monospace" font-size="12.5" fill="#16202C" font-weight="600" text-anchor="middle">tokpress</text>
+<rect x="376" y="150" width="150" height="42" rx="8" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="451.00" y="176.00" font-family="SFMono-Regular, Menlo, monospace" font-size="12.5" fill="#16202C" font-weight="600" text-anchor="middle">kvpress</text>
+<line x1="139" y1="192" x2="139" y2="214" stroke="#C3CFDA" stroke-width="1.2"/>
+<line x1="106" y1="214" x2="279" y2="214" stroke="#C3CFDA" stroke-width="1.2"/>
+<line x1="106" y1="214" x2="106" y2="236" stroke="#C3CFDA" stroke-width="1.2"/>
+<line x1="279" y1="214" x2="279" y2="236" stroke="#C3CFDA" stroke-width="1.2"/>
+<line x1="451" y1="192" x2="451" y2="236" stroke="#C3CFDA" stroke-width="1.2"/>
+<rect x="64" y="236" width="128" height="40" rx="8" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="128.00" y="261.00" font-family="SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#16202C" font-weight="600" text-anchor="middle">send</text>
+<rect x="206" y="236" width="146" height="40" rx="8" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="279.00" y="261.00" font-family="SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#16202C" font-weight="600" text-anchor="middle">dataset</text>
+<rect x="376" y="236" width="150" height="40" rx="8" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="451.00" y="261.00" font-family="SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#16202C" font-weight="600" text-anchor="middle">detect</text>
+<text x="128.00" y="296.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="9.5" fill="#6B7A8A" text-anchor="middle">发请求 + 归档</text>
+<text x="279.00" y="296.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="9.5" fill="#6B7A8A" text-anchor="middle">make / show / convert</text>
+<text x="451.00" y="296.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="9.5" fill="#6B7A8A" text-anchor="middle">探引擎 + 能力</text>
+<text x="64.00" y="336.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="12" fill="#16202C" font-weight="500">正常路径只有一条：</text>
+<text x="64.00" y="360.00" font-family="SFMono-Regular, Menlo, monospace" font-size="11" fill="#0E7C7B" font-weight="500">kvpress run --config exp.toml</text>
+<text x="64.00" y="384.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">它自己探测引擎，不需要 --engine。</text>
+<text x="64.00" y="406.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">tokpress send 可单独使用；kvpress 不能绕过它发请求。</text>
+<rect x="440" y="320" width="456" height="128" rx="10" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="464.00" y="344.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#16202C" font-weight="600">run / analyze / control</text>
+<text x="464.00" y="370.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10" fill="#0E7C7B" font-weight="500">run</text>
+<text x="560.00" y="370.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#6B7A8A">探测 → 发送 → 采集 → 报告</text>
+<text x="464.00" y="390.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10" fill="#0E7C7B" font-weight="500">analyze</text>
+<text x="560.00" y="390.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#6B7A8A">只读结果文件，重算层级</text>
+<text x="464.00" y="410.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10" fill="#0E7C7B" font-weight="500">control</text>
+<text x="560.00" y="410.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#6B7A8A">显式子命令 · 审计留痕</text>
+<line x1="64" y1="496" x2="896" y2="496" stroke="#E4E8ED" stroke-width="1"/>
+<text x="64.00" y="516.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="9.5" fill="#A7B2BF">tokpress · kvpress — deterministic token-id runner</text>
+<text x="896.00" y="516.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="9.5" fill="#A7B2BF" font-weight="500" text-anchor="end">05 / 14</text>
+</svg>

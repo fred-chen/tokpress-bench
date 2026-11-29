@@ -60,6 +60,30 @@ def test_sglang_end_to_end(workdir, dataset, sglang_server):
     assert analysis["cross_check"]["available"] is True
 
 
+def test_run_without_label_uses_default(workdir, dataset, sglang_server):
+    path = workdir / "exp.toml"
+    path.write_text("""
+[run]
+dataset = "%s"
+prompt_tokens = 32
+num_requests = 1
+verify_dataset = false
+
+[target]
+endpoint = "%s"
+model = "mock"
+
+[telemetry]
+metrics = true
+""" % (dataset, sglang_server.endpoint))
+    proc = run_kvpress(workdir, "run", "--config", str(path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    # default label "run" must match on BOTH sides: tokpress result and
+    # the kvpress analysis written next to it
+    assert list(workdir.glob("runs/tokpress-run-*.json")), proc.stdout
+    assert list(workdir.glob("runs/kvpress-run-*.analysis.json")), proc.stdout
+
+
 def test_decode_report_has_tpot_and_throughput(workdir, dataset,
                                                sglang_server):
     config = experiment(workdir / "exp.toml", dataset, sglang_server.endpoint,

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
+<rect x="0" y="0" width="960" height="540" fill="#F6F7F9"/>
+<text x="64.00" y="58.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#0E7C7B" font-weight="600">ENGINE DETECTION</text>
+<text x="64.00" y="92.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="29" fill="#16202C" font-weight="600">自动探测：两条证据链，一张能力表</text>
+<text x="64.00" y="118.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="13" fill="#6B7A8A">SGLang 给三层，vLLM 给总数；其它引擎明确拒绝</text>
+<rect x="64" y="146" width="264" height="150" rx="10" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="86.00" y="176.00" font-family="SFMono-Regular, Menlo, monospace" font-size="15" fill="#16202C" font-weight="600">SGLang</text>
+<text x="86.00" y="196.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#8A97A6">0.5.22</text>
+<text x="86.00" y="220.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="8.5" fill="#8A97A6" font-weight="600">探测证据</text>
+<text x="86.00" y="236.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#6B7A8A">/server_info + sglang: 前缀</text>
+<text x="86.00" y="262.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="8.5" fill="#8A97A6" font-weight="600">层级来源</text>
+<text x="86.00" y="278.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#0E7C7B">sglext.cached_tokens_details → device / host</text>
+<text x="86.00" y="293.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#0E7C7B">/ storage</text>
+<rect x="348" y="146" width="264" height="150" rx="10" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="370.00" y="176.00" font-family="SFMono-Regular, Menlo, monospace" font-size="15" fill="#16202C" font-weight="600">vLLM</text>
+<text x="370.00" y="196.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#8A97A6">0.31.0</text>
+<text x="370.00" y="220.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="8.5" fill="#8A97A6" font-weight="600">探测证据</text>
+<text x="370.00" y="236.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#6B7A8A">/version + vllm: 前缀</text>
+<text x="370.00" y="262.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="8.5" fill="#8A97A6" font-weight="600">层级来源</text>
+<text x="370.00" y="278.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#0E7C7B">usage.prompt_tokens_details → 只有总数，无</text>
+<text x="370.00" y="293.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#0E7C7B">层级</text>
+<rect x="632" y="146" width="264" height="150" rx="10" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="654.00" y="176.00" font-family="SFMono-Regular, Menlo, monospace" font-size="15" fill="#16202C" font-weight="600">其它引擎</text>
+<text x="654.00" y="196.00" font-family="SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#8A97A6">—</text>
+<text x="654.00" y="220.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="8.5" fill="#8A97A6" font-weight="600">探测证据</text>
+<text x="654.00" y="236.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#6B7A8A">无匹配证据</text>
+<text x="654.00" y="262.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="8.5" fill="#8A97A6" font-weight="600">层级来源</text>
+<text x="654.00" y="278.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10" fill="#0E7C7B">— → 拒绝运行，不降级</text>
+<text x="64.00" y="330.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="12" fill="#16202C" font-weight="600">探测只做只读 GET，绝不触碰控制路由</text>
+<rect x="64" y="344" width="176" height="36" rx="8" fill="#F7FBFA" stroke="#E3F1F0" stroke-width="1"/>
+<text x="152.00" y="368.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0E7C7B" font-weight="500" text-anchor="middle">/v1/models</text>
+<rect x="260" y="344" width="176" height="36" rx="8" fill="#F7FBFA" stroke="#E3F1F0" stroke-width="1"/>
+<text x="348.00" y="368.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0E7C7B" font-weight="500" text-anchor="middle">/server_info</text>
+<rect x="456" y="344" width="176" height="36" rx="8" fill="#F7FBFA" stroke="#E3F1F0" stroke-width="1"/>
+<text x="544.00" y="368.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0E7C7B" font-weight="500" text-anchor="middle">/version</text>
+<rect x="652" y="344" width="176" height="36" rx="8" fill="#F7FBFA" stroke="#E3F1F0" stroke-width="1"/>
+<text x="740.00" y="368.00" font-family="SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#0E7C7B" font-weight="500" text-anchor="middle">/metrics</text>
+<text x="64.00" y="404.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">SGLang 的 /flush_cache 接受 GET：一次“能力探测”就会清空缓存。</text>
+<text x="64.00" y="424.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#6B7A8A">因此控制能力只按引擎推导，执行时才验证路由，404 → unsupported。</text>
+<rect x="64" y="444" width="832" height="34" rx="8" fill="#FFFFFF" stroke="#E1E6EC" stroke-width="1"/>
+<text x="84.00" y="466.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="10.5" fill="#16202C" font-weight="500">结论：kvpress run 不需要 --engine；探测结果带证据链与置信度，缓存 30 分钟。</text>
+<line x1="64" y1="496" x2="896" y2="496" stroke="#E4E8ED" stroke-width="1"/>
+<text x="64.00" y="516.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="9.5" fill="#A7B2BF">tokpress · kvpress — deterministic token-id runner</text>
+<text x="896.00" y="516.00" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="9.5" fill="#A7B2BF" font-weight="500" text-anchor="end">14 / 14</text>
+</svg>

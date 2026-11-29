@@ -1,0 +1,17 @@
+# tokpress + kvpress dependencies
+#
+# Core (tokpress): request sending, dataset mmap, percentile math
+httpx>=0.24
+numpy>=1.22
+
+# TOML config: Python 3.11+ ships tomllib; older versions need tomli.
+tomli>=2.0; python_version < "3.11"
+
+# Only `tokpress dataset make` needs a tokenizer; `tokpress send` does not.
+transformers>=4.51.0
+
+# Some HuggingFace tokenizers (SentencePiece-based models) use this at runtime.
+sentencepiece>=0.1.99
+
+# Tests (mock engine + kvpress end-to-end)
+pytest>=7.0
