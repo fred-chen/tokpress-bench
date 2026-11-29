@@ -1,0 +1,14 @@
+# runtime outputs
+runs/
+*.pyc
+__pycache__/
+.pytest_cache/
+.DS_Store
+._*
+
+# large generated datasets (regenerate with: ./tokpress dataset make)
+datasets/*.ids
+
+# local secrets
+*.token
+.env
