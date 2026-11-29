@@ -1,0 +1,21 @@
+# Standalone (non-PD) SGLang at ai4090:30000, HiCache 40GiB host + Mooncake
+# L3, write_through, started WITHOUT --enable-cache-report and without
+# --enable-metrics.  kvpress detects this and sends token ids via /generate,
+# the only transport that reports per-request cached_tokens_details here.
+
+[run]
+label = "sglang-ai4090"
+dataset = "datasets/dataset-Qwen3.8-27B-INT4-rows128-len1000000-b8e33ef4.ids"
+prompt_tokens = 8192
+num_requests = 1
+dataset_offset = 0
+capture_raw = "first"
+verify_dataset = false
+
+[target]
+endpoint = "http://ai4090:30000"
+model = "Qwen3.8-27B-INT4-SGL"
+
+[telemetry]
+metrics = true
+server_info = true

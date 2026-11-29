@@ -1,0 +1,19 @@
+# SGLang at 192.0.2.10:19000 (qwen3.8-27b-int4, Mooncake L3).
+# kvpress detects the engine automatically; no engine flag is needed.
+
+[run]
+label = "sglang-19000"
+dataset = "datasets/dataset-Qwen3.8-27B-INT4-rows128-len1000000-b8e33ef4.ids"
+prompt_tokens = 8192
+num_requests = 1
+dataset_offset = 0
+capture_raw = "first"
+verify_dataset = false
+
+[target]
+endpoint = "http://192.0.2.10:19000"
+model = "qwen3.8-27b-int4"
+
+[telemetry]
+metrics = true
+server_info = true

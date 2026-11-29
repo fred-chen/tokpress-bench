@@ -1,0 +1,23 @@
+# SGLang PD-disaggregation router at ai4090:30000 (sgl-router in front of a
+# prefill worker :30001 with HiCache L2 host + Mooncake L3, and a decode
+# worker :30002). kvpress detects the router, follows /workers for cache
+# state, and sends token ids via /generate (the router's /v1/completions
+# rejects token-id prompts). The workers run without --enable-metrics, so
+# host squeeze uses a capacity-only (estimated) plan.
+
+[run]
+label = "sglang-router"
+dataset = "datasets/dataset-Qwen3.8-27B-INT4-rows128-len1000000-b8e33ef4.ids"
+prompt_tokens = 8192
+num_requests = 1
+dataset_offset = 0
+capture_raw = "first"
+verify_dataset = false
+
+[target]
+endpoint = "http://ai4090:30000"
+model = "Qwen3.8-27B-INT4-SGL"
+
+[telemetry]
+metrics = true
+server_info = true

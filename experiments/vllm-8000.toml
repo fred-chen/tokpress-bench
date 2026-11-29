@@ -1,0 +1,17 @@
+# vLLM at 192.0.2.10:8000 (Qwen3.5-397B-A17B).
+
+[run]
+label = "vllm-8000"
+dataset = "datasets/dataset-Qwen3.8-27B-INT4-rows128-len1000000-b8e33ef4.ids"
+prompt_tokens = 4096
+num_requests = 1
+dataset_offset = 0
+capture_raw = "first"
+verify_dataset = false
+
+[target]
+endpoint = "http://192.0.2.10:8000"
+model = "Qwen3.5-397B-A17B"
+
+[telemetry]
+metrics = true
