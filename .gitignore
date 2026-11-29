@@ -12,3 +12,4 @@ datasets/*.ids
 # local secrets
 *.token
 .env
+deck/
