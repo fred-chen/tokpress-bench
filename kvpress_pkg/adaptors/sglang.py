@@ -1,0 +1,367 @@
+"""SGLang adaptor: per-tier cache details, HiCache/Mooncake telemetry, flush."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Optional
+
+from .base import (Adaptor, Attribution, Capabilities, SqueezePlan,
+                   SqueezeState, Telemetry, negligible_cache_tokens)
+
+# /server_info keys worth recording; the full document is several hundred
+# fields and most of them are irrelevant to a cache benchmark.
+SERVER_INFO_KEYS = (
+    "version",
+    "model_path",
+    "served_model_name",
+    "context_length",
+    "max_total_num_tokens",
+    "page_size",
+    "kv_cache_dtype",
+    "enable_hierarchical_cache",
+    "hicache_size",
+    "hicache_ratio",
+    "hicache_io_backend",
+    "hicache_storage_backend",
+    "hicache_write_policy",
+    "enable_cache_report",
+    "enable_deterministic_inference",
+    "speculative_algorithm",
+    "reasoning_parser",
+    "random_seed",
+    "tp_size",
+    "pp_size",
+    "attention_backend",
+    "disable_radix_cache",
+    "enable_metrics",
+)
+
+# sglang:prefill_effective_tokens_total{mode="device_hit"} etc.
+_EFFECTIVE = re.compile(
+    r'^sglang:prefill_effective_tokens_total\{([^}]*)\}\s+([0-9.eE+-]+)$')
+
+# Metric families recorded around a run; counters are diffed by the reporter.
+METRIC_FAMILIES = (
+    "sglang:prefill_effective_tokens_total",
+    "sglang:cache_hit",
+    "sglang:num_requests_total",
+    "sglang:gen_throughput",
+    "sglang:prompt_tokens_total",
+    "sglang:generation_tokens_total",
+    # pool/host gauges used by kvpress cache-layer placement
+    "sglang:kv_available_tokens",
+    "sglang:kv_evictable_tokens",
+    "sglang:kv_used_tokens",
+    "sglang:hicache_host_used_tokens",
+    "sglang:hicache_host_total_tokens",
+    "sglang:num_running_reqs",
+    "sglang:num_queue_reqs",
+)
+
+_SCALAR = re.compile(
+    r'^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+'
+    r'(?P<value>[0-9.eE+-]+)$')
+
+
+class SGLangAdaptor(Adaptor):
+    name = "sglang"
+
+    @staticmethod
+    def matches(probe: Dict[str, Any]) -> bool:
+        info = probe.get("server_info") or {}
+        if isinstance(info, dict):
+            if ("max_total_num_tokens" in info
+                    and ("model_path" in info or "version" in info)):
+                return True
+        return bool(probe.get("metric_prefixes", {}).get("sglang"))
+
+    def capabilities(self, probe: Dict[str, Any]) -> Capabilities:
+        info = probe.get("server_info") or {}
+        report = bool(info.get("enable_cache_report"))
+        # enable-cache-report feeds usage.prompt_tokens_details.cached_tokens
+        # and sglext.cached_tokens_details.{device,host,storage}.  The
+        # /generate transport asks for those details per request
+        # (return_cached_tokens_details), so a router/PD prefill worker with
+        # enable_cache_report=false still yields a full tier breakdown.
+        if probe.get("request_api") == "generate":
+            report = True
+        # Some builds emit usage without prompt_tokens_details on a cache
+        # miss (verified on sglang 0.5.20): a usage chunk with no details is
+        # then a miss, not an attribution gap.
+        self._reports_usage_details = report
+        tier = "full" if report else "none"
+        return Capabilities(
+            tier_breakdown=tier,
+            cached_total="usage-details" if report else "unknown",
+            telemetry=("server_info", "metrics"),
+            control=("drop_cache", "pause", "resume"),
+            cache_layers=tuple(
+                ["device"]
+                + (["host"] if info.get("enable_hierarchical_cache")
+                   and (info.get("hicache_size") or 0) > 0 else [])
+                + (["storage"] if info.get("hicache_storage_backend")
+                   else [])),
+            spec_decode_signal=True,
+        )
+
+    def cache_layer_requirements(self) -> Dict[str, str]:
+        return {
+            "host": "SGLang needs --enable-hierarchical-cache with a hicache "
+                    "pool for a host tier",
+            "storage": "only SGLang HiCache with an attached storage backend "
+                       "(e.g. Mooncake) has a storage tier",
+        }
+
+    def request_extras(self, probe: Dict[str, Any]) -> Dict[str, Any]:
+        info = probe.get("server_info") or {}
+        if info.get("enable_cache_report") or probe.get("request_api") == \
+                "generate":
+            return {"return_cached_tokens_details": True}
+        return {}
+
+    def telemetry_metric_prefix(self) -> str:
+        return "sglang:"
+
+    def telemetry_metrics(self, text: str) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for line in text.splitlines():
+            line = line.strip()
+            m = _EFFECTIVE.match(line)
+            if m:
+                labels = {}
+                for part in m.group(1).split(","):
+                    if "=" not in part:
+                        continue
+                    key, value = part.split("=", 1)
+                    labels[key.strip()] = value.strip().strip('"')
+                mode = labels.get("mode")
+                if mode is None:
+                    continue
+                entry = out.setdefault(
+                    "sglang:prefill_effective_tokens_total", {})
+                entry[mode] = float(m.group(2))
+                continue
+            m = _SCALAR.match(line)
+            if not m:
+                continue
+            name = m.group("name")
+            if name not in METRIC_FAMILIES:
+                continue
+            value = float(m.group("value"))
+            # One line per TP rank; max keeps the gauge stable across ranks.
+            previous = out.get(name)
+            out[name] = value if previous is None else max(previous, value)
+        return out
+
+    def squeeze_state(self, probe: Dict[str, Any],
+                      telemetry: Telemetry) -> Optional[SqueezeState]:
+        info = probe.get("server_info") or {}
+        metrics = telemetry.metrics or {}
+
+        def gauge(name: str) -> Optional[int]:
+            value = metrics.get(name)
+            if isinstance(value, (int, float)):
+                return int(value)
+            return None
+
+        capacity = info.get("max_total_num_tokens")
+        if not isinstance(capacity, (int, float)):
+            capacity = gauge("sglang:max_total_num_tokens")
+        capacity = int(capacity) if isinstance(capacity, (int, float)) else None
+        if capacity is not None and gauge("sglang:kv_available_tokens") is None:
+            # No metrics endpoint (e.g. workers started without
+            # --enable-metrics): plan from capacity alone and assume the
+            # deployment is idle and exclusive.
+            load = telemetry.load or {}
+            return SqueezeState(
+                engine="sglang", capacity=capacity, free=capacity,
+                evictable=0, running=load.get("running"),
+                waiting=load.get("waiting"),
+                block_size=int(info.get("page_size") or 1),
+                estimated=True)
+        host_total = gauge("sglang:hicache_host_total_tokens")
+        if host_total is None and info.get("hicache_size"):
+            # hicache_size is in GiB, not tokens; leave it to metrics.
+            host_total = None
+        return SqueezeState(
+            engine="sglang",
+            capacity=capacity,
+            free=gauge("sglang:kv_available_tokens"),
+            evictable=gauge("sglang:kv_evictable_tokens"),
+            used=gauge("sglang:kv_used_tokens"),
+            running=gauge("sglang:num_running_reqs"),
+            waiting=gauge("sglang:num_queue_reqs"),
+            host_total=host_total,
+            host_used=gauge("sglang:hicache_host_used_tokens"),
+            block_size=int(info.get("page_size") or 1),
+        )
+
+    def squeeze_plan(self, state: SqueezeState, warm_tokens: int,
+                     chunk_tokens: int = 64000) -> Optional[SqueezePlan]:
+        if state.free is None or state.evictable is None:
+            return None
+        page = max(1, int(state.block_size or 1))
+        # The warm entries are the newest device contents; evicting every
+        # older device token (evictable - warm) after filling the free slots
+        # guarantees they move to the host tier.  One extra page starts the
+        # eviction of the warm block itself.
+        older = max(0, int(state.evictable) - max(0, int(warm_tokens)))
+        target = int(state.free) + older + page
+        if state.capacity is not None:
+            target = min(target, int(state.capacity))
+        chunk = int(chunk_tokens or 64000)
+        chunk -= chunk % page
+        chunk = max(page, chunk)
+        return SqueezePlan(
+            target_tokens=target, chunk_tokens=chunk, block_size=page,
+            reserve_tokens=page,
+            reason="fill %d free + %d older device tokens + 1 page"
+                   % (state.free, older))
+
+    def telemetry_server_info(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(data, dict):
+            return {}
+        return {key: data.get(key) for key in SERVER_INFO_KEYS
+                if key in data}
+
+    def telemetry_load_url(self) -> Optional[str]:
+        return "/get_load"
+
+    def telemetry_load(self, data: Any) -> Dict[str, Any]:
+        """sglang /get_load: [{dp_rank, num_reqs, num_waiting_reqs, ...}]."""
+        if not isinstance(data, list):
+            return {}
+        running = waiting = None
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            reqs = entry.get("num_reqs")
+            waits = entry.get("num_waiting_reqs")
+            if isinstance(reqs, (int, float)):
+                running = (running or 0) + int(reqs)
+            if isinstance(waits, (int, float)):
+                waiting = (waiting or 0) + int(waits)
+        out: Dict[str, Any] = {}
+        if running is not None:
+            out["running"] = running
+        if waiting is not None:
+            out["waiting"] = waiting
+        return out
+
+    def _details(self, sample: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Find cached_tokens_details anywhere in the archived raw blocks."""
+        blocks = (sample.get("extras") or {}).get("blocks") or {}
+        for block in ("sglext", "meta_info"):
+            container = blocks.get(block)
+            if isinstance(container, dict):
+                details = container.get("cached_tokens_details")
+                if isinstance(details, dict):
+                    return details
+        details = blocks.get("cached_tokens_details")
+        return details if isinstance(details, dict) else None
+
+    def classify(self, sample: Dict[str, Any], target: int) -> Attribution:
+        details = self._details(sample)
+        cached = sample.get("cached_tokens")
+        if details is None:
+            if isinstance(cached, int):
+                pass  # fall through to the cached_tokens fallback below
+            elif getattr(self, "_reports_usage_details", False) and \
+                    isinstance((sample.get("extras") or {}).get("blocks", {})
+                               .get("usage"), dict):
+                # usage arrived without any cached-token field on a build
+                # that reports them: nothing was cached.
+                return Attribution(
+                    tier="miss", cached_tokens=0, confidence="low",
+                    evidence="usage received without cached-token fields; "
+                             "treated as a miss")
+            if isinstance(cached, int):
+                return Attribution(
+                    tier=("miss" if cached <= 0 else "unavailable"),
+                    cached_tokens=cached,
+                    confidence=("high" if cached <= 0 else "low"),
+                    evidence="usage.prompt_tokens_details.cached_tokens"
+                    if cached > 0 else "usage.prompt_tokens_details",
+                )
+            return Attribution(tier="unavailable", cached_tokens=None,
+                               confidence="none",
+                               evidence="no cache fields in raw extras")
+
+        device = int(details.get("device") or 0)
+        host = int(details.get("host") or 0)
+        storage = int(details.get("storage") or 0)
+        backend = details.get("storage_backend")
+        total = device + host + storage
+        # Some builds count a lower-tier page after its reload into device
+        # (or omit the storage key entirely): trust cached_tokens over the
+        # split instead of reporting the hit as a miss.
+        if isinstance(cached, int) and cached > total:
+            if total <= 0:
+                return Attribution(
+                    tier="unavailable", cached_tokens=cached,
+                    confidence="low",
+                    evidence="cached_tokens=%d but the tier split is all "
+                             "zero (lower-tier hit counted without a tier)"
+                             % cached)
+            total = cached
+        threshold = negligible_cache_tokens(target)
+        ignored = total if 0 < total < threshold else 0
+        tiers = [name for name, value in
+                 (("storage", storage), ("host", host), ("device", device))
+                 if value > 0]
+        if total <= 0:
+            tier = "miss"
+        elif ignored:
+            tier = "miss"
+        elif len(tiers) > 1:
+            tier = "mixed"
+        elif tiers:
+            tier = tiers[0]
+        else:
+            tier = "unavailable"
+        return Attribution(
+            tier=tier, cached_tokens=total, device=device, host=host,
+            storage=storage,
+            storage_backend=str(backend) if backend else None,
+            confidence="high", ignored_tokens=ignored,
+            evidence="sglext.cached_tokens_details")
+
+    def preflight(self, probe: Dict[str, Any],
+                  telemetry: Optional[Telemetry]) -> List[str]:
+        info = probe.get("server_info") or {}
+        warnings: List[str] = []
+        if not info.get("enable_cache_report"):
+            warnings.append(
+                "SGLang was started without --enable-cache-report: per-request "
+                "cache details are unavailable and every tier reads as miss.")
+        if info.get("enable_deterministic_inference") is False:
+            warnings.append(
+                "SGLang runs with enable_deterministic_inference=false; "
+                "cross-batch token-level determinism is not guaranteed.")
+        if info.get("speculative_algorithm"):
+            warnings.append(
+                "SGLang speculative decoding is on (%s); decode output is not "
+                "strictly deterministic across batching."
+                % info.get("speculative_algorithm"))
+        if info.get("reasoning_parser"):
+            warnings.append(
+                "SGLang reasoning_parser=%r is set; content chunks may be "
+                "split into reasoning_content." % info.get("reasoning_parser"))
+        if info.get("enable_hierarchical_cache") is False:
+            warnings.append(
+                "SGLang hierarchical cache is off: host/storage tiers will "
+                "always report 0.")
+        return warnings
+
+    def control_routes(self) -> Dict[str, str]:
+        # Canonical action -> this engine's route.  The action name is shared
+        # with every other adaptor; only the path is engine-specific.
+        return {
+            "drop_cache": "/flush_cache",
+            "pause": "/pause_generation",
+            "resume": "/continue_generation",
+        }
+
+    def storage_clear_route(self) -> Optional[str]:
+        # HiCache L3 bytes survive /flush_cache; this clears the backend.
+        return "/hicache/storage-backend/clear"
