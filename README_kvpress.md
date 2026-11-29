@@ -1,0 +1,339 @@
+# kvpress
+
+`tokpress` 的引擎感知包装层：
+
+1. **自动探测**端点背后是 SGLang 还是 vLLM（不需要命令行指定引擎）；
+2. 生成该引擎需要的请求参数（例如 SGLang 的 `return_cached_tokens_details`）；
+3. 调用 `tokpress` 发送确定性请求；
+4. 采集引擎 telemetry，从回执的原始块里做缓存层级归属；
+5. 可选地执行**受门控**的引擎控制动作（flush/reset）。
+
+初版只支持 **SGLang** 和 **vLLM**。探测不到就明确失败，不会退化成“一个能跑但没有
+层级信息的通用适配器”。
+
+## 为什么要拆开
+
+SGLang 的 `/server_info` 与 `sglext.cached_tokens_details` 能给出 `device / host /
+storage` 三层命中；vLLM（本版本实测 0.31.0）只在响应里可能给
+`usage.prompt_tokens_details.cached_tokens` 一个总数，且其部署未必开启。把这种差异
+放进发送器会让它变成一个引擎分支集合。因此：
+
+- `tokpress`：零引擎知识，只透传原始字段；
+- `kvpress`：唯一懂引擎的地方，层级归属是**读取结果文件后的纯函数**，旧 run 可以
+  离线重算。
+
+## 自动探测
+
+`kvpress detect` 只发只读 GET：`/v1/models`、`/server_info`、`/version`、`/metrics`。
+**绝不访问控制路由**——SGLang 的 `/flush_cache` 同时接受 GET，一次“能力探测”就会
+清空缓存并毁掉下一轮 cold 基线。
+
+判定规则：
+
+| 证据 | 结论 | 置信度 |
+|---|---|---|
+| `/server_info` 含 `max_total_num_tokens` 或 `/metrics` 有 `sglang:` 前缀 | sglang | high |
+| `/metrics` 有 `vllm:` 前缀，或 `/version` + `owned_by=vllm` | vllm | high / medium |
+| 两者同时成立（常见于混合后端网关） | 直接报错，拒绝猜测 | — |
+| 都不成立 | 报错并列出证据链 | — |
+
+结果按 `endpoint + api_key 指纹` 缓存 30 分钟（`runs/detect-*.json`），
+`--refresh` 强制重探。
+
+```bash
+./kvpress detect --endpoint http://192.0.2.10:19000
+./kvpress detect --endpoint http://192.0.2.10:8000 --json
+```
+
+## 能力矩阵（实测）
+
+| 能力 | SGLang 0.5.22 | vLLM 0.31.0 |
+|---|---|---|
+| 层级拆分 | `sglext.cached_tokens_details`（需 `--enable-cache-report`） | 无 |
+| 命中总数 | `usage.prompt_tokens_details.cached_tokens` | 可能缺省 |
+| telemetry | `/server_info`、`/metrics`（`prefill_effective_tokens_total{mode=...}`） | `/metrics`（`cache_config_info`、`prefix_cache_hits_total`、`spec_decode_*`、`engine_sleep_state`） |
+| 控制 | `drop_cache`、`pause`、`resume` | `drop_cache`、`sleep`、`wake`（随部署，可能 404） |
+| `--cache-layer` 安置 | `kv_evictable/available` + HiCache 指标 | `kv_cache_usage_perc` + native offload 指标 |
+| 预测解码告警 | `speculative_algorithm` | `vllm:spec_decode_num_drafts_total` |
+
+SGLang 的层级归属会与 metrics 增量**交叉校验**：逐请求 `device/host/storage` 之和
+应等于 `prefill_effective_tokens_total` 对应 mode 的增量；不一致会在报告里标 warning。
+
+vLLM 的命中无法按请求归属：报告给 `tier=unavailable, confidence=low`，并把
+`prefix_cache_hits_total` / `queries_total` 的增量放进 “Aggregate cache counters”。
+
+## run
+
+```bash
+./kvpress run --config experiments/sglang-19000.toml
+```
+
+```toml
+[run]
+label = "sglang-19000"
+dataset = "datasets/dataset-...-b8e33ef4.ids"
+prompt_tokens = 4096
+num_requests = 1
+dataset_offset = 0        # 请求 i 用第 offset+i 行，行不循环
+capture_raw = "first"
+verify_dataset = false
+
+[target]
+endpoint = "http://192.0.2.10:19000"
+model = "qwen3.8-27b-int4"      # 空则走 /v1/models
+
+[telemetry]
+metrics = true
+server_info = true
+
+```
+
+`[run].dataset_offset` 与 `[run].num_requests` 一起决定本次取哪些行：
+请求 *i* 使用数据集第 `offset+i` 行，**绝不循环**；`offset + num_requests` 超过
+`row_count` 时 `tokpress` 在发请求前就报错。扫描式实验可以每条命令递增 offset：
+
+```bash
+./kvpress run --config experiments/sglang-19000.toml --dataset-offset 8  --label sweep-08
+./kvpress run --config experiments/sglang-19000.toml --dataset-offset 16 --label sweep-16
+```
+
+流程：探测 → 组装 `tokpress send`（注入 adaptor 的 `--request-extra`）→ 采前快照 →
+执行 → 读新结果文件 → 采后快照 → 归属 → 写
+`runs/kvpress-<label>-<stamp>.analysis.json` 并打印 Markdown。
+
+## analyze（不重跑）
+
+```bash
+./kvpress analyze runs/tokpress-*.json                       # 按 run.endpoint 重新探测
+./kvpress analyze runs/tokpress-*.json --engine sglang       # 离线，不联网
+```
+
+归属规则升级后可以直接重算历史结果。
+
+### run 的参数覆盖
+
+### 参数覆盖与纯命令行运行
+
+`--config` 是可选的：`[run]` / `[target]` / `[telemetry]` 里的每一项都有同名 CLI
+参数，**CLI 优先于 TOML**。只给必要项也能跑：
+
+```bash
+./kvpress run \
+  --endpoint http://192.0.2.10:19000 --model qwen3.8-27b-int4 \
+  --dataset datasets/dataset-...-b8e33ef4.ids \
+  --prompt-tokens 4096 --num-requests 4 --dataset-offset 0 \
+  --capture-raw first
+```
+
+| TOML | CLI | 说明 |
+| --- | --- | --- |
+| `[run].dataset` | `--dataset` | 数据集 `.ids` |
+| `[run].prompt_tokens` | `--prompt-tokens` | 每请求 token 数 |
+| `[run].num_requests` | `--num-requests` | 在途请求数（1–128） |
+| `[run].dataset_offset` | `--dataset-offset` | 起始行，行不循环 |
+| `[run].decode_tokens` | `--decode-tokens` | decode 的 max_tokens |
+| `[run].label` | `--label` | 输出文件标签 |
+| `[run].capture_raw` | `--capture-raw` | `none` / `first` / `all` |
+| `[run].request_extra` | `--request-extra` | 可重复；整体替换 TOML 列表 |
+| `[run].verify_dataset` | `--verify-dataset` / `--no-verify-dataset` | 发送前校验哈希 |
+| `[target].endpoint` | `--endpoint` | 服务地址 |
+| `[target].model` | `--model` | 模型名 |
+| `[target].api_key` | `--api-key` | Bearer token |
+| `[target].timeout` | `--timeout` | 请求超时（秒） |
+| `[target].insecure` | `--insecure` / `--no-insecure` | 跳过 TLS 校验 |
+| `[telemetry].metrics` | `--metrics` / `--no-metrics` | 采集 `/metrics` |
+| `[telemetry].server_info` | `--server-info` / `--no-server-info` | 采集 `/server_info` |
+
+扫描实验示例：
+
+```bash
+./kvpress run --config experiments/sglang-19000.toml --dataset-offset 8 --num-requests 4
+```
+
+## control
+
+```bash
+./kvpress control drop_cache --endpoint http://192.0.2.10:19000 --dry-run
+./kvpress control drop_cache --endpoint http://192.0.2.10:19000
+```
+
+动作名是引擎无关的；具体路由由 adaptor 决定，用户不需要记 `/flush_cache` 还是
+`/reset_prefix_cache`。
+
+| 动作 | 支持的引擎 | 效果 |
+| --- | --- | --- |
+| `drop_cache` | SGLang / vLLM | 让**引擎内存里**的前缀缓存失效（SGLang 为 HBM+host，vLLM 为 GPU 块）；不做任何跨层搬运 |
+| `pause` | SGLang | 停止接纳新请求，在途请求挂起直到 `resume` |
+| `resume` | SGLang | 恢复调度 |
+| `sleep` | vLLM | 引擎休眠并释放 GPU 内存（需 `--enable-sleep-mode` 启动） |
+| `wake` | vLLM | 唤醒休眠引擎并恢复内存 |
+
+### drop_cache 到底做了什么
+
+**不是把 KV 从 HBM「挤」到 L2/L3，也不是删除所有层的 KV。** 它是让引擎内存里的前缀
+缓存失效，不产生任何数据搬运：
+
+- **SGLang** 走 `POST /flush_cache`：重置 radix tree、清空 device KV pool 与 host
+  内存池、清空 allocator，并 `empty_cache()` 释放 CUDA 缓存。有在途请求时引擎
+  会拒绝（HTTP 400），不会偷偷只清一半。
+- **vLLM** 走 `POST /reset_prefix_cache`：丢弃 prefix cache 的哈希/块映射并把块放回
+  空闲队列；KV 内存池本身仍然分配着，也不做 offload。
+
+关键差异在 **L3**：
+
+- SGLang 的 HiCache 存储后端（本机是 Mooncake）**不会被 `/flush_cache` 清空**。
+  如果之前是 `write_through`，这些 KV 仍然留在 L3；下一次请求可能直接命中 L3
+  （报告里 `tier=storage`），而不是冷启动。本工具实测到过这种情况：flush 之后
+  第一次请求的 `cached_tokens=4032`、`tier=storage`。
+- 需要真正的冷启动时，再加 `--include-storage`：
+
+```bash
+./kvpress control drop_cache --endpoint http://192.0.2.10:19000 --include-storage
+```
+
+该选项在 SGLang 上追加 `POST /hicache/storage-backend/clear`。注意它清的是**整个
+存储后端**（Mooncake 的 keyspace），会影响共用该后端的其它实例，通常只应在独占
+测试环境使用。vLLM 没有对应的清理路由，传该选项会直接报错。
+
+- `control` 子命令即显式意图，不再要求额外的确认参数；
+- `--dry-run` 只解析引擎与路由（含 `--include-storage` 的第二个路由），不发送请求；
+- 每次动作前后各采一次 telemetry，审计写 `runs/control-<action>-<stamp>.json`；
+- 路由未注册（404/405）时返回 `unsupported`，不做猜测性重试。
+
+## run --cache-layer：把本次 run 的 KV 放到 host / storage
+
+`run` 正常发完 warm 请求后，把**这批请求**的 KV 安置到指定层级，再由服务端回执
+验证。`device` 是默认值（什么都不做）；能力不支持时直接拒绝，不会静默降级。
+
+```bash
+./kvpress run --config experiments/sglang-router.toml --cache-layer host --cache-verify
+./kvpress run --config experiments/sglang-router.toml --cache-layer storage --cache-verify
+```
+
+### host：精确压力挤出（eviction-fill）
+
+两版引擎都没有“把 KV 从 HBM 搬到 host”的公开命令，SGLang 的 `/flush_cache` 是
+删除而不是下沉，所以 host 层用**按容量计划的最小挤出**：
+
+- **SGLang**：warm 行是 device 上最新的条目；只需填满空闲槽
+  `F = sglang:kv_available_tokens`、再分配“比 warm 更老”的部分
+  `max(0, E − warm)`（`E = sglang:kv_evictable_tokens`）加一个 page，warm 必然
+  开始淘汰：`target = F + max(0, E − warm) + page`（按 capacity 封顶）。
+- **vLLM**：同一公式，`free = (1 − usage_perc) × kv_cache_size_tokens`，
+  按 `block_size` 向下对齐。
+- 指标缺失（PD router 的 worker 没开 `--enable-metrics`）时退化为**容量兜底
+  计划**：假设服务空闲独占，按 `max_total_num_tokens` 灌满整个 device 池，
+  报告中 `estimated=true` 并有显式 warning。
+
+filler 行**保证不是 warm 行**：从 dataset 里取 warm 窗口
+`[dataset_offset, dataset_offset+num_requests)` 之外的行（默认从窗口末尾起、到
+尾部回绕），分批（`--filler-chunk`，默认 64000，受模型上下文截断）经
+`tokpress send` 发出；每批用服务端回执统计**实际新分配**的 token
+（`cached_tokens` 分类，vLLM 用 `prefix_cache_hits_total` 增量），整行已被缓存
+则跳过（连续 32 行无新分配即停止），达到 target 即停。服务
+running/waiting 非 0 直接拒绝。
+
+已知边界：SGLang 挂 L3 且 `write_through` 时，filler 的备份也会流经 host；若
+host 池小于挤出流量，warm 的 host 副本会被 host LRU 再次挤掉、落到 storage。
+`--cache-verify` 对 host 层是**严格判定**（`device==0 且 host>0` 才算数），
+落到 L3 会报 `past_host` warning——“挤出去了，但没留在内存里”。
+
+### achieved 结局码
+
+`achieved` 先描述分配进度（`squeezed`/`partial`/`failed`/`nothing-to-squeeze`/
+`dropped`），带 `--cache-verify` 时再升级为安置结论：
+
+| 值 | 含义 |
+|---|---|
+| `squeezed-to-host` | 回放 `device=0, host>0`：KV 确实留在了内存（host 层） |
+| `squeezed-reloaded` | 回放命中但该引擎把重载页计入 device（PD router 实测如此）；挤出算术已达成，故判定为来自 HBM 之下、回放时读回 |
+| `squeezed-partial` | 部分行留在 host |
+| `past-host` | 回放只从 L3 命中：没留在内存 |
+| `evicted-lost` / `dropped-lost` | 回放全 miss：KV 离开了 device 且没有任何层接住（此部署 host 装不下 + L3 未命中） |
+| `dropped-to-storage` | storage 层验收通过：device/host 已清空，回放仍命中（来自 L3） |
+
+### storage：drop_cache 下沉（只属于 SGLang + HiCache L3）
+
+指定 `--cache-layer storage` 时不再灌 filler：直接调用 control 的
+`drop_cache`（SGLang `/flush_cache`，PD router 会广播到全部 worker），使 device
+与 host 层同时失效，而 L3（Mooncake）不受影响——KV 只留在 storage。vLLM 的
+native offload 到 CPU 为止，没有 storage 层，直接拒绝。
+
+### --cache-verify：确认-放置-回放三段协议
+
+回放本身既是测量也是污染（miss 会重新计算并把 KV 塞回缓存），而 PD prefill
+对 radix cache 的提交是**迟到**的（实测要再等 1~2 个请求才可见）。因此
+`--cache-verify` 分三段：
+
+1. **确认**：放置前先重发 warm 窗口，直到服务端自己把这些行报成缓存命中
+   （最多 3 次）；确认不了 → 记 warning，回放结论仅作参考，achieved 不升级；
+2. **放置**：挤出或 drop_cache；
+3. **一次权威回放**：前置状态已被确认，放置后的单次回放即结论，不再重试
+   污染状态。
+
+- SGLang：用 `cached_tokens_details` 给出精确证据（host 层期望
+  `device=0, host>0`；storage 层期望 `device=0, host=0, storage>0`）。
+- vLLM：没有 per-request 层级，改比 `kv_offload_load_bytes_total` 增量。
+- **探测本身会改变状态**：命中 host/L3 后引擎会把 KV 拉回 HBM（报告 note 中
+  注明）。
+
+### 全部层级都不命中时的排障
+
+如果 `--cache-verify` 连续在 write_through / write_back 两种策略下都得到
+`evicted-lost`（回放全量重算、details 从不出现 `host>0` 或 `storage>0`），说明
+该部署的**下层数据通路**没有工作，而不是挤出算术的问题（算术由服务端确认的
+新分配数背书）。按序检查：
+
+1. 给 worker 加 `--enable-metrics`，看 `sglang:hicache_host_total_tokens` /
+   `hicache_host_used_tokens`：total=0 或 used 恒 0 → host 池根本没分配成功；
+2. 服务端日志搜 `KV subtree dropped without backup` /
+   `write_back: backup failed`（host 空间不足或备份失败时逐树丢弃）；
+3. 试改 `--hicache-io-backend`（本部署用 kernel + page_first 布局）；
+4. 摘掉 `--hicache-storage-backend` 重启做隔离：host 命中恢复 → 是 L3 挂载
+   路径的问题；仍不命中 → 引擎版本的 demote/host 检索缺陷；
+5. L3（Mooncake）读侧：确认 storage master（本部署 127.0.0.1:50051）健康——
+   本部署从未返回过一次 storage 命中。
+
+### PD 分离与非 PD 分离
+
+- 非 PD：直接探测 sglang/vLLM 实例，`/v1/completions` + token id。
+- 未开 `--enable-cache-report` 的 sglang：completions 传输在这类部署上拿不到
+  逐请求缓存明细（usage 里没有 `prompt_tokens_details`，实测请求级 extra 也
+  无效），探测时自动切 `--api generate`（`/generate` 的
+  `cached_tokens_details` 不受该开关影响）；
+- PD（sgl-router）：`/server_info` 返回 `router_manager` 时自动读 `/workers`，
+  选 **prefill worker** 作为 cache 状态来源（KV 留在 prefill 的 radix cache）；
+  router 的 completions 会拒绝 token-id 数组（实测 422），工具自动切换
+  `tokpress --api generate`（`/generate` + `input_ids`）；`drop_cache` 走 router
+  的 `/flush_cache`（广播所有 worker）。decode worker 没有前缀缓存，不参与。
+
+报告：`runs/kvpress-cache-layer-<label>-<stamp>.json`
+（`kvpress.cache_layer/1`），包含请求层级、计划/filler 进度、drop_cache 审计、
+回放样本（device/host/storage 明细）、before/after 状态和全部 warning。
+
+## 输出
+
+`kvpress run` 的 console 只打印三张表：
+
+1. `#### TTFT / Latency`：n、mean、p50/p90/p95/p99、min/max；
+2. `#### Cache tiers`：tier、请求数、命中 token 数；
+3. `#### Per-request`：行号、状态、prompt token、TTFT、latency、completion、**device / host / storage 各自的命中 token 数**、tier。
+
+`tokpress` 自己的完整报告不会打到 console；需要细节时看结果文件，或加
+`--verbose` 让探测与 telemetry 过程输出到 stderr。
+
+`runs/kvpress-<label>-<stamp>.analysis.json`（`kvpress.analysis/1`）保留全部细节：
+
+- `detection`：引擎、置信度、证据链、能力；
+- `run.summary`：来自 tokspress 的原始汇总 + `result_path`；
+- `attribution` / `attributions`：每请求 tier、token 数、confidence、证据；
+- `cross_check`：SGLang 的指标交叉校验；
+- `aggregate_cache`：vLLM 的聚合计数器增量；
+- `telemetry.before/after`、`preflight`（确定性告警）、`warnings`。
+
+## 已知边界
+
+- 探测依赖非标准端点，引擎版本差异大；全部“存在才用”，失败 fail closed。
+- 网关/混合后端只能给出低置信度并显式警告，不承诺“引擎均一”。
+- 控制动作改变服务端状态，只在显式授权下执行。
+- vLLM 的 `prompt_tokens_details` 是否出现取决于部署参数，报告会明确标注 unknown。
