@@ -88,7 +88,7 @@ def tokspress_argv(run_cfg: Dict[str, Any], target: Dict[str, Any],
             argv += [flag, str(run_cfg[key])]
     if run_cfg.get("dataset_offset") is not None:
         argv += ["--dataset-offset", str(run_cfg["dataset_offset"])]
-    if run_cfg.get("verify_dataset", True):
+    if run_cfg.get("verify_dataset", False):
         argv += ["--verify-dataset"]
     else:
         argv += ["--no-verify-dataset"]

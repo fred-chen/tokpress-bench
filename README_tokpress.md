@@ -13,14 +13,14 @@ tokpress **不知道**引擎是 SGLang 还是 vLLM，不做缓存分层判断，
 ```bash
 # 1) 生成固定数据集（内容寻址，同名即同内容）
 ./tokpress dataset make --tokenizer Qwen/Qwen3-14B
-#    -> datasets/dataset-Qwen3-14B-rows128-len1000000-6a89afd6.ids
+#    -> datasets/dataset-Qwen3-14B-rows512-len1000000-6a89afd6.ids
 
 # 2) 查看元数据
-./tokpress dataset show datasets/dataset-Qwen3-14B-rows128-len1000000-6a89afd6.ids
+./tokpress dataset show datasets/dataset-Qwen3-14B-rows512-len1000000-6a89afd6.ids
 
 # 3) 发送
 ./tokpress send \
-  --dataset datasets/dataset-Qwen3-14B-rows128-len1000000-6a89afd6.ids \
+  --dataset datasets/dataset-Qwen3-14B-rows512-len1000000-6a89afd6.ids \
   --prompt-tokens 8192 --num-requests 8 \
   --endpoint http://192.0.2.10:19000 --model qwen3.8-27b-int4 \
   --request-extra '{"return_cached_tokens_details": true}'
@@ -54,7 +54,7 @@ tokpress **不知道**引擎是 SGLang 还是 vLLM，不做缓存分层判断，
 子命令：
 
 ```bash
-./tokpress dataset make    --tokenizer <HF id|目录> [--rows 128] [--row-tokens 1000000] [--seed 1234]
+./tokpress dataset make    --tokenizer <HF id|目录> [--rows 512] [--row-tokens 1000000] [--seed 1234]
 ./tokpress dataset show    <file.ids> [--json] [--verify]
 ./tokpress dataset convert <old.bin>          # 旧文件只换 footer，载荷不动
 ```
@@ -78,7 +78,7 @@ tokpress **不知道**引擎是 SGLang 还是 vLLM，不做缓存分层判断，
 | `--capture-raw` | `none` / `first`（默认，存首尾事件+usage/sglext/meta_info）/ `all`（另写 `-events.jsonl.gz`） |
 | `--label` | 结果文件名标签 |
 | `--api-key` | Bearer；否则读 `TOKPRESS_API_KEY` / `OPENAI_API_KEY` |
-| `--verify-dataset` | 发送前重算载荷 sha256 |
+| `--verify-dataset` / `--no-verify-dataset` | 发送前重算载荷 sha256（**默认关**：文件名摘要已隐含内容身份，共享前缀数据集首尾采样即可） |
 | `--dry-run` / `--verbose` | 只打印计划 / 详细日志 |
 
 `--request-extra` 不允许覆盖 `prompt` 和 `stream`：显式 token-id 输入与流式回执是
@@ -102,7 +102,7 @@ JSON 结构（`tokpress.result/1`）：
   "version": "0.1.0",
   "run": {"label": "...", "endpoint": "...", "model": "...",
           "model_source": "cli|auto|empty", "config_digest": "sha256:..."},
-  "dataset": {"path": "...", "dataset_sha256": "...", "rows": 128, "row_len": 1000000},
+  "dataset": {"path": "...", "dataset_sha256": "...", "rows": 512, "row_len": 1000000},
   "summary": {"ok": 8, "failed": 0, "wall_s": 0.42,
               "ttft_ms": {...}, "latency_ms": {...},
               "cached_tokens_total": 4032},

@@ -65,7 +65,7 @@ IDS_META_MAGIC = b"TOKPRESS"         # 8-byte footer magic
 LEGACY_IDS_FORMAT = "kvcache-bench-ids-v2"
 LEGACY_IDS_META_MAGIC = b"KVDSMETA"  # accepted by `dataset convert` only
 GENERATOR = "uniform-normal-ids-v1"
-DEFAULT_ROWS = 128
+DEFAULT_ROWS = 512
 DEFAULT_ROW_TOKENS = 1_000_000
 DEFAULT_SEED = 1234
 CHUNK_TOKENS = 1_000_000
@@ -559,7 +559,7 @@ DEFAULTS: Dict[str, Any] = {
     "request_extra": [],
     "capture_raw": "first",
     "ignore_eos": True,
-    "verify_dataset": True,
+    "verify_dataset": False,
     "dry_run": False,
     "verbose": False,
 }
@@ -779,7 +779,9 @@ def build_parser(defaults: Dict[str, Any],
                    help="set ignore_eos for decode requests")
     p.add_argument("--verify-dataset", action=argparse.BooleanOptionalAction,
                    default=defaults["verify_dataset"],
-                   help="re-hash the dataset payload against its metadata")
+                   help="re-hash the dataset payload against its metadata "
+                        "(default off; integrity is implied by the filename "
+                        "digest) ")
     p.add_argument("--dry-run", action=argparse.BooleanOptionalAction,
                    default=defaults["dry_run"],
                    help="validate dataset and show the request plan; send nothing")

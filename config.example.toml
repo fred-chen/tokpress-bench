@@ -14,7 +14,7 @@ mode = "prefill"           # prefill (max_tokens=1) | decode
 decode_tokens = 1
 
 label = "example"
-verify_dataset = true
+verify_dataset = false
 ignore_eos = true
 capture_raw = "first"      # none | first | all
 dry_run = false

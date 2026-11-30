@@ -135,7 +135,7 @@ server_info = true
 | `[run].label` | `--label` | 输出文件标签 |
 | `[run].capture_raw` | `--capture-raw` | `none` / `first` / `all` |
 | `[run].request_extra` | `--request-extra` | 可重复；整体替换 TOML 列表 |
-| `[run].verify_dataset` | `--verify-dataset` / `--no-verify-dataset` | 发送前校验哈希 |
+| `[run].verify_dataset` | `--verify-dataset` / `--no-verify-dataset` | 发送前校验哈希（默认关） |
 | `[target].endpoint` | `--endpoint` | 服务地址 |
 | `[target].model` | `--model` | 模型名 |
 | `[target].api_key` | `--api-key` | Bearer token |

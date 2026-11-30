@@ -11,7 +11,7 @@ mode = "prefill"
 label = "ai4090"
 
 request_extra = ['{"return_cached_tokens_details": true}']
-verify_dataset = true
+verify_dataset = false
 capture_raw = "first"
 
 [dataset]

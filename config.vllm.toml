@@ -11,7 +11,7 @@ num_requests = 1
 mode = "prefill"
 label = "vllm-8000"
 
-verify_dataset = true
+verify_dataset = false
 capture_raw = "first"
 
 [dataset]

@@ -243,6 +243,31 @@ def test_cli_overrides_config(workdir, dataset, sglang_server):
     assert "--dataset-offset 2" in proc.stdout
 
 
+def test_verify_dataset_off_by_default(workdir, dataset, sglang_server):
+    # config without verify_dataset, no CLI flag: integrity checking is
+    # opt-in (the filename digest already pins the content)
+    path = workdir / "exp.toml"
+    path.write_text("""
+[run]
+label = "noverify"
+dataset = "%s"
+prompt_tokens = 32
+num_requests = 1
+
+[target]
+endpoint = "%s"
+model = "mock"
+
+[telemetry]
+metrics = true
+""" % (dataset, sglang_server.endpoint))
+    proc = run_kvpress(workdir, "run", "--config", str(path), "--dry-run")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "--no-verify-dataset" in proc.stdout
+    assert "--verify-dataset" not in proc.stdout.replace("--no-verify-dataset",
+                                                         "")
+
+
 def test_prompt_tokens_must_be_positive(workdir, dataset, sglang_server):
     config = experiment(workdir / "exp.toml", dataset, sglang_server.endpoint,
                         "base")
