@@ -475,6 +475,33 @@ def _confirm_warm(experiment, detection, adaptor, endpoint, api_key,
     return {"confirmed": confirmed, "attempts": attempts}
 
 
+def _placement_verdict(layer, achieved, ok_all, host_hits, past_host, n,
+                       any_cached, pre_confirmed):
+    """Replay evidence outranks the allocation counter.
+
+    Every probe reading device==0 && host>0 proves L2 residency whatever
+    churn evicted the device copy (prefill allocations, or L3 load-backs
+    whose tokens the filler counter skipped).  Where the replay cannot
+    prove it -- device>0 reloads, mixed results -- only a completed
+    placement step ("squeezed"/"dropped") lends credit.
+    """
+    if not n or not pre_confirmed:
+        return achieved
+    if layer == "host":
+        if ok_all and host_hits == n:
+            return "squeezed-to-host"
+        if ok_all and achieved == "squeezed":
+            return "squeezed-reloaded"
+        if past_host == n:
+            return "past-host"
+        if achieved == "squeezed":
+            return "squeezed-partial" if any_cached else "evicted-lost"
+        return achieved
+    if layer == "storage" and achieved == "dropped":
+        return "dropped-to-storage" if ok_all else "dropped-lost"
+    return achieved
+
+
 def _verify(experiment, detection, adaptor, doc, endpoint, tbase, api_key,
             insecure, layer, offset, num_requests, prompt_tokens, stamp,
             base_label, warnings, verbose, pre_confirmed=False) -> None:
@@ -560,24 +587,11 @@ def _verify(experiment, detection, adaptor, doc, endpoint, tbase, api_key,
     load_delta = (load_after - load_before
                   if load_before is not None and load_after is not None
                   else None)
-    # Refine the allocation-level verdict into a placement verdict.  Only
-    # a completed placement step ("squeezed"/"dropped") gets re-labelled;
-    # partial/failed allocations keep their own achieved value.
-    if samples and pre_confirmed:
-        if layer == "host" and doc.get("achieved") == "squeezed":
-            if ok_all:
-                doc["achieved"] = (
-                    "squeezed-to-host" if host_hits == len(samples)
-                    else "squeezed-reloaded")
-            elif past_host == len(samples):
-                doc["achieved"] = "past-host"
-            elif any((e.get("cached_tokens") or 0) > 0 for e in samples):
-                doc["achieved"] = "squeezed-partial"
-            else:
-                doc["achieved"] = "evicted-lost"
-        elif layer == "storage" and doc.get("achieved") == "dropped":
-            doc["achieved"] = ("dropped-to-storage" if ok_all
-                                else "dropped-lost")
+    # Refine the allocation-level verdict into a placement verdict.
+    doc["achieved"] = _placement_verdict(
+        layer, doc.get("achieved"), ok_all, host_hits, past_host,
+        len(samples), any((e.get("cached_tokens") or 0) > 0
+                          for e in samples), pre_confirmed)
     doc["verify"] = {
         "attempts": attempts,
         "pre_confirmed": pre_confirmed,

@@ -41,6 +41,37 @@ def _run(workdir: Path, *args):
 
 
 # -- planner math --------------------------------------------------------
+def test_placement_verdict_evidence_over_counters():
+    from kvpress_pkg.cache_layer import _placement_verdict as v
+
+    # the ai4090 case: every filler row was >=75% cached (allocated 0,
+    # achieved "failed") but the load-back churn really evicted the device
+    # copy and the replay proves L2 residency -> upgrade on evidence
+    assert v("host", "failed", True, 1, 0, 1, True, True) == \
+        "squeezed-to-host"
+    assert v("host", "partial", True, 4, 0, 4, True, True) == \
+        "squeezed-to-host"
+    # pure host hits are required for the no-credit upgrade: reloads
+    # (device hits) and misses stay at the allocation verdict
+    assert v("host", "failed", True, 0, 0, 2, True, True) == "failed"
+    assert v("host", "partial", False, 1, 0, 2, True, True) == "partial"
+    # below-host on every row is L3 evidence regardless of allocation
+    assert v("host", "failed", False, 0, 3, 3, True, True) == "past-host"
+    # credit paths keep their labels
+    assert v("host", "squeezed", True, 1, 0, 2, True, True) == \
+        "squeezed-reloaded"
+    assert v("host", "squeezed", False, 0, 0, 2, False, True) == \
+        "evicted-lost"
+    assert v("host", "squeezed", False, 0, 0, 2, True, True) == \
+        "squeezed-partial"
+    # without pre-confirm nothing is provable
+    assert v("host", "failed", True, 1, 0, 1, True, False) == "failed"
+    # storage unchanged: a failed drop is not papered over
+    assert v("storage", "dropped", True, 0, 0, 1, True, True) == \
+        "dropped-to-storage"
+    assert v("storage", "failed", True, 0, 0, 1, True, True) == "failed"
+
+
 def test_sglang_cache_layers():
     from kvpress_pkg.adaptors.sglang import SGLangAdaptor
 
