@@ -111,8 +111,9 @@ def validate_experiment(experiment: Dict[str, Any],
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise SystemExit("%s: filler_chunk must be an integer >= 1"
                              % where)
-    if run.get("cache_verify") is None:
-        run["cache_verify"] = False
+    # cache_verify stays tri-state (None/True/False): run_experiment flips
+    # None to True only for --cache-layer host|storage; plain runs keep the
+    # falsy default.
     extras = run.get("request_extra") or []
     if isinstance(extras, str):
         extras = [extras]
@@ -184,6 +185,7 @@ def run_experiment(experiment: Dict[str, Any], dry_run: bool = False,
          % (detection.engine, detection.confidence, detection.endpoint))
 
     run_cfg["request_api"] = detection.request_api
+    layer = str(run_cfg.get("cache_layer") or "device")
     extras = request_extras_for(adaptor, detection, run_cfg.get("request_extra"))
     if extras:
         log("request extras: %s"
@@ -198,10 +200,44 @@ def run_experiment(experiment: Dict[str, Any], dry_run: bool = False,
         print("engine:   %s (%s)" % (detection.engine, detection.confidence))
         print("endpoint: %s" % detection.endpoint)
         print("tokpress: %s" % " ".join(argv[1:]))
+        if layer in ("host", "storage") and run_cfg.get(
+                "cache_preflush", True):
+            print("preflush: drop_cache before the measured run "
+                  "(--no-cache-preflush to keep current cache state)")
         print("evidence:")
         for line in detection.evidence:
             print("  - %s" % line)
         return {"dry_run": True}
+
+    if layer in ("host", "storage"):
+        if run_cfg.get("cache_verify") is None:
+            # Placement is a state-machine over server-side caches: prove
+            # the landing tier unless the user explicitly opts out.
+            run_cfg["cache_verify"] = True
+        if run_cfg.get("cache_preflush", True):
+            if "drop_cache" in ((detection.capabilities or {})
+                                .get("control") or []):
+                from .control import run_control
+                audit = run_control(detection.endpoint, "drop_cache",
+                                    api_key=api_key, insecure=insecure,
+                                    refresh=False)
+                run_cfg["preflush_audit"] = {
+                    "ok": bool(audit.get("ok")),
+                    "route": audit.get("route"),
+                    "audit_path": audit.get("audit_path"),
+                    "error": audit.get("error"),
+                }
+                if not audit.get("ok"):
+                    raise SystemExit(
+                        "cache-layer pre-run drop_cache failed: %s (retry "
+                        "with --no-cache-preflush to place onto the current "
+                        "cache state instead)" % audit.get("error"))
+                log("cache-layer preflush: device+host invalidated, "
+                    "placement starts clean")
+            else:
+                run_cfg["cache_preflush"] = False
+                log("engine cannot drop_cache: placement will reuse the "
+                    "existing device/host state (budget gate still applies)")
 
     telemetry_cfg = experiment["telemetry"]
     caps = detection.capabilities or {}

@@ -133,13 +133,54 @@ def test_run_cache_layer_host_end_to_end(workdir, dataset, small_sglang):
     assert reports, proc.stdout
     doc = json.loads(reports[-1].read_text())
     assert doc["method"] == "eviction-fill"
+    # method-1 placement: pre-run drop_cache, so the host starts empty and
+    # only the warm copy occupies it before the squeeze
+    assert doc["preflush"]["ok"] is True
+    assert doc["state_before"]["host_used"] == 32
     # warm used 32 tokens on a 128-token device: free(96) + 0 older + 1 page
     assert doc["plan"]["target_tokens"] == 96 + 16
     assert doc["filler"]["allocated_tokens"] >= doc["plan"]["target_tokens"]
     assert 0 not in doc["filler"]["rows_used"]  # fillers never reuse warm row
+    # descending walk: freshest rows (below-high end) come first
+    assert doc["filler"]["rows_used"] == [7, 6, 5, 4][:len(
+        doc["filler"]["rows_used"])]
+    assert doc["filler"]["served_tokens"] >= doc["plan"]["target_tokens"]
     assert doc["verify"]["tier_counts"].get("host") == 1
     assert doc["verify"]["samples"][0]["device"] == 0
     assert doc["verify"]["samples"][0]["host"] == 32
+
+
+def test_cache_layer_defaults_verify_and_skips_without_flag(workdir, dataset,
+                                                            small_sglang):
+    # --cache-verify now defaults ON for cache-layer runs
+    config = _experiment(workdir / "e.toml", dataset, small_sglang.endpoint,
+                         "cl-def")
+    proc = _run(workdir, "run", "--config", str(config), "--refresh",
+                "--cache-layer", "host", "--no-cache-preflush",
+                "--filler-chunk", "32", "--dataset-offset", "2")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    reports = sorted(workdir.glob("runs/kvpress-cache-layer-cl-def-*.json"))
+    doc = json.loads(reports[-1].read_text())
+    assert doc["verify"] is not None          # verify defaulted on
+    assert doc["preflush"] is None            # explicitly skipped
+    assert doc["preflush_skipped"] is True
+
+
+def test_cache_layer_host_budget_gate_refuses(workdir, dataset):
+    # host too small to hold fillers+warm even after preflush: refusing is
+    # the honest answer -- squeezing anyway would evict the (oldest) warm
+    # host copy and land it in L3, the exact silent failure method 1 removes
+    srv = MockEngine("sglang", ["--device-capacity", "128",
+                                "--host-capacity", "40"])
+    try:
+        config = _experiment(workdir / "e.toml", dataset, srv.endpoint,
+                             "cl-tight")
+        proc = _run(workdir, "run", "--config", str(config), "--refresh",
+                    "--cache-layer", "host", "--filler-chunk", "32")
+        assert proc.returncode != 0
+        assert "cannot absorb the squeeze" in (proc.stdout + proc.stderr)
+    finally:
+        srv.stop()
 
 
 def test_run_cache_layer_storage_uses_drop_cache(workdir, dataset,

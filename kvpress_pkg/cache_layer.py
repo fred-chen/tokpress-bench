@@ -110,8 +110,20 @@ def _model_context(endpoint: str, api_key: str, insecure: bool,
 
 def _filler_rows(row_count: int, offset: int, num_requests: int,
                  start: int) -> List[int]:
+    """Candidate filler rows, most-recently-unused first.
+
+    Walks DOWNWARD from the row just before the warm window (wrapping),
+    because tooling and prior experiments always consume rows upward from
+    0: the high rows are the freshest. Ascending walks re-send rows whose
+    KV still lives in the L3 backend (drop_cache does not clear L3), and
+    with prefetch_policy=wait_complete every such hit is loaded back into
+    the HOST pool at full prompt size -- turning cheap device churn into
+    expensive L2 churn and evicting the warm copy from L2.
+    `start` is kept for signature stability and ignored.
+    """
     warm = set(range(offset, min(offset + num_requests, row_count)))
-    order = [r for r in range(start, row_count)] + [r for r in range(0, start)]
+    order = [r for r in range(offset - 1, -1, -1)] \
+        + [r for r in range(row_count - 1, offset + num_requests - 1, -1)]
     return [r for r in order if r not in warm]
 
 
@@ -168,6 +180,8 @@ def apply_cache_layer(experiment: Dict[str, Any], detection: Any,
                  "prompt_tokens": int(dataset.get("prompt_tokens") or 0),
                  "device_tokens_est": warm_tokens},
         "method": None, "plan": None, "filler": None, "drop_cache": None,
+        "preflush": run_cfg.get("preflush_audit"),
+        "preflush_skipped": (run_cfg.get("cache_preflush", True) is False),
         "verify": None, "state_before": None, "state_after": None,
         "achieved": None, "warnings": warnings,
     }
@@ -215,6 +229,7 @@ def apply_cache_layer(experiment: Dict[str, Any], detection: Any,
 def _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
                   api_key, insecure, row_count, row_len, offset, num_requests,
                   warm_tokens, stamp, base_label, warnings, verbose) -> None:
+    run_cfg = experiment["run"]
     doc["method"] = "eviction-fill"
     before = capture(tbase, api_key, insecure, adaptor,
                      include_metrics=True, include_server_info=False)
@@ -243,11 +258,25 @@ def _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
     if not state.estimated and state.host_total and \
             state.host_used + plan.target_tokens + warm_tokens > \
             state.host_total:
-        warnings.append(
-            "the host tier (~%d tokens) is smaller than the squeeze volume; "
-            "with write_through backup the warm entries' host copies may be "
-            "evicted too and land in L3 -- check the Replay table"
-            % state.host_total)
+        # write_through makes every filler token land in L2 at insert time
+        # and the warm copy is the OLDEST host entry (written before the
+        # fillers, never refreshed by device hits): any host overflow at all
+        # evicts the target first. This is arithmetic, not a race -- refuse
+        # instead of guaranteeing an L3 landing the user did not ask for.
+        raise SystemExit(
+            "host tier cannot absorb the squeeze: host_used %s + fillers %s "
+            "+ warm %s > host_total %s. Start from a clean cache (default "
+            "preflush was %s) or size L2 larger (--hicache-size / "
+            "--hicache-ratio > device pool + warm); on a write_through "
+            "deployment there is no smaller squeeze that also evicts the "
+            "warm rows. --no-cache-preflush does not lift this gate."
+            % (state.host_used, plan.target_tokens, warm_tokens,
+               state.host_total,
+               "skipped (--no-cache-preflush)"
+               if run_cfg.get("cache_preflush") is False
+               else ("a pre-run drop_cache ran but the host still does not "
+                     "fit" if run_cfg.get("preflush_audit")
+                     else "not applicable")))
     if plan.target_tokens <= 0:
         doc["achieved"] = "nothing-to-squeeze"
         warnings.append("device cache is empty; nothing to squeeze")
@@ -276,6 +305,14 @@ def _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
     runs: List[str] = []
     skips = 0
     pos = 0
+    # Every filler token that lands in device is ALSO copied (fresh
+    # write-through insert) or loaded back (L3 hit under wait_complete)
+    # into the host pool: L2 churn tracks prompt volume sent, not device
+    # allocation. Stop one batch before overflow -- overflow would evict
+    # the oldest host entry, which is always the warm copy.
+    host_churn_budget = (None if state.estimated or not state.host_total
+                         else max(0, state.host_total - state.host_used))
+    served_total = 0
     while allocated < plan.target_tokens and pos < len(candidates):
         row = candidates[pos]
         pos += 1
@@ -283,6 +320,21 @@ def _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
                           min(chunk, plan.target_tokens - allocated))
         per_request -= per_request % plan.block_size
         per_request = max(plan.block_size, per_request)
+        if host_churn_budget is not None and \
+                served_total + per_request > host_churn_budget:
+            warnings.append(
+                "stopped fillers at %d/%d target tokens: the host tier "
+                "cannot absorb more filler churn (budget %d, spent %d). "
+                "Continuing would overflow L2 and evict the warm copy "
+                "(oldest entry). Likely cause: filler rows are already in "
+                "L3 (drop_cache does not clear it) and load back into L2; "
+                "clear the storage backend or use fresh dataset rows."
+                % (allocated, plan.target_tokens, host_churn_budget,
+                   served_total))
+            doc["host_budget_exhausted"] = {
+                "allocated": allocated, "served": served_total,
+                "budget": host_churn_budget}
+            break
         probe_before = capture(tbase, api_key, insecure, adaptor,
                                include_metrics=True, include_server_info=False)
         label = "clfill-%s-%02d" % (stamp, pos - 1)
@@ -304,6 +356,23 @@ def _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
                 break
             cached += attribution.cached_tokens
         new_tokens = max(0, served - cached) if known else served
+        if served > 0:
+            served_total += served
+        if known and served > 0 and cached * 4 >= served * 3:
+            # >=75% of this filler row was cached: it mostly churns L2
+            # (load-back) while barely moving device. Skip it.
+            rows_skipped.append(row)
+            skips += 1
+            _log("filler row %d skipped: %d/%d tokens already cached "
+                 "(L2/L3 residue)" % (row, cached, served), verbose)
+            if skips >= MAX_CONSECUTIVE_SKIPS:
+                warnings.append(
+                    "%d consecutive filler rows were >=75%% cached; the "
+                    "dataset region is polluted by earlier experiments. "
+                    "Nothing left to squeeze with -- clear the storage "
+                    "backend or use fresh rows." % skips)
+                break
+            continue
         if not known and served > 0:
             probe_after = capture(tbase, api_key, insecure, adaptor,
                                   include_metrics=True,
@@ -332,6 +401,7 @@ def _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
         {"server_info": detection.server_info}, after).to_json()
         if state else None)
     doc["filler"] = {"requests": len(runs), "allocated_tokens": allocated,
+                     "served_tokens": served_total,
                      "chunk_tokens": chunk, "rows_used": rows_used,
                      "rows_skipped_cached": rows_skipped, "runs": runs}
     if allocated >= plan.target_tokens:
@@ -558,6 +628,10 @@ def render_markdown(doc: Dict[str, Any]) -> str:
             ["filler requests", filler.get("requests")],
             ["filler rows", _rows_text(filler.get("rows_used"))],
         ]
+    if doc.get("preflush") is not None or doc.get("preflush_skipped"):
+        pre = doc.get("preflush")
+        rows += [["preflush (pre-run drop_cache)",
+                 pre.get("ok") if pre else "skipped by flag"]]
     if doc.get("drop_cache") is not None:
         drop = doc["drop_cache"]
         rows += [["drop_cache route", drop.get("route")],

@@ -206,9 +206,13 @@ server_info = true
 验证。`device` 是默认值（什么都不做）；能力不支持时直接拒绝，不会静默降级。
 
 ```bash
-./kvpress run --config experiments/sglang-router.toml --cache-layer host --cache-verify
-./kvpress run --config experiments/sglang-router.toml --cache-layer storage --cache-verify
+./kvpress run --config experiments/sglang-router.toml --cache-layer host
+./kvpress run --config experiments/sglang-router.toml --cache-layer storage
 ```
+
+`--cache-layer host|storage` 时两个开关**默认开启**：`--cache-preflush`
+（测量请求前先 `drop_cache`，实验从空缓存开始、可重复）与 `--cache-verify`
+（回放证明落点）。分别用 `--no-cache-preflush` / `--no-cache-verify` 关闭。
 
 ### host：精确压力挤出（eviction-fill）
 
@@ -233,10 +237,34 @@ filler 行**保证不是 warm 行**：从 dataset 里取 warm 窗口
 则跳过（连续 32 行无新分配即停止），达到 target 即停。服务
 running/waiting 非 0 直接拒绝。
 
-已知边界：SGLang 挂 L3 且 `write_through` 时，filler 的备份也会流经 host；若
-host 池小于挤出流量，warm 的 host 副本会被 host LRU 再次挤掉、落到 storage。
-`--cache-verify` 对 host 层是**严格判定**（`device==0 且 host>0` 才算数），
-落到 L3 会报 `past_host` warning——“挤出去了，但没留在内存里”。
+**L2 预算规则（write_through 部署必读）**：`write_through` 下每个 filler token
+插入的同时就在 L2 写一份副本（挤出量与 L2 占用 1:1 绑定），而 warm 的 L2
+副本是**整批里最老的条目**（先于所有 filler 写入；device 命中不会刷新 host
+LRU）。因此只要 L2 发生任何溢出，最先被淘汰的必然是目标本身——这是算术，
+不是概率。工具据此做两件事：
+
+1. **默认 preflush**：测量请求发出前先 `drop_cache` 清空 device+host，L2
+   余量恢复为全容量；随后 cold 预热（主请求本身）、挤出、验证，整轮与之前
+   实验留下的缓存残渣无关，**同一命令可重复执行**。
+2. **硬预算闸门**：挤出前核算
+   `host_used + fillers + warm ≤ host_total`，不满足直接拒绝并报出三个数
+   （此时无论怎么挤都保不住 L2 落点），提示扩 L2（`--hicache-size` /
+   `--hicache-ratio`）或改用 `write_through_selective`（filler 单次触达不到
+   备份阈值，L2 占用为零）。`--no-cache-preflush` 不豁免该闸门。
+
+`--cache-verify` 对 host 层是**严格判定**（`device==0 且 host>0` 才算数）。
+注意 preflush 会丢弃实例上的既有缓存（含之前实验的行）——需要保留现场时用
+`--no-cache-preflush`，代价是落点受历史残渣影响。
+
+**L3 残渣与 filler 行选择**：`drop_cache` 不清 L3。若 filler 行的 KV 还留在
+Mooncake 里（此前实验写过），在 `prefetch_policy=wait_complete` 下每次 filler
+请求都会把命中前缀**全量 load-back 进 host**——L2 消耗按发送 token 计而不是
+按 device 新增计（实测 93% 命中的行：4.6K device 挤出量对应 64K L2 占用）。
+因此：filler 行从 warm 窗口**向下**（行号递减）遍历——工具与历史实验都从
+0 向上消耗，高行号最新鲜；单行命中率 ≥75% 直接跳过；每批发送前核算
+`累计served + 本批 ≤ host_total − host_used`，越界即停（继续只会溢出 L2
+并优先淘汰最老的 warm 副本）。三者在 report 中分别体现为 `rows_used` 降序、
+`rows_skipped_cached`、`host_budget_exhausted`。
 
 ### achieved 结局码
 
@@ -256,7 +284,9 @@ host 池小于挤出流量，warm 的 host 副本会被 host LRU 再次挤掉、
 
 指定 `--cache-layer storage` 时不再灌 filler：直接调用 control 的
 `drop_cache`（SGLang `/flush_cache`，PD router 会广播到全部 worker），使 device
-与 host 层同时失效，而 L3（Mooncake）不受影响——KV 只留在 storage。vLLM 的
+与 host 层同时失效，而 L3（Mooncake）不受影响——KV 只留在 storage。
+默认 preflush 同样生效：主请求是 cold 全量 prefill（测量可重复），落点验证
+仍由回放完成。vLLM 的
 native offload 到 CPU 为止，没有 storage 层，直接拒绝。
 
 ### --cache-verify：确认-放置-回放三段协议

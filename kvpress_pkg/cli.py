@@ -103,7 +103,15 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--cache-verify",
                      action=argparse.BooleanOptionalAction, default=None,
                      help="replay the warm prompts after placement and show "
-                          "the landing tier; the probe reloads hits into HBM")
+                          "the landing tier; the probe reloads hits into HBM "
+                          "(default on for --cache-layer host|storage)")
+    run.add_argument("--cache-preflush",
+                     action=argparse.BooleanOptionalAction, default=None,
+                     help="drop_cache BEFORE the measured run when "
+                          "--cache-layer host|storage is requested, so the "
+                          "placement starts from an empty device+host (on by "
+                          "default; the run is then reproducible regardless "
+                          "of prior experiments' cache residue)")
     run.add_argument("--filler-chunk", type=int, default=None,
                      help="tokens per --cache-layer host filler request "
                           "(default 64000, capped by the model context)")
@@ -212,6 +220,7 @@ _RUN_OVERRIDES = {
     "verify_dataset": "verify_dataset",
     "cache_layer": "cache_layer",
     "cache_verify": "cache_verify",
+    "cache_preflush": "cache_preflush",
     "filler_chunk": "filler_chunk",
 }
 _TARGET_OVERRIDES = {
