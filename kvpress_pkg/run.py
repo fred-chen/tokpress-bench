@@ -211,9 +211,11 @@ def run_experiment(experiment: Dict[str, Any], dry_run: bool = False,
 
     if layer in ("host", "storage"):
         if run_cfg.get("cache_verify") is None:
-            # Placement is a state-machine over server-side caches: prove
-            # the landing tier unless the user explicitly opts out.
-            run_cfg["cache_verify"] = True
+            # Verify OFF by default: any replay that HITS the placed tier
+            # must load the KV back into HBM to prefill, so a self-proving
+            # placement run destroys the very state the next same-prompt
+            # run wants to measure.  The follow-up run IS the verification.
+            run_cfg["cache_verify"] = False
         if run_cfg.get("cache_preflush", True):
             if "drop_cache" in ((detection.capabilities or {})
                                 .get("control") or []):

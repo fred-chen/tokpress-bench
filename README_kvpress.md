@@ -210,9 +210,31 @@ server_info = true
 ./kvpress run --config experiments/sglang-router.toml --cache-layer storage
 ```
 
-`--cache-layer host|storage` 时两个开关**默认开启**：`--cache-preflush`
-（测量请求前先 `drop_cache`，实验从空缓存开始、可重复）与 `--cache-verify`
-（回放证明落点）。分别用 `--no-cache-preflush` / `--no-cache-verify` 关闭。
+`--cache-layer host|storage` 时的默认组合是 **preflush 开、verify 关**：
+
+- `--cache-preflush`（默认开）：测量请求前先 `drop_cache`，实验从空缓存开始，
+  可重复执行。`--no-cache-preflush` 关闭（闸门仍生效）。
+- `--cache-verify`（默认关）：放置完**就地收手**，KV 留在目标层。回放验证是
+  破坏性的——任何命中 L2/L3 的重放都必须 `load_back` 回 HBM 才能 prefill，
+  **读即搬运**，自证成功的同一时刻就毁掉了下一次运行要测的状态。落点的真正
+  验证 = 紧接着用同一 prompt 再跑一次（见下），那一发既是证据也是收益本身。
+
+### 两步评估某层的收益（推荐用法）
+
+```bash
+# A：放置。run 结束后 KV 留在 L2（不带 verify 则不消费落点）
+./kvpress run --endpoint ... --dataset-offset 127 --prompt-tokens 51201 \
+    --decode-tokens 700 --cache-layer host
+# B：同 prompt 原样重跑（不加 --cache-layer）——这一发就是验证 + 测量：
+#    Per-request 的 tier 列应为 host，TTFT 对比 A 的 cold prefill 即 L2 收益
+./kvpress run --endpoint ... --dataset-offset 127 --prompt-tokens 51201 \
+    --decode-tokens 700
+```
+
+注意 B 自己会把 KV 拉回 HBM（读即搬运）；要再次做 L2 实验须重跑 A。不带
+`--cache-verify` 时 `achieved` 是分配计数级的（`squeezed`/`partial`/`failed`），
+落点以 B 的 tier 列为准；`--cache-verify` 仍可用，适合"只要证明、不在乎现场"
+的排查场景。
 
 ### host：精确压力挤出（eviction-fill）
 

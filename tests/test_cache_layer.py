@@ -181,20 +181,34 @@ def test_run_cache_layer_host_end_to_end(workdir, dataset, small_sglang):
     assert doc["verify"]["samples"][0]["host"] == 32
 
 
-def test_cache_layer_defaults_verify_and_skips_without_flag(workdir, dataset,
-                                                            small_sglang):
-    # --cache-verify now defaults ON for cache-layer runs
+def test_cache_layer_defaults_leave_state(workdir, dataset, small_sglang):
+    # placement default: preflush on, verify OFF -- the run must LEAVE the
+    # KV in the requested tier for the follow-up same-prompt run to measure
     config = _experiment(workdir / "e.toml", dataset, small_sglang.endpoint,
                          "cl-def")
+    proc = _run(workdir, "run", "--config", str(config), "--refresh",
+                "--cache-layer", "host", "--filler-chunk", "32",
+                "--dataset-offset", "2")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    reports = sorted(workdir.glob("runs/kvpress-cache-layer-cl-def-*.json"))
+    doc = json.loads(reports[-1].read_text())
+    assert doc["preflush"]["ok"] is True     # clean-slate default
+    assert doc["verify"] is None             # no destructive replay
+    assert "Replay (--cache-verify)" not in proc.stdout
+
+
+def test_cache_layer_no_preflush_skips(workdir, dataset, small_sglang):
+    config = _experiment(workdir / "e.toml", dataset, small_sglang.endpoint,
+                         "cl-nopre")
     proc = _run(workdir, "run", "--config", str(config), "--refresh",
                 "--cache-layer", "host", "--no-cache-preflush",
                 "--filler-chunk", "32", "--dataset-offset", "2")
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    reports = sorted(workdir.glob("runs/kvpress-cache-layer-cl-def-*.json"))
+    reports = sorted(workdir.glob("runs/kvpress-cache-layer-cl-nopre-*.json"))
     doc = json.loads(reports[-1].read_text())
-    assert doc["verify"] is not None          # verify defaulted on
-    assert doc["preflush"] is None            # explicitly skipped
+    assert doc["preflush"] is None           # explicitly skipped
     assert doc["preflush_skipped"] is True
+    assert doc["verify"] is None
 
 
 def test_cache_layer_host_budget_gate_refuses(workdir, dataset):

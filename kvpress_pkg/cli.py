@@ -103,8 +103,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--cache-verify",
                      action=argparse.BooleanOptionalAction, default=None,
                      help="replay the warm prompts after placement and show "
-                          "the landing tier; the probe reloads hits into HBM "
-                          "(default on for --cache-layer host|storage)")
+                          "the landing tier. DESTRUCTIVE: every hit is "
+                          "loaded back into HBM, so the next same-prompt "
+                          "run measures HBM, not the placed tier. Default "
+                          "off -- placement leaves the KV where it put it; "
+                          "run the same prompt again to both verify and "
+                          "measure the tier's benefit in one shot")
     run.add_argument("--cache-preflush",
                      action=argparse.BooleanOptionalAction, default=None,
                      help="drop_cache BEFORE the measured run when "
