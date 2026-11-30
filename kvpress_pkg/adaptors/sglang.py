@@ -95,10 +95,16 @@ class SGLangAdaptor(Adaptor):
             cached_total="usage-details" if report else "unknown",
             telemetry=("server_info", "metrics"),
             control=("drop_cache", "pause", "resume"),
+            # A host pool is sized either absolutely (--hicache-size, reported
+            # as hicache_size>0) or relatively (--hicache-ratio, where
+            # hicache_size stays 0); accepting only the former hid the host
+            # tier from runs that size L2 as a multiple of the device pool.
             cache_layers=tuple(
                 ["device"]
                 + (["host"] if info.get("enable_hierarchical_cache")
-                   and (info.get("hicache_size") or 0) > 0 else [])
+                   and ((info.get("hicache_size") or 0) > 0
+                        or (info.get("hicache_ratio") or 0) > 0)
+                   else [])
                 + (["storage"] if info.get("hicache_storage_backend")
                    else [])),
             spec_decode_signal=True,
@@ -107,7 +113,7 @@ class SGLangAdaptor(Adaptor):
     def cache_layer_requirements(self) -> Dict[str, str]:
         return {
             "host": "SGLang needs --enable-hierarchical-cache with a hicache "
-                    "pool for a host tier",
+                    "pool (--hicache-size or --hicache-ratio) for a host tier",
             "storage": "only SGLang HiCache with an attached storage backend "
                        "(e.g. Mooncake) has a storage tier",
         }
