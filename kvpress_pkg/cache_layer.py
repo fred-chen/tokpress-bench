@@ -4,10 +4,10 @@ Neither engine exposes a "move these entries down a tier" command, so
 kvpress
 implements the placement itself:
 
-* ``host``    – the warm rows are the *newest* device-tier contents.  Squeezing
-                ``free + (evictable - warm) + 1 block`` of fresh tokens (from
-                dataset rows the run did not touch) evicts every older device
-                token and then starts evicting the warm set, so the warm KV
+* ``host``    - the warm rows are the *newest* device-tier contents.
+                Squeezing ``free + older + warm + 1 block`` of fresh tokens
+                (from dataset rows the run did not touch) evicts every older
+                device token and then the warm set itself, so the warm KV
                 lands in the host tier.  The fillers are ordinary tokpress
                 requests, counted by what the server confirms it allocated.
 * ``storage`` – no fillers needed: ``drop_cache`` invalidates the device and
@@ -211,6 +211,12 @@ def apply_cache_layer(experiment: Dict[str, Any], detection: Any,
                          api_key, insecure, stamp, base_label, warnings,
                          verbose)
 
+    if not run_cfg.get("cache_verify"):
+        warnings.append(
+            "placement was not replayed (--cache-verify off): 'achieved' only "
+            "proves the fillers allocated the planned volume, not which tier "
+            "serves the warm rows; replay them or rerun with --cache-verify")
+
     if run_cfg.get("cache_verify"):
         _verify(experiment, detection, adaptor, doc, endpoint, tbase, api_key,
                 insecure, layer, offset, num_requests, prompt_tokens, stamp,
@@ -226,15 +232,50 @@ def apply_cache_layer(experiment: Dict[str, Any], detection: Any,
     return doc
 
 
+def _settle_device_gauges(experiment, detection, adaptor, tbase, api_key,
+                          insecure, row_count, offset, num_requests, warnings,
+                          verbose):
+    """Sample the device gauges the engine actually refreshed.
+
+    SGLang recomputes kv_available/kv_evictable/kv_used on a scheduler step, so
+    reading /metrics right after the warm request returns the *in-flight* split
+    (used=warm, evictable=0).  Planning a squeeze from that sample under-fills
+    it by exactly the warm volume, so the warm KV never leaves the device and a
+    replay hits device instead of host.  One tiny request forces a step.
+    """
+    page = int((detection.server_info or {}).get("page_size") or 1)
+    rows = _filler_rows(row_count, offset, num_requests,
+                        (offset + num_requests) % max(1, row_count))
+    state = None
+    for attempt in range(1, 4):
+        sample = capture(tbase, api_key, insecure, adaptor,
+                         include_metrics=True, include_server_info=False)
+        state = adaptor.squeeze_state({"server_info": detection.server_info},
+                                      sample)
+        if state is None or state.free is None or state.evictable is None:
+            return state
+        if (state.running or 0) or not rows:
+            return state
+        if int(state.evictable or 0) or not int(state.used or 0):
+            return state
+        _log("device gauges still report the warm request as in-flight; "
+             "kicking the scheduler (%d/3)" % attempt, verbose)
+        _send(experiment, "clkick-%d" % attempt, rows[0], 1,
+              max(page * 2, 128), verbose)
+        time.sleep(1.0)
+    warnings.append("the engine kept reporting the warm request as in-flight; "
+                    "the squeeze plan may be approximate")
+    return state
+
+
 def _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
                   api_key, insecure, row_count, row_len, offset, num_requests,
                   warm_tokens, stamp, base_label, warnings, verbose) -> None:
     run_cfg = experiment["run"]
     doc["method"] = "eviction-fill"
-    before = capture(tbase, api_key, insecure, adaptor,
-                     include_metrics=True, include_server_info=False)
-    state = adaptor.squeeze_state({"server_info": detection.server_info},
-                                  before)
+    state = _settle_device_gauges(experiment, detection, adaptor, tbase, api_key,
+                                  insecure, row_count, offset, num_requests,
+                                  warnings, verbose)
     doc["state_before"] = state.to_json() if state else None
     if state is None or state.free is None or state.evictable is None:
         raise SystemExit("%s did not report the device cache gauges that "
@@ -558,7 +599,12 @@ def _verify(experiment, detection, adaptor, doc, endpoint, tbase, api_key,
         # the device (server-confirmed allocations reached the squeeze
         # target / the drop_cache wiped device+host).  A later hit whose
         # split says "device" is then a lower-tier reload, not a failure.
-        credit = doc.get("achieved") in ("squeezed", "dropped")
+        # Credit a device hit as a lower-tier reload only once an earlier
+        # verify sample in this same placement showed the KV coming back from a
+        # lower tier.  Otherwise the allocation-level claim certifies its own
+        # placement and a failed squeeze (device hit) reads back as success.
+        credit = (doc.get("achieved") in ("squeezed", "dropped")
+                  and (host_hits + reloaded_hits) > 0)
         host_hit = attribution.device == 0 and attribution.host > 0
         below = (attribution.device == 0 and attribution.host == 0
                  and cached > 0)

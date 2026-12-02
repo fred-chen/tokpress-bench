@@ -207,12 +207,22 @@ class SGLangAdaptor(Adaptor):
         if state.free is None or state.evictable is None:
             return None
         page = max(1, int(state.block_size or 1))
-        # The warm entries are the newest device contents; evicting every
-        # older device token (evictable - warm) after filling the free slots
-        # guarantees they move to the host tier.  One extra page starts the
-        # eviction of the warm block itself.
-        older = max(0, int(state.evictable) - max(0, int(warm_tokens)))
-        target = int(state.free) + older + page
+        warm = max(0, int(warm_tokens))
+        # `used` nominally counts device slots held by in-flight requests, but
+        # SGLang recomputes kv_available/kv_evictable/kv_used on a scheduler
+        # step: a sample taken while the server is idle can still report the
+        # finished warm request as used=warm / evictable=0 even though those
+        # tokens are cached and evictable (measured on 0.5.20: one 64-token
+        # request turns the same sample into evictable=warm / used=64).  On an
+        # idle server that residual is device content, so count it.
+        idle_used = 0 if (state.running or 0) else int(state.used or 0)
+        contents = int(state.evictable) + idle_used
+        # Eviction is LRU, so the fillers have to cover the free slots, every
+        # older device token *and the warm set itself* before the warm KV leaves
+        # the device; one extra page absorbs page rounding.  Capped at capacity,
+        # which is all the device can ever hand out.
+        older = max(0, contents - warm)
+        target = int(state.free) + older + warm + page
         if state.capacity is not None:
             target = min(target, int(state.capacity))
         chunk = int(chunk_tokens or 64000)
@@ -221,8 +231,8 @@ class SGLangAdaptor(Adaptor):
         return SqueezePlan(
             target_tokens=target, chunk_tokens=chunk, block_size=page,
             reserve_tokens=page,
-            reason="fill %d free + %d older device tokens + 1 page"
-                   % (state.free, older))
+            reason="fill %d free + %d older + %d warm device tokens + 1 page"
+                   % (state.free, older, warm))
 
     def telemetry_server_info(self, data: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(data, dict):
