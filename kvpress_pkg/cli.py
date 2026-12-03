@@ -173,9 +173,11 @@ def build_parser() -> argparse.ArgumentParser:
     mb.add_argument("--concurrency", type=int, default=4,
                     help="client threads (default 4)")
     mb.add_argument("--phases", default="put,get",
-                    help="comma list over put,get,exist,put_batch,"
-                         "get_batch,batch_is_exist (default put,get); batch "
-                         "phases need the native wheel transport")
+                    help="comma list over put,get,exist plus batch phases; "
+                         "both spellings accepted (put_batch|batch_put, "
+                         "get_batch|batch_get, batch_is_exist) -- default "
+                         "put,get; batch phases need the native wheel "
+                         "transport")
     mb.add_argument("--batch-size", type=int, default=32,
                     help="items per batch_* call for batch phases "
                          "(default 32)")
@@ -391,10 +393,12 @@ def control_main(args: argparse.Namespace) -> int:
 def mooncake_bench_main(args: argparse.Namespace) -> int:
     from .mooncake import BenchConfig, run_bench
     phases = tuple(x.strip() for x in args.phases.split(",") if x.strip())
-    from .mooncake import ALL_PHASES
+    from .mooncake import ALL_PHASES, normalize_phase
+    phases = tuple(normalize_phase(x) for x in phases)
     bad = [x for x in phases if x not in ALL_PHASES]
     if bad or not phases:
-        raise SystemExit("--phases: unknown %s (allowed: %s)"
+        raise SystemExit("--phases: unknown %s (allowed: %s; aliases "
+                         "batch_put/batch_get also accepted)"
                          % (",".join(bad or phases or ["<empty>"]),
                             ",".join(ALL_PHASES)))
     if args.batch_size < 1:

@@ -565,3 +565,28 @@ def test_bench_surfaces_loopback_warning(fake_env, monkeypatch, capsys):
                          phases=("put",), label="lb")
     mc.run_bench("http://engine-host:30000/v1", cfg)
     assert "loopback names" in capsys.readouterr().out
+
+
+def test_phase_aliases_accepted(fake_env, capsys):
+    store, _ = fake_env
+    cfg = mc.BenchConfig(objects=16, value_bytes=256, concurrency=2,
+                         batch_size=4,
+                         phases=("put", "get", "batch_put", "batch_get"),
+                         label="alias")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    jsons = [f for f in os.listdir("runs") if f.endswith(".json")]
+    doc = json.load(open(os.path.join("runs", jsons[0])))
+    names = [p2["phase"] for p2 in doc["phases"]]
+    assert names == ["put", "get", "put_batch", "get_batch"]  # canonical
+    assert all(p2["ok"] == 16 for p2 in doc["phases"])
+    assert store.data == {}
+
+
+def test_cli_rejects_unknown_alias():
+    import kvpress_pkg.cli as cli
+    parser = cli.build_parser()
+    args = parser.parse_args(["mooncake", "bench", "--endpoint", "http://e",
+                              "--phases", "put,batch_fall"])
+    with pytest.raises(SystemExit) as exc:
+        cli.mooncake_bench_main(args)
+    assert "batch_fall" in str(exc.value)

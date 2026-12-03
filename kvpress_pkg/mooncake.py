@@ -53,6 +53,16 @@ BATCH_PHASES = {"put_batch": "put", "get_batch": "get",
                 "batch_is_exist": "exist"}
 ALL_PHASES = ("put", "get", "exist", "put_batch", "get_batch",
               "batch_is_exist")
+# shipped wheels spell the batch calls both ways across versions
+# (put_batch/get_batch verb-first in the 0.3.14 pybind, batch_* prefix-first
+# in other builds); the CLI accepts either spelling and normalizes to the
+# canonical name used in key paths, phase tables and JSON.
+PHASE_ALIASES = {"batch_put": "put_batch", "batch_get": "get_batch",
+                 "is_exist_batch": "batch_is_exist"}
+
+
+def normalize_phase(name: str) -> str:
+    return PHASE_ALIASES.get(name, name)
 
 
 class BenchError(SystemExit):
@@ -644,9 +654,9 @@ class BenchRunner:
     # older source builds exposed get_batch.  Probed, not guessed; see
     # tests.  CLI phase names stay put_batch/get_batch/batch_is_exist.
     BATCH_API_CANDIDATES = {
-        "put": ("put_batch", "put_batch"),
-        "get": ("get_batch", "get_batch"),
-        "is_exist": ("batch_is_exist",),
+        "put": ("put_batch", "batch_put"),
+        "get": ("get_batch", "batch_get"),
+        "is_exist": ("batch_is_exist", "is_exist_batch"),
     }
 
     @classmethod
@@ -1142,7 +1152,7 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
     endpoint_host = urlparse(endpoint).hostname or ""
     store, transport = select_store(targets, cfg, endpoint_host, verbose)
     runner = BenchRunner(store, targets, cfg, stamp)
-    phases = list(cfg.phases)
+    phases = [normalize_phase(x) for x in cfg.phases]
 
     # preflight every phase's API now, before any write touches the store
     for phase in phases:
