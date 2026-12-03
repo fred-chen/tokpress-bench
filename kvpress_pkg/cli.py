@@ -208,6 +208,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="override the parsed master rpc address")
     mb.add_argument("--metrics-port", type=int, default=None,
                     help="override the parsed admin/metrics port")
+    mb.add_argument("--allow-remote", action="store_true",
+                    help="skip the same-node precondition (bench from a "
+                         "host other than the mooncake master/engine node)")
     mb.add_argument("--json", action="store_true",
                     help="print the result document as JSON instead of MD")
     mb.add_argument("--verbose", action="store_true",
@@ -232,6 +235,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="override the parsed master rpc address")
     mp.add_argument("--metrics-port", type=int, default=None,
                     help="override the parsed admin/metrics port")
+    mp.add_argument("--allow-remote", action="store_true",
+                    help="skip the same-node precondition (purge from a "
+                         "host other than the mooncake master node)")
     mp.add_argument("--json", action="store_true",
                     help="print the audit document as JSON")
     mp.add_argument("--verbose", action="store_true",
@@ -424,7 +430,8 @@ def mooncake_bench_main(args: argparse.Namespace) -> int:
     return run_bench(args.endpoint, cfg, api_key=args.api_key,
                      insecure=args.insecure, refresh=args.refresh,
                      master=args.master, metrics_port=args.metrics_port,
-                     as_json=args.json, verbose=args.verbose)
+                     as_json=args.json, verbose=args.verbose,
+                     allow_remote=args.allow_remote)
 
 
 def mooncake_purge_main(args: argparse.Namespace) -> int:
@@ -434,7 +441,8 @@ def mooncake_purge_main(args: argparse.Namespace) -> int:
                      insecure=args.insecure, refresh=args.refresh,
                      master=args.master, metrics_port=args.metrics_port,
                      timeout=args.timeout, as_json=args.json,
-                     verbose=args.verbose)
+                     verbose=args.verbose,
+                     allow_remote=args.allow_remote)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

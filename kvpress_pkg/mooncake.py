@@ -339,6 +339,63 @@ def _loopback_segment_warning(segments_detail: Any,
             "routable LOCAL_HOSTNAME." % ", ".join(loop))
 
 
+def _local_host_names() -> List[str]:
+    names = ["localhost"]
+    for fn in (socket.gethostname, socket.getfqdn):
+        try:
+            name = fn()
+            if name and name not in names:
+                names.append(name)
+        except OSError:
+            pass
+    return names
+
+
+def _host_is_local(host: str) -> Optional[bool]:
+    """True/False, or None when it cannot be decided (unresolvable)."""
+    if _is_loopback_host(host):
+        return True
+    names = _local_host_names()
+    if host in names or host.split(".")[0] in {n.split(".")[0]
+                                               for n in names}:
+        return True
+    try:
+        host_ips = {ai[4][0] for ai in socket.getaddrinfo(host, None)}
+    except socket.gaierror:
+        return None
+    local_ips = set()
+    for name in names:
+        try:
+            local_ips.update(ai[4][0] for ai in socket.getaddrinfo(name,
+                                                                   None))
+        except socket.gaierror:
+            pass
+    return bool(host_ips & local_ips)
+
+
+def node_check(targets: MooncakeTargets, command: str,
+               allow_remote: bool) -> None:
+    """Usage precondition: bench/purge run on the node hosting the mooncake
+    master (and hence the engine).  Remote benches fail outright whenever
+    segments registered under loopback names get replicas, and even with
+    clean registrations they measure the network path, not mooncake."""
+    host = targets.master_rpc.rpartition(":")[0]
+    status = _host_is_local(host)
+    if status is True or allow_remote:
+        return
+    detail = ("master host %r is not this machine (local names: %s)"
+              % (host, ", ".join(_local_host_names())))
+    if status is None:
+        detail = ("master host %r does not resolve here, cannot confirm it "
+                  "is this machine" % host)
+    raise BenchError(
+        "precondition not met: `kvpress mooncake %s` must run on the node "
+        "hosting the mooncake master/engine.\n  %s\n  override with "
+        "--allow-remote (remote runs may fail on loopback-registered "
+        "segments and at best measure the network path)." % (command,
+                                                             detail))
+
+
 def snapshot(admin: MasterAdmin) -> Dict[str, Any]:
     return {"taken_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "summary": admin.summary(),
@@ -1127,12 +1184,14 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
               insecure: bool = False, refresh: bool = False,
               master: Optional[str] = None,
               metrics_port: Optional[int] = None,
-              as_json: bool = False, verbose: bool = False) -> int:
+              as_json: bool = False, verbose: bool = False,
+              allow_remote: bool = False) -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
     detection, targets = resolve_targets(endpoint, api_key=api_key,
                                          insecure=insecure, refresh=refresh,
                                          master=master,
                                          metrics_port=metrics_port)
+    node_check(targets, "bench", allow_remote)
     admin = MasterAdmin(targets.master_metrics)
     warnings: List[str] = []
     if not admin.alive():
@@ -1322,11 +1381,13 @@ def run_purge(endpoint: str, yes: bool, dry_run: bool = False,
               insecure: bool = False, refresh: bool = False,
               master: Optional[str] = None,
               metrics_port: Optional[int] = None, timeout: float = 60.0,
-              as_json: bool = False, verbose: bool = False) -> int:
+              as_json: bool = False, verbose: bool = False,
+              allow_remote: bool = False) -> int:
     detection, targets = resolve_targets(endpoint, api_key=api_key,
                                          insecure=insecure, refresh=refresh,
                                          master=master,
                                          metrics_port=metrics_port)
+    node_check(targets, "purge", allow_remote)
     admin = MasterAdmin(targets.master_metrics)
     if not admin.alive():
         raise BenchError("master admin API not reachable at http://%s "

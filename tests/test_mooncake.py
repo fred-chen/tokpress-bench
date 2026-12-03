@@ -245,6 +245,7 @@ def fake_env(monkeypatch, tmp_path):
                               backend_label="hicache")
     monkeypatch.setattr(mc, "resolve_targets",
                         lambda *a, **k: (det, targets))
+    monkeypatch.setattr(mc, "_host_is_local", lambda host: True)
     return store, admin
 
 
@@ -605,3 +606,52 @@ def test_cli_rejects_unknown_alias():
     with pytest.raises(SystemExit) as exc:
         cli.mooncake_bench_main(args)
     assert "batch_fall" in str(exc.value)
+
+
+# ------------------------------------------------------ same-node prereq --
+def test_node_check_blocks_remote_bench(fake_env, monkeypatch):
+    monkeypatch.setattr(mc, "_host_is_local", lambda host: False)
+    cfg = mc.BenchConfig(objects=4, label="node")
+    with pytest.raises(SystemExit) as exc:
+        mc.run_bench("http://engine-host:30000/v1", cfg)
+    assert "--allow-remote" in str(exc.value)
+    assert "precondition not met" in str(exc.value)
+
+
+def test_node_check_blocks_remote_purge(fake_env, monkeypatch):
+    monkeypatch.setattr(mc, "_host_is_local", lambda host: False)
+    with pytest.raises(SystemExit) as exc:
+        mc.run_purge("http://engine-host:30000/v1", yes=False)
+    assert "--allow-remote" in str(exc.value)
+    assert "precondition not met" in str(exc.value)
+
+
+def test_allow_remote_override_runs_anyway(fake_env):
+    mc._host_is_local_backup = mc._host_is_local
+    # fixture pins True; simulate remote then override via flag
+    orig = mc._host_is_local
+    mc._host_is_local = lambda host: False
+    try:
+        cfg = mc.BenchConfig(objects=4, value_bytes=64, concurrency=1,
+                             phases=("put",), label="remote")
+        assert mc.run_bench("http://engine-host:30000/v1", cfg,
+                            allow_remote=True) == 0
+    finally:
+        mc._host_is_local = orig
+
+
+def test_host_is_local_detects_self_and_loopback():
+    import socket
+    assert mc._host_is_local("localhost") is True
+    assert mc._host_is_local("127.0.0.5") is True
+    assert mc._host_is_local(socket.gethostname()) is True
+    assert mc._host_is_local("no-such-host.invalid") is None
+
+
+def test_cli_has_allow_remote_flags():
+    import kvpress_pkg.cli as cli
+    parser = cli.build_parser()
+    for cmd in ("bench", "purge"):
+        args = parser.parse_args(["mooncake", cmd, "--endpoint", "http://e",
+                                  "--allow-remote"])
+        assert args.allow_remote is True

@@ -390,6 +390,13 @@ native offload 到 CPU 为止，没有 storage 层，直接拒绝。
 
 要点：
 
+- **使用前提：在 mooncake master / 引擎所在节点上执行**。工具启动前会核对解析出的
+  master 主机与本机的 hostname/IP 是否一致，不同机直接 exit 2。原因：段的 TE 端点
+  常以 `localhost:PORT` 注册（sglang 默认 `LOCAL_HOSTNAME=localhost`），副本一旦
+  落到这些段，跨机压测会全军覆没；即使注册干净，跨机测到的也是网络路径而非
+  mooncake 本身。确要从别的机器跑（如段均以可路由地址注册、或有意测跨机带宽）用
+  `--allow-remote` 显式越过。`mooncake purge` 同此前提（虽然它只走管理面 HTTP，
+  远程也能执行——统一前提避免误操作扩散到错误的集群）。
 - **数据面双通道，自动降级**（`--transport auto|native|rest`）：
 
   | 通道 | 条件 | 说明 |
