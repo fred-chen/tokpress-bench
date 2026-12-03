@@ -1440,16 +1440,6 @@ def render_bench_markdown(doc: Dict[str, Any]) -> str:
             if ph.get("offload_items") is not None and ph.get("ok")]
     if tier:
         lines.append("#### Read tier split")
-        lines.append("(counts are hard measurements from the wheel's "
-                     "per-fetch log lines; per-tier latency/throughput is "
-                     "an additive decomposition at closed-loop concurrency "
-                     "%s: DRAM avg = (sum of measured get latencies - sum "
-                     "of logged restore ms) / reads, offload avg = that + "
-                     "restore. The offload path also carries unlogged cost "
-                     "(buffer lease, TE fetch) that smears into the base, "
-                     "so the DRAM row is an upper bound and the offload "
-                     "row a lower bound; the counts are exact."
-                     % (doc.get("config", {}).get("concurrency"),))
         tier_rows = []
         cfgd = doc.get("config", {})
         for ph in tier:
