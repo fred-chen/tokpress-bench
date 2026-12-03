@@ -507,3 +507,61 @@ def test_timed_batch_phase(fake_env):
                          batch_size=4, phases=("batch_put",), label="tbat")
     assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
     assert store.data == {}                          # timed keys cleaned
+
+
+# ------------------------------------------- shipped-wheel naming reality --
+REAL_SEGMENTS = {"total_segments": 2, "segments": [
+    {"segment_name": "localhost:14283", "te_endpoint": "localhost:16288",
+     "protocol": "tcp", "status": "OK"},
+    {"segment_name": "localhost:13937", "te_endpoint": "localhost:16720",
+     "protocol": "tcp", "status": "OK"}]}
+
+
+def test_batch_api_resolves_mixed_wheel_spellings():
+    class OnlyPutBatch:
+        def put_batch(self, *a, **k):
+            return 0
+    fn = mc.BenchRunner._batch_api(OnlyPutBatch(), "put")
+    assert callable(fn)
+    with pytest.raises(mc.BenchError):
+        mc.BenchRunner._batch_api(OnlyPutBatch(), "is_exist")
+
+
+def test_preflight_fails_before_touching_the_store(fake_env, monkeypatch):
+    class NoBatch(FakeStore):
+        batch_put = None
+        put_batch = None
+    store = NoBatch()
+    monkeypatch.setattr(mc, "import_store_class",
+                        lambda: (lambda *a, **k: store))
+    cfg = mc.BenchConfig(objects=8, value_bytes=64, concurrency=1,
+                         phases=("put", "batch_put"), label="pre")
+    with pytest.raises(SystemExit) as exc:
+        mc.run_bench("http://engine-host:30000/v1", cfg)
+    assert "batch" in str(exc.value)
+    assert store.data == {}                   # nothing was ever written
+    assert not os.path.exists("runs")         # and no report was faked
+
+
+def test_loopback_segment_warning():
+    warn = mc._loopback_segment_warning(REAL_SEGMENTS, endpoint_hint="pro")
+    assert warn and "localhost" in warn and "LOCAL_HOSTNAME" in warn
+    assert mc._loopback_segment_warning(REAL_SEGMENTS,
+                                        endpoint_hint="localhost") is None
+    assert mc._loopback_segment_warning(
+        {"segments": [{"te_endpoint": "10.0.0.9:1234"}]},
+        endpoint_hint="pro") is None
+
+
+def test_bench_surfaces_loopback_warning(fake_env, monkeypatch, capsys):
+    admin = fake_env[1]
+    admin_segments = REAL_SEGMENTS
+    monkeypatch.setattr(
+        mc, "snapshot",
+        lambda a: {"taken_at": "", "summary": a.summary(),
+                   "health": a.health(), "segments_detail": admin_segments,
+                   "metrics_text": "# fake"})
+    cfg = mc.BenchConfig(objects=4, value_bytes=64, concurrency=1,
+                         phases=("put",), label="lb")
+    mc.run_bench("http://engine-host:30000/v1", cfg)
+    assert "loopback names" in capsys.readouterr().out

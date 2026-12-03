@@ -292,6 +292,43 @@ class MasterAdmin:
         return body
 
 
+def _is_loopback_host(name: str) -> bool:
+    return name in ("localhost", "::1", "0.0.0.0") or name.startswith("127.")
+
+
+def _loopback_segment_warning(segments_detail: Any,
+                              endpoint_hint: str = "") -> Optional[str]:
+    """Segments registered under a loopback name are unreachable from any
+    other machine; master will still allocate replicas onto them."""
+    if not segments_detail:
+        return None
+    hosts = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+        elif isinstance(node, str):
+            m = re.match(r"^\[?([A-Za-z_][\w.-]*)\]?:\d+", node)
+            if m:
+                hosts.add(m.group(1))
+    walk(segments_detail)
+    loop = sorted(h for h in hosts if _is_loopback_host(h))
+    if not loop:
+        return None
+    # only meaningful when we are (very likely) NOT the master's machine:
+    if endpoint_hint and _is_loopback_host(endpoint_hint):
+        return None
+    return ("cluster segments are registered under loopback names (%s): the "
+            "master will allocate replicas onto them, but they are only "
+            "reachable from the master's own machine. Bench from the "
+            "mooncake host, or restart the engine's mooncake client with a "
+            "routable LOCAL_HOSTNAME." % ", ".join(loop))
+
+
 def snapshot(admin: MasterAdmin) -> Dict[str, Any]:
     return {"taken_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "summary": admin.summary(),
@@ -602,15 +639,25 @@ class BenchRunner:
             self._seq += 1
             return self._seq
 
-    @staticmethod
-    def _batch_api(store: Any, op: str):
-        """Resolve the wheel's batch_put / batch_get / batch_is_exist."""
-        fn = getattr(store, "batch_" + op, None)
-        if fn is None:
-            raise BenchError(
-                "this wheel exposes no batch_%s; mooncake >= 0.3.x is "
-                "required for batch phases" % op)
-        return fn
+    # candidate wheel spellings per batch op -- shipped wheels mix styles:
+    # 0.3.14 non-cuda has put_batch + batch_is_exist + batch_get_buffer,
+    # older source builds exposed get_batch.  Probed, not guessed; see
+    # tests.  CLI phase names stay batch_put/batch_get/batch_is_exist.
+    BATCH_API_CANDIDATES = {
+        "put": ("batch_put", "put_batch"),
+        "get": ("batch_get", "get_batch"),
+        "is_exist": ("batch_is_exist",),
+    }
+
+    @classmethod
+    def _batch_api(cls, store: Any, op: str):
+        for name in cls.BATCH_API_CANDIDATES[op]:
+            fn = getattr(store, name, None)
+            if fn is not None:
+                return fn
+        raise BenchError(
+            "this wheel exposes no batch %s API (tried: %s)"
+            % (op, ", ".join(cls.BATCH_API_CANDIDATES[op])))
 
     def _run_batch_phase(self, phase: str,
                          keys_by_worker: List[List[str]]) -> PhaseResult:
@@ -1053,6 +1100,11 @@ def _delta_rows(before: Dict[str, Any], after: Dict[str, Any]
 # --------------------------------------------------------------------------
 # commands
 # --------------------------------------------------------------------------
+def _quiet_glog() -> None:
+    """glog defaults to INFO chatter from the client threads on stderr."""
+    os.environ.setdefault("GLOG_minloglevel", "2")
+
+
 def _log(msg: str, verbose: bool) -> None:
     if verbose:
         print("[mooncake] %s" % msg, file=sys.stderr)
@@ -1081,11 +1133,24 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
 
     before = snapshot(admin)
     _log("before snapshot: %s keys" % before["summary"].get("keys"), verbose)
+    warn = _loopback_segment_warning(before.get("segments_detail"),
+                                     endpoint_hint=urlparse(endpoint).hostname
+                                     or "")
+    if warn:
+        warnings.append(warn)
 
     endpoint_host = urlparse(endpoint).hostname or ""
     store, transport = select_store(targets, cfg, endpoint_host, verbose)
     runner = BenchRunner(store, targets, cfg, stamp)
     phases = list(cfg.phases)
+
+    # preflight every phase's API now, before any write touches the store
+    for phase in phases:
+        if phase in BATCH_PHASES:
+            single = BATCH_PHASES[phase]
+            runner._batch_api(store, "is_exist" if single == "exist"
+                              else single)
+    _quiet_glog()
 
     timed = cfg.seconds > 0
     written_keys: List[str] = []
