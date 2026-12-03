@@ -183,7 +183,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "(default 32)")
     mb.add_argument("--seconds", type=float, default=0.0,
                     help="run each phase for N seconds instead of a fixed "
-                         "--objects count")
+                         "--objects count; writers recycle keys (constant "
+                         "footprint) and readers cycle a seeded pool of "
+                         "--objects keys; sustained load, bounded size")
     mb.add_argument("--warmup", type=float, default=0.1,
                     help="fraction of each phase's samples dropped from "
                          "latency stats (default 0.1)")

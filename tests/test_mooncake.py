@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 
 import pytest
 
@@ -688,3 +689,73 @@ def test_cli_has_allow_remote_flags():
         args = parser.parse_args(["mooncake", cmd, "--endpoint", "http://e",
                                   "--allow-remote"])
         assert args.allow_remote is True
+
+
+# ------------------------------------------------- timed-mode recycling --
+class CountingStore(FakeStore):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.peak = 0
+
+    def put(self, key, value):
+        rc = super().put(key, value)
+        self.peak = max(self.peak, len(self.data))
+        return rc
+
+    def batch_put(self, keys=None, values=None, **kw):
+        rc = super().batch_put(keys=keys, values=values)
+        self.peak = max(self.peak, len(self.data))
+        return rc
+
+
+def test_timed_put_footprint_stays_bounded(fake_env):
+    fake_env[0].close = None
+    counting = CountingStore()
+    import kvpress_pkg.mooncake as _m
+    orig = _m.import_store_class
+    _m.import_store_class = lambda: (lambda *a, **k: counting)
+    try:
+        cfg = mc.BenchConfig(seconds=0.3, value_bytes=4096, concurrency=2,
+                             batch_size=8, phases=("put",), label="cyc")
+        assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+        assert counting.ok if hasattr(counting, "ok") else True
+        # recycle keeps only the in-flight key per worker alive
+        assert counting.peak <= 2 * 2 + 2         # workers x (prev+cur)
+        assert counting.data == {}
+    finally:
+        _m.import_store_class = orig
+
+
+def test_timed_get_seeds_pool_and_cleans(fake_env):
+    cfg = mc.BenchConfig(seconds=0.2, objects=16, value_bytes=512,
+                         concurrency=2, phases=("get",), label="tseed")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    jsons = [f for f in os.listdir("runs") if f.endswith(".json")]
+    doc = json.load(open(os.path.join("runs", jsons[0])))
+    getp = doc["phases"][0]
+    assert getp["ok"] > 0 and getp["seed_ops"] == 16
+    assert getp["verified"] == getp["ok"]
+    assert fake_env[0].data == {}                 # seed keys cleaned up
+
+
+def test_circuit_breaker_stops_early(fake_env, monkeypatch, capsys):
+    class DeadStore(FakeStore):
+        def put(self, key, value):
+            return -7                               # insufficient space
+        def batch_put(self, keys=None, values=None, **kw):
+            return -7
+    dead = DeadStore()
+    import kvpress_pkg.mooncake as _m
+    orig = _m.import_store_class
+    _m.import_store_class = lambda: (lambda *a, **k: dead)
+    try:
+        cfg = mc.BenchConfig(seconds=30.0, value_bytes=4096, concurrency=1,
+                             batch_size=4, phases=("put",), label="brk")
+        t0 = time.time()
+        rc = mc.run_bench("http://engine-host:30000/v1", cfg)
+        elapsed = time.time() - t0
+        assert rc == 1 and elapsed < 10            # 30s phase, ended fast
+        out = capsys.readouterr().out
+        assert "circuit" in out and "capacity" in out
+    finally:
+        _m.import_store_class = orig

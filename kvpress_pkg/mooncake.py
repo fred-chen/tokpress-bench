@@ -670,6 +670,8 @@ class PhaseResult:
     batch_size: int = 0
     batches: int = 0
     batch_latencies_ms: List[float] = field(default_factory=list)
+    stopped_reason: Optional[str] = None
+    seed_ops: int = 0
 
     def to_json(self) -> Dict[str, Any]:
         return {"phase": self.phase, "ops": self.ok + self.fail,
@@ -684,6 +686,8 @@ class PhaseResult:
                 "batches": self.batches or None,
                 "batch_latency_ms": (latency_stats(self.batch_latencies_ms)
                                      if self.batch_latencies_ms else None),
+                "stopped_reason": self.stopped_reason,
+                "seed_ops": self.seed_ops or None,
                 "per_item_ms": (
                     {"mean": round(sum(self.latencies_ms) /
                                    len(self.latencies_ms), 4),
@@ -911,44 +915,103 @@ class BenchRunner:
             per[w] += 1
         return plan
 
+    # ---- timed-mode helpers ------------------------------------------------
+    BREAKER_THRESHOLD = 200          # consecutive failures that end a phase
+
+    def _reader_pool(self, worker_id: int, keys_out: List[str]) \
+            -> List[str]:
+        """Unmeasured seed so timed get/exist have real objects to read;
+        pool cycles within the phase, so footprint stays bounded."""
+        per_worker = max(1, min(self.cfg.objects, 4096)
+                         // max(1, self.cfg.concurrency))
+        pool_keys: List[str] = []
+        for _ in range(per_worker):
+            key = self.key(self.cfg_label_phase, worker_id, self.next_seq())
+            if self.store.put(key, self.value) == 0:
+                pool_keys.append(key)
+                keys_out.append(key)
+        return pool_keys
+
+    def _breaker(self, streak: int) -> bool:
+        return streak >= self.BREAKER_THRESHOLD
+
     def timed_phase(self, phase: str) -> Tuple[PhaseResult, List[str]]:
-        """--seconds mode: each worker loops until the deadline."""
+        """--seconds mode.  Writers RECYCLE keys (the previous write is
+        removed outside the timed window) so sustained writes never hit the
+        cluster capacity wall; readers cycle a pre-seeded pool.  Repeated
+        failures trip a circuit breaker instead of spamming for the full
+        duration."""
         if phase in BATCH_PHASES:
             return self._timed_batch_phase(phase)
         res = PhaseResult(phase=phase)
+        self.cfg_label_phase = phase
         deadline = time.perf_counter() + self.cfg.seconds
         started = time.perf_counter()
+        seed_keys: List[str] = []
 
         def worker(worker_id: int):
             lat: List[float] = []
             errs: List[str] = []
             written: List[str] = []
-            ok = fail = 0
-            seq = 0
+            ok = fail = streak = 0
+            prev: Optional[str] = None
+            pool_keys: List[str] = []
+            idx = 0
+            if phase in ("get", "exist"):
+                pool_keys = self._reader_pool(worker_id, seed_keys)
+                if not pool_keys:
+                    return lat, ["seed put failed; nothing to read"] \
+                        , 0, 0, written
             while time.perf_counter() < deadline:
-                key = self.key(phase, worker_id, seq)
-                t0 = time.perf_counter()
-                try:
-                    if phase == "put":
+                if phase == "put":
+                    key = self.key(phase, worker_id, self.next_seq())
+                    t0 = time.perf_counter()
+                    try:
                         good = self.store.put(key, self.value) == 0
-                        if good:
-                            written.append(key)
-                    elif phase == "get":
-                        data = self.store.get(key)
-                        good = (data is not None and hashlib.sha256(data)
-                                .digest() == self.value_sha)
+                    except Exception as exc:        # noqa: BLE001
+                        good = False
+                        errs.append("%s: %s" % (type(exc).__name__, exc))
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    if prev is not None:
+                        try:                       # unmeasured recycle
+                            self.store.remove(prev)
+                        except Exception:           # noqa: BLE001
+                            pass
+                        if prev in written:
+                            written.remove(prev)
+                    if good:
+                        written.append(key)
+                        prev = key
                     else:
-                        good = self.store.is_exist(key) == 1
-                except Exception as exc:            # noqa: BLE001
-                    good = False
-                    errs.append("%s: %s" % (type(exc).__name__, exc))
-                ms = (time.perf_counter() - t0) * 1000.0
-                seq += 1
+                        prev = None
+                else:
+                    key = pool_keys[idx % len(pool_keys)]
+                    idx += 1
+                    t0 = time.perf_counter()
+                    try:
+                        if phase == "get":
+                            data = self.store.get(key)
+                            good = (data is not None
+                                    and hashlib.sha256(data).digest()
+                                    == self.value_sha)
+                        else:
+                            good = self.store.is_exist(key) == 1
+                    except Exception as exc:        # noqa: BLE001
+                        good = False
+                        errs.append("%s: %s" % (type(exc).__name__, exc))
+                    ms = (time.perf_counter() - t0) * 1000.0
                 if good:
                     ok += 1
+                    streak = 0
                     lat.append(ms)
                 else:
                     fail += 1
+                    streak += 1
+                    if self._breaker(streak):
+                        errs.append("circuit breaker: %d consecutive "
+                                    "failures (capacity? see warnings)"
+                                    % streak)
+                        break
             return lat, errs[:5], ok, fail, written
 
         with ThreadPoolExecutor(max_workers=self.cfg.concurrency) as pool:
@@ -962,67 +1025,110 @@ class BenchRunner:
         res.ok = sum(r[2] for r in results)
         res.fail = sum(r[3] for r in results)
         res.errors = [e for r in results for e in r[1]][:10]
+        if any("circuit breaker" in e for e in res.errors):
+            res.stopped_reason = "circuit-breaker"
+        res.seed_ops = len(seed_keys) or None
         res.duration_s = time.perf_counter() - started
         res.bytes_moved = res.ok * self.cfg.value_bytes
-        written = [k for r in results for k in r[4]]
+        written = seed_keys + [k for r in results for k in r[4]]
         return res, written
+
+    def _call_batch(self, api, single, group):
+        """kwargs-first, positional-fallback; returns the raw result."""
+        if single == "put":
+            vals = [self.value] * len(group)
+            try:
+                return api(keys=group, values=vals)
+            except TypeError:
+                return api(group, vals)
+        try:
+            return api(keys=group)
+        except TypeError:
+            return api(group)
+
+    def _verify_batch(self, single, group, out):
+        if single == "put":
+            return out == 0
+        if single == "get":
+            if not isinstance(out, (list, tuple)) or len(out) != len(group):
+                return False
+            for v in out:
+                if v is None or len(v) == 0:
+                    return False
+                if hashlib.sha256(v if isinstance(v, bytes) else bytes(v)
+                                  ).digest() != self.value_sha:
+                    return False
+            return True
+        return (isinstance(out, (list, tuple)) and len(out) == len(group)
+                and all(int(f) == 1 for f in out))
 
     def _timed_batch_phase(self, phase: str) -> Tuple[PhaseResult, List[str]]:
         single = BATCH_PHASES[phase]
         bs = max(1, self.cfg.batch_size)
         res = PhaseResult(phase=phase, batch_size=bs)
+        self.cfg_label_phase = phase
         deadline = time.perf_counter() + self.cfg.seconds
         started = time.perf_counter()
         api = self._batch_api(self.store, single if single != "exist"
                               else "is_exist")
+        seed_keys: List[str] = []
 
         def worker(worker_id: int):
             lat: List[Tuple[float, int]] = []
             errs: List[str] = []
-            ok = fail = 0
+            ok = fail = streak = 0
             written: List[str] = []
+            prev_group: List[str] = []
+            pool_groups: List[List[str]] = []
+            if single in ("get", "exist"):
+                keys = self._reader_pool(worker_id, seed_keys)
+                pool_groups = [keys[i:i + bs] for i in range(0, len(keys), bs)]
+                if not pool_groups:
+                    return lat, ["seed put failed; nothing to read"], 0, 0, \
+                        written
+            gidx = 0
             while time.perf_counter() < deadline:
-                group = [self.key(phase, worker_id, self.next_seq())
-                         for _ in range(bs)]
+                if single == "put":
+                    group = [self.key(phase, worker_id, self.next_seq())
+                             for _ in range(bs)]
+                else:
+                    group = pool_groups[gidx % len(pool_groups)]
+                    gidx += 1
                 t0 = time.perf_counter()
                 try:
-                    if single == "put":
-                        vals = [self.value] * bs
-                        try:
-                            rc = api(keys=group, values=vals)
-                        except TypeError:
-                            rc = api(group, vals)
-                        good = rc == 0
-                        if good:
-                            written.extend(group)
-                    elif single == "get":
-                        try:
-                            got = api(keys=group)
-                        except TypeError:
-                            got = api(group)
-                        good = (isinstance(got, (list, tuple))
-                                and len(got) == bs and all(
-                                    v is not None and hashlib.sha256(
-                                        v if isinstance(v, bytes) else bytes(v)
-                                    ).digest() == self.value_sha
-                                    for v in got))
-                    else:
-                        try:
-                            flags = api(keys=group)
-                        except TypeError:
-                            flags = api(group)
-                        good = (isinstance(flags, (list, tuple))
-                                and len(flags) == bs
-                                and all(int(f) == 1 for f in flags))
+                    good = self._verify_batch(single, group,
+                                              self._call_batch(api, single,
+                                                               group))
                 except Exception as exc:            # noqa: BLE001
                     good = False
                     errs.append("%s: %s" % (type(exc).__name__, exc))
                 ms = (time.perf_counter() - t0) * 1000.0
+                if single == "put":
+                    if prev_group:
+                        try:                       # unmeasured recycle
+                            for k in prev_group:
+                                self.store.remove(k)
+                        except Exception:           # noqa: BLE001
+                            pass
+                        written = [k for k in written
+                                   if k not in set(prev_group)]
+                    if good:
+                        written.extend(group)
+                        prev_group = group
+                    else:
+                        prev_group = []
                 if good:
-                    ok += bs
+                    ok += len(group)
+                    streak = 0
                 else:
-                    fail += bs
-                lat.append((ms, bs))
+                    fail += len(group)
+                    streak += 1
+                    if self._breaker(streak):
+                        errs.append("circuit breaker: %d consecutive "
+                                    "failed batches (capacity? see "
+                                    "warnings)" % streak)
+                        break
+                lat.append((ms, len(group)))
             return lat, errs[:5], ok, fail, written
 
         with ThreadPoolExecutor(max_workers=self.cfg.concurrency) as pool:
@@ -1039,9 +1145,12 @@ class BenchRunner:
         res.ok = sum(r[2] for r in results)
         res.fail = sum(r[3] for r in results)
         res.errors = [e for r in results for e in r[1]][:10]
+        if any("circuit breaker" in e for e in res.errors):
+            res.stopped_reason = "circuit-breaker"
+        res.seed_ops = len(seed_keys) or None
         res.duration_s = time.perf_counter() - started
         res.bytes_moved = res.ok * self.cfg.value_bytes
-        written = [k for r in results for k in r[4]]
+        written = seed_keys + [k for r in results for k in r[4]]
         return res, written
 
     def prep_keys(self, phases: Sequence[str]) -> Dict[str, List[List[str]]]:
@@ -1205,6 +1314,7 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
               metrics_port: Optional[int] = None,
               as_json: bool = False, verbose: bool = False,
               allow_remote: bool = False) -> int:
+    _quiet_glog()          # before the wheel's client initializes glog
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
     detection, targets = resolve_targets(endpoint, api_key=api_key,
                                          insecure=insecure, refresh=refresh,
@@ -1245,7 +1355,6 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
             single = BATCH_PHASES[phase]
             runner._batch_api(store, "is_exist" if single == "exist"
                               else single)
-    _quiet_glog()
 
     timed = cfg.seconds > 0
     written_keys: List[str] = []
@@ -1280,8 +1389,9 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
         if phase in ("exist", "batch_is_exist"):
             pass  # counts already in ok/fail
         results.append(res)
-        if timed and BATCH_PHASES.get(phase, phase) == "put":
-            written_keys.extend(timed_keys)
+        if timed:
+            written_keys.extend(timed_keys)     # incl. recycle leftovers
+                                                # and reader seed keys
 
     written = (written_keys if timed
                else runner.all_written_keys(plans))
@@ -1365,6 +1475,14 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
         integrity["cleanup failed"] = cleanup_fail
 
     errors = [e for res in results for e in res.errors]
+    if any(res.stopped_reason == "circuit-breaker" for res in results):
+        warnings.append(
+            "a phase stopped early on repeated failures. In --seconds mode "
+            "writes recycle keys and readers cycle a seeded pool, so the "
+            "usual cause is CLUSTER capacity, not the bench: mem quota "
+            "here was %s. Lower --value-size/--batch-size, mount more "
+            "segments, or tune the master eviction watermarks."
+            % format_bytes(b_sum.get("mem_total_bytes")))
     doc = {
         "schema": BENCH_SCHEMA,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -1420,6 +1538,7 @@ def run_purge(endpoint: str, yes: bool, dry_run: bool = False,
               metrics_port: Optional[int] = None, timeout: float = 60.0,
               as_json: bool = False, verbose: bool = False,
               allow_remote: bool = False) -> int:
+    _quiet_glog()          # purge touches no store, but keep stderr clean
     detection, targets = resolve_targets(endpoint, api_key=api_key,
                                          insecure=insecure, refresh=refresh,
                                          master=master,
