@@ -416,8 +416,8 @@ native offload 到 CPU 为止，没有 storage 层，直接拒绝。
   （默认剔除前 10% 预热样本，`--warmup` 可调）、GET 全量 sha256 完整性、
   master 计数器 before→after diff。收尾默认删除本次写入的全部 key
   （`--keep-keys` 保留）。报告文件与 `run` 的 `tokpress-*` / `kvpress-*` 完全隔离。
-- **批量阶段**：`--phases` 支持 `batch_put,batch_get,batch_is_exist`（wheel 原生
-  `batch_put/batch_get/batch_is_exist`，兼容 batch_*/*_batch 两种命名；REST 服务
+- **批量阶段**：`--phases` 支持 `put_batch,get_batch,batch_is_exist`（wheel 原生
+  `put_batch/get_batch/batch_is_exist`，兼容 batch_*/*_batch 两种命名；REST 服务
   没有批量路由，批量阶段要求 native 通道）。`--batch-size`（默认 32）设定每次
   批量调用的对象数；键布局按整批轮转分配，除全局余数外每批都是满批。
   主表的批量阶段延迟是**按对象摊算值**（批耗时/批内对象数，与单操作列同单位可

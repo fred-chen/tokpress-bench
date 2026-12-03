@@ -173,8 +173,8 @@ def build_parser() -> argparse.ArgumentParser:
     mb.add_argument("--concurrency", type=int, default=4,
                     help="client threads (default 4)")
     mb.add_argument("--phases", default="put,get",
-                    help="comma list over put,get,exist,batch_put,"
-                         "batch_get,batch_is_exist (default put,get); batch "
+                    help="comma list over put,get,exist,put_batch,"
+                         "get_batch,batch_is_exist (default put,get); batch "
                          "phases need the native wheel transport")
     mb.add_argument("--batch-size", type=int, default=32,
                     help="items per batch_* call for batch phases "

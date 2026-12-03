@@ -180,12 +180,12 @@ class FakeStore:
         return 0
 
     # batch API, kwargs-first like the rs wheel wrapper
-    def batch_put(self, keys=None, values=None, **kw):
+    def put_batch(self, keys=None, values=None, **kw):
         for k, v in zip(keys, values):
             self.data[k] = v
         return 0
 
-    def batch_get(self, keys=None, **kw):
+    def get_batch(self, keys=None, **kw):
         return [self.data.get(k) for k in keys]
 
     def batch_is_exist(self, keys=None, **kw):
@@ -459,7 +459,7 @@ def test_batch_phases_end_to_end(fake_env, capsys):
     store, _ = fake_env
     cfg = mc.BenchConfig(objects=24, value_bytes=512, concurrency=2,
                          batch_size=8,
-                         phases=("batch_put", "batch_get", "batch_is_exist"),
+                         phases=("put_batch", "get_batch", "batch_is_exist"),
                          label="bat")
     assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
     out = capsys.readouterr().out
@@ -467,32 +467,32 @@ def test_batch_phases_end_to_end(fake_env, capsys):
     jsons = [f for f in os.listdir("runs") if f.endswith(".json")]
     doc = json.load(open(os.path.join("runs", jsons[0])))
     by = {p["phase"]: p for p in doc["phases"]}
-    assert by["batch_put"]["ok"] == 24
-    assert by["batch_put"]["batch_size"] == 8
-    assert by["batch_put"]["batches"] == 3          # 3 batches of 8 items
-    assert by["batch_get"]["verified"] == 24
+    assert by["put_batch"]["ok"] == 24
+    assert by["put_batch"]["batch_size"] == 8
+    assert by["put_batch"]["batches"] == 3          # 3 batches of 8 items
+    assert by["get_batch"]["verified"] == 24
     assert by["batch_is_exist"]["ok"] == 24
     # per-item derived ≈ batch latency / size (stats round to 4 decimals,
     # so allow the double-rounding band; real wheel latencies are ms-scale)
-    bl = by["batch_put"]["batch_latency_ms"]["mean"]
-    pi = by["batch_put"]["per_item_ms"]["mean"]
+    bl = by["put_batch"]["batch_latency_ms"]["mean"]
+    pi = by["put_batch"]["per_item_ms"]["mean"]
     assert 0 < pi < bl and abs(bl / 8 - pi) < 2e-4
     assert store.data == {}                          # cleanup covered batch keys
 
 
 def test_batch_reader_without_writer_reports(fake_env, capsys):
     cfg = mc.BenchConfig(objects=4, value_bytes=64, concurrency=1,
-                         phases=("batch_get",), label="orphan")
+                         phases=("get_batch",), label="orphan")
     assert mc.run_bench("http://engine-host:30000/v1", cfg) == 1
     out = capsys.readouterr().out
-    assert "no put/batch_put phase" in out
+    assert "no put/put_batch phase" in out
 
 
 def test_batch_phases_reject_rest_transport(fake_env, monkeypatch):
     def no_native(*a, **k):
         raise mc.BenchError("no wheel")
     monkeypatch.setattr(mc, "make_store", no_native)
-    cfg = mc.BenchConfig(phases=("put", "batch_put"), transport="rest",
+    cfg = mc.BenchConfig(phases=("put", "put_batch"), transport="rest",
                          label="brest")
     with pytest.raises(SystemExit) as exc:
         mc.select_store(MooncakeTargets(master_rpc="h:1",
@@ -504,7 +504,7 @@ def test_batch_phases_reject_rest_transport(fake_env, monkeypatch):
 def test_timed_batch_phase(fake_env):
     store, _ = fake_env
     cfg = mc.BenchConfig(seconds=0.05, value_bytes=128, concurrency=2,
-                         batch_size=4, phases=("batch_put",), label="tbat")
+                         batch_size=4, phases=("put_batch",), label="tbat")
     assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
     assert store.data == {}                          # timed keys cleaned
 
@@ -529,13 +529,13 @@ def test_batch_api_resolves_mixed_wheel_spellings():
 
 def test_preflight_fails_before_touching_the_store(fake_env, monkeypatch):
     class NoBatch(FakeStore):
-        batch_put = None
+        put_batch = None
         put_batch = None
     store = NoBatch()
     monkeypatch.setattr(mc, "import_store_class",
                         lambda: (lambda *a, **k: store))
     cfg = mc.BenchConfig(objects=8, value_bytes=64, concurrency=1,
-                         phases=("put", "batch_put"), label="pre")
+                         phases=("put", "put_batch"), label="pre")
     with pytest.raises(SystemExit) as exc:
         mc.run_bench("http://engine-host:30000/v1", cfg)
     assert "batch" in str(exc.value)

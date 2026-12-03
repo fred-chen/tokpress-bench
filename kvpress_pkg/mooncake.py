@@ -49,9 +49,9 @@ _SIZE_MULT = {"b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
 
 
 # batch phases: API name -> underlying single-op name
-BATCH_PHASES = {"batch_put": "put", "batch_get": "get",
+BATCH_PHASES = {"put_batch": "put", "get_batch": "get",
                 "batch_is_exist": "exist"}
-ALL_PHASES = ("put", "get", "exist", "batch_put", "batch_get",
+ALL_PHASES = ("put", "get", "exist", "put_batch", "get_batch",
               "batch_is_exist")
 
 
@@ -485,7 +485,7 @@ def select_store(targets: MooncakeTargets, cfg: BenchConfig,
                 raise
     if any(phase in BATCH_PHASES for phase in cfg.phases):
         raise BenchError(
-            "--phases %s use the wheel's batch API (batch_put/batch_get/"
+            "--phases %s use the wheel's batch API (put_batch/get_batch/"
             "batch_is_exist); the store REST service has no batch routes. "
             "Run bench where the mooncake wheel is importable "
             "(--transport native), or drop the batch phases."
@@ -640,12 +640,12 @@ class BenchRunner:
             return self._seq
 
     # candidate wheel spellings per batch op -- shipped wheels mix styles:
-    # 0.3.14 non-cuda has put_batch + batch_is_exist + batch_get_buffer,
+    # 0.3.14 non-cuda has put_batch + batch_is_exist + get_batch_buffer,
     # older source builds exposed get_batch.  Probed, not guessed; see
-    # tests.  CLI phase names stay batch_put/batch_get/batch_is_exist.
+    # tests.  CLI phase names stay put_batch/get_batch/batch_is_exist.
     BATCH_API_CANDIDATES = {
-        "put": ("batch_put", "put_batch"),
-        "get": ("batch_get", "get_batch"),
+        "put": ("put_batch", "put_batch"),
+        "get": ("get_batch", "get_batch"),
         "is_exist": ("batch_is_exist",),
     }
 
@@ -960,23 +960,23 @@ class BenchRunner:
         plans: Dict[str, List[List[str]]] = {}
         for phase in phases:
             plans[phase] = self._key_plan(phase)
-        for reader in ("get", "exist", "batch_get", "batch_is_exist"):
+        for reader in ("get", "exist", "get_batch", "batch_is_exist"):
             if reader not in plans:
                 continue
-            for src in ("put", "batch_put", "get"):
+            for src in ("put", "put_batch", "get"):
                 if src in plans and src != reader:
                     plans[reader] = [list(w) for w in plans[src]]
                     break
         if "get" in plans and "put" in plans:
             plans["get"] = [list(w) for w in plans["put"]]
-        if "batch_get" in plans and "batch_put" in plans:
-            plans["batch_get"] = [list(w) for w in plans["batch_put"]]
+        if "get_batch" in plans and "put_batch" in plans:
+            plans["get_batch"] = [list(w) for w in plans["put_batch"]]
         return plans
 
     def all_written_keys(self, plans: Dict[str, List[List[str]]]
                          ) -> List[str]:
         keys: List[str] = []
-        for src in ("put", "batch_put"):
+        for src in ("put", "put_batch"):
             if src in plans:
                 keys.extend(k for w in plans[src] for k in w)
         return keys
@@ -1172,7 +1172,7 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
                        BATCH_PHASES.get(p, p) == "put"]
             if single in ("get", "exist") and not writers:
                 res = PhaseResult(phase=phase)     # nothing to read
-                res.errors.append("no put/batch_put phase in this run; "
+                res.errors.append("no put/put_batch phase in this run; "
                                   "readers need written keys first")
                 results.append(res)
                 continue
@@ -1180,7 +1180,7 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
                 res = runner._run_batch_phase(phase, plans[phase])
             else:
                 res = runner._run_phase(phase, plans[phase])
-        if phase in ("get", "batch_get"):
+        if phase in ("get", "get_batch"):
             res.verified, res.mismatch = res.ok, res.fail
         if phase in ("exist", "batch_is_exist"):
             pass  # counts already in ok/fail
