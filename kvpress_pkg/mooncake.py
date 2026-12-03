@@ -307,6 +307,15 @@ def import_store_class():
     try:
         from mooncake.store import MooncakeDistributedStore  # type: ignore
     except ImportError as exc:
+        if "libcuda" in str(exc):
+            raise BenchError(
+                "the installed mooncake wheel is the CUDA build but this "
+                "host lacks an NVIDIA driver (%s):\n"
+                "  pip uninstall mooncake-transfer-engine\n"
+                "  pip install 'mooncake-transfer-engine-non-cuda>=0.3.14'"
+                "\n"
+                "  (same import name `mooncake.store`; install exactly one "
+                "of the two variants)" % exc)
         raise BenchError(
             "the mooncake python client is not importable here: %s\n"
             "  install the dependency:  pip install 'mooncake-transfer-engine>=0.3.14'\n"

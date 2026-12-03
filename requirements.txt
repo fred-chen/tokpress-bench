@@ -21,6 +21,11 @@ sentencepiece>=0.1.99
 # `kvpress mooncake bench` automatically falls back to the cluster's store
 # REST service (pure HTTP), and `mooncake purge` (admin-plane HTTP) works
 # anywhere.  Not needed by detect/run/analyze/control.
+# CPU-only hosts without an NVIDIA driver: swap in the matching no-CUDA
+# build (identical `mooncake` package, same versions) -- they provide the
+# same import and cannot be installed side by side:
+#   pip uninstall mooncake-transfer-engine
+#   pip install 'mooncake-transfer-engine-non-cuda>=0.3.14'
 mooncake-transfer-engine>=0.3.14; sys_platform == "linux" and python_version >= "3.10"
 
 # Tests (mock engine + kvpress end-to-end)

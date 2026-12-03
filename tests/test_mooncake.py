@@ -325,6 +325,21 @@ def test_percentiles():
     assert stats["max"] == 100.0
 
 
+def test_import_hint_for_cuda_build_without_driver(monkeypatch):
+    import builtins
+    real_import = builtins.__import__
+
+    def boom(name, *a, **k):
+        if name == "mooncake.store":
+            raise ImportError("libcuda.so.1: cannot open shared object "
+                              "file: No such file or directory")
+        return real_import(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", boom)
+    with pytest.raises(SystemExit) as exc:
+        mc.import_store_class()
+    assert "non-cuda" in str(exc.value)
+
+
 def test_make_store_surfaces_setup_failure(monkeypatch):
     store = FakeStore()
     store.setup_rc = 7

@@ -394,7 +394,7 @@ native offload 到 CPU 为止，没有 storage 层，直接拒绝。
 
   | 通道 | 条件 | 说明 |
   |---|---|---|
-  | **native** | 本机装得动 wheel | `MooncakeDistributedStore`，与 SGLang 挂 HiCache 同款（requirements 已带 `mooncake-transfer-engine`，PyPI 仅 manylinux 轮子 cp310–cp314，故标了 `sys_platform == "linux"`，macOS 自动跳过安装） |
+  | **native** | 本机装得动 wheel（CPU 机器无 NVIDIA 驱动时装 `mooncake-transfer-engine-non-cuda` 同版本变体，import 名相同，二者只能装其一） | `MooncakeDistributedStore`，与 SGLang 挂 HiCache 同款（requirements 已带 `mooncake-transfer-engine`，PyPI 仅 manylinux 轮子 cp310–cp314，故标了 `sys_platform == "linux"`，macOS 自动跳过安装） |
   | **rest** | 无 wheel，但集群有可连通的 Store REST 服务 | 纯 HTTP（`PUT /api/put` / `GET /api/get` / `GET /api/exist` / `DELETE /api/remove`），kvpress 端零额外依赖。服务由 wheel 自带，在**任意挂了 wheel 的机器/容器**上起一个即可：`python -m mooncake.mooncake_store_service --port 8080 --config <mooncake 配置>`；自动探测引擎主机与 master 主机的 8080（`--rest-url/--rest-port` 可显式指定） |
 
   两通道数值**不可互相比较**（REST 每操作多一次 HTTP+JSON 往返，且对象体上限
