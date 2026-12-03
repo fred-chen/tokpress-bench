@@ -363,6 +363,71 @@ native offload 到 CPU 为止，没有 storage 层，直接拒绝。
 （`kvpress.cache_layer/1`），包含请求层级、计划/filler 进度、drop_cache 审计、
 回放样本（device/host/storage 明细）、before/after 状态和全部 warning。
 
+## mooncake bench / mooncake purge：绕过推理栈直压 Mooncake
+
+两个子命令让 kvpress 自己扮演引擎的客户端角色，直接对 Mooncake 集群做压测与清理。
+`--endpoint` 仍然填推理引擎的 API 地址——它只被用来**定位** mooncake：detect 走一次
+现有探测管线，由对应引擎的 adapter 从引擎自己暴露的配置里解析出 master 地址
+（SGLang 读 `/server_info` 的 `hicache_storage_backend_extra_config`；vLLM 尽力从
+`kv_transfer_config` 解析）。**端口是解析出来的，不是写死的**：50051（rpc）与
+9003（admin/metrics）只是 Mooncake 的出厂默认值，解析链为
+「引擎暴露的配置 → `--master/--metrics-port` 显式指定 → 出厂默认」，解析结果还会
+用 `GET /health` 活体确认；引擎不暴露地址时（vLLM 常见）命令会明确提示改用
+`--master HOST:PORT`。
+
+```bash
+# 压测：写 512 个 1MB 对象 + 回读校验，4 并发，前后各采一次 master 计数器
+./kvpress mooncake bench --endpoint http://ai4090:30000/v1 --objects 512 --value-size 1mb --concurrency 4
+
+# 按时长跑：每阶段 30 秒，读+写+存在性
+./kvpress mooncake bench --endpoint http://ai4090:30000/v1 --seconds 30 --phases put,get,exist
+
+# 清空：先不带 --yes 看计划（会打印当前 keys / mem / ssd 与影响范围）
+./kvpress mooncake purge --endpoint http://ai4090:30000/v1
+# 确认后执行（集群级破坏操作！）
+./kvpress mooncake purge --endpoint http://ai4090:30000/v1 --yes
+```
+
+要点：
+
+- **数据面双通道，自动降级**（`--transport auto|native|rest`）：
+
+  | 通道 | 条件 | 说明 |
+  |---|---|---|
+  | **native** | 本机装得动 wheel | `MooncakeDistributedStore`，与 SGLang 挂 HiCache 同款（requirements 已带 `mooncake-transfer-engine`，PyPI 仅 manylinux 轮子 cp310–cp314，故标了 `sys_platform == "linux"`，macOS 自动跳过安装） |
+  | **rest** | 无 wheel，但集群有可连通的 Store REST 服务 | 纯 HTTP（`PUT /api/put` / `GET /api/get` / `GET /api/exist` / `DELETE /api/remove`），kvpress 端零额外依赖。服务由 wheel 自带，在**任意挂了 wheel 的机器/容器**上起一个即可：`python -m mooncake.mooncake_store_service --port 8080 --config <mooncake 配置>`；自动探测引擎主机与 master 主机的 8080（`--rest-url/--rest-port` 可显式指定） |
+
+  两通道数值**不可互相比较**（REST 每操作多一次 HTTP+JSON 往返，且对象体上限
+  100MB——服务侧 aiohttp 限制），报告会标注所用通道。REST 对象值走 JSON 文本，
+  bench 因此使用 ASCII 值缓冲（native 同用，不影响校验）。两通道都不可达时
+  exit 2，错误信息会列出探测过的候选与起服务的命令。
+- `purge` 纯管理面 HTTP，任何平台可用（不需要 wheel，也不需要 REST 服务）。bench 客户端会
+  以第二节点身份挂载一个自己的段（默认 1 GB，`--segment-size 0` 变为纯客户端），
+  所以 kvpress 所在机器必须能连通 master rpc 端口（从引擎暴露的配置里解析，非固定）。
+- **管理面只读**：压测的监控全部来自 `GET /metrics` / `/metrics/summary` /
+  `/get_segments_detail` 的前后快照 diff（keys、mem/ssd 用量、每秒 Put/Get 速率、
+  逐出计数）。整个 mooncake 子命令里唯一的写路由是 purge 的
+  `POST /api/v1/remove_all`，且只在 `--yes` 之后发出——**不带 `--yes` 永远只打印
+  计划**。remove_all 会删除整个 keyspace 并通知所有在线客户端清掉本地与 SSD 盘上
+  副本；若执行时没有任何在线客户端，盘上文件可能残留，报告会给出 `ssd_paths`
+  的本机可见性检查结果。共享集群上请先确认没有别人在用这个 master。
+- **bench 输出**（stdout Markdown + `runs/mooncake-bench-<label>-<时间>.md/.json`）：
+  每阶段 ops / ok / fail、吞吐 ops/s 与 MB/s、延迟 mean/p50/p90/p95/p99/min/max
+  （默认剔除前 10% 预热样本，`--warmup` 可调）、GET 全量 sha256 完整性、
+  master 计数器 before→after diff。收尾默认删除本次写入的全部 key
+  （`--keep-keys` 保留）。报告文件与 `run` 的 `tokpress-*` / `kvpress-*` 完全隔离。
+- **批量阶段**：`--phases` 支持 `batch_put,batch_get,batch_is_exist`（wheel 原生
+  `batch_put/batch_get/batch_is_exist`，兼容 batch_*/*_batch 两种命名；REST 服务
+  没有批量路由，批量阶段要求 native 通道）。`--batch-size`（默认 32）设定每次
+  批量调用的对象数；键布局按整批轮转分配，除全局余数外每批都是满批。
+  主表的批量阶段延迟是**按对象摊算值**（批耗时/批内对象数，与单操作列同单位可
+  直接对比），另出「Batch detail」表给出整批延迟 mean/p50/p95/p99/max、批次数与
+  items/s。读侧校验对批内每个对象逐一 sha256（整批任何一项缺失/失配计为整批
+  失败并在错误样例中列出）。master `/metrics/summary` 快照里自带
+  「Batch Requests (Req/Item 每秒)」计数段，可与报告交叉印证批量确实生效。
+- vLLM 部署即使不支持 `control --include-storage`，`mooncake purge` 依然可用：
+  它走的是 master 管理面，与引擎无关。
+
 ## 输出
 
 `kvpress run` 的 console 只打印三张表：

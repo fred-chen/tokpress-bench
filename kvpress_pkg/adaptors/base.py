@@ -110,6 +110,77 @@ class SqueezeState:
         }
 
 
+# Mooncake's factory defaults.  They are the LAST link of the resolution
+# chain (adaptor-parsed address -> explicit CLI flags -> these), never a
+# hard requirement: deployments may move either port.
+MOONCAKE_DEFAULT_RPC_PORT = 50051
+MOONCAKE_DEFAULT_ADMIN_PORT = 9003
+
+
+@dataclass(frozen=True)
+class MooncakeTargets:
+    """Where the mooncake cluster behind an engine lives.
+
+    Both addresses always carry a port; which port is decided at run time by
+    the engine adaptor (from the deployment's own exposed config), not by a
+    fixed constant.  ``resolved()`` rewrites loopback hosts to the host the
+    engine endpoint is reachable at, so a container-local
+    ``127.0.0.1:50051`` becomes usable from outside.
+    """
+
+    master_rpc: str                        # host:port, data plane (wheel setup)
+    master_metrics: str                    # host:port, admin/metrics HTTP
+    protocol: str = "tcp"
+    metadata_server: str = "P2PHANDSHAKE"
+    segment_size: str = "1gb"              # bench client's own segment
+    tenant_id: str = "default"
+    ssd_paths: Sequence[str] = ()          # best-effort disk-offload paths
+    backend_label: str = ""                # hicache | kv-offloading | ...
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+    @staticmethod
+    def _split(addr: str) -> tuple:
+        host, _, port = addr.rpartition(":")
+        return (host or "127.0.0.1", port)
+
+    @staticmethod
+    def _join(host: str, port: str) -> str:
+        return "%s:%s" % ("[%s]" % host if ":" in host else host, port)
+
+    def resolved(self, endpoint_host: str) -> "MooncakeTargets":
+        """Rewrite loopback hosts to ``endpoint_host``; keep every port."""
+        def one(addr: str) -> str:
+            host, port = self._split(addr)
+            if host in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+                host = endpoint_host
+            return self._join(host, port)
+
+        return MooncakeTargets(
+            master_rpc=one(self.master_rpc),
+            master_metrics=one(self.master_metrics),
+            protocol=self.protocol,
+            metadata_server=self.metadata_server,
+            segment_size=self.segment_size,
+            tenant_id=self.tenant_id,
+            ssd_paths=tuple(self.ssd_paths),
+            backend_label=self.backend_label,
+            extra=dict(self.extra),
+        )
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "master_rpc": self.master_rpc,
+            "master_metrics": self.master_metrics,
+            "protocol": self.protocol,
+            "metadata_server": self.metadata_server,
+            "segment_size": self.segment_size,
+            "tenant_id": self.tenant_id,
+            "ssd_paths": list(self.ssd_paths),
+            "backend_label": self.backend_label,
+            "extra": dict(self.extra),
+        }
+
+
 @dataclass(frozen=True)
 class SqueezePlan:
     target_tokens: int
@@ -220,4 +291,13 @@ class Adaptor:
 
     def storage_clear_route(self) -> Optional[str]:
         """Route that clears an attached L3 storage backend, if any."""
+        return None
+
+    # -- mooncake direct access -------------------------------------------
+    def mooncake_targets(self, probe: Dict[str, Any]
+                         ) -> Optional[MooncakeTargets]:
+        """Where the mooncake cluster this engine mounts lives, if the
+        engine exposes enough to resolve it.  Return None to say "this
+        engine does not publish a resolvable mooncake address"; the caller
+        may still accept an explicit --master."""
         return None

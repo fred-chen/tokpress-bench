@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Dict, List, Optional
 
-from .base import (Adaptor, Attribution, Capabilities, SqueezePlan,
-                   SqueezeState, Telemetry, negligible_cache_tokens)
+from .base import (MOONCAKE_DEFAULT_ADMIN_PORT, Adaptor, Attribution,
+                   Capabilities, MooncakeTargets, SqueezePlan, SqueezeState,
+                   Telemetry, negligible_cache_tokens)
 
 # /server_info keys worth recording; the full document is several hundred
 # fields and most of them are irrelevant to a cache benchmark.
@@ -23,6 +25,7 @@ SERVER_INFO_KEYS = (
     "hicache_ratio",
     "hicache_io_backend",
     "hicache_storage_backend",
+    "hicache_storage_backend_extra_config",
     "hicache_write_policy",
     "enable_cache_report",
     "enable_deterministic_inference",
@@ -381,3 +384,48 @@ class SGLangAdaptor(Adaptor):
     def storage_clear_route(self) -> Optional[str]:
         # HiCache L3 bytes survive /flush_cache; this clears the backend.
         return "/hicache/storage-backend/clear"
+
+    def mooncake_targets(self, probe: Dict[str, Any]
+                         ) -> Optional[MooncakeTargets]:
+        """Resolve the mooncake cluster from HiCache's exposed config.
+
+        /server_info carries hicache_storage_backend plus the
+        hicache_storage_backend_extra_config JSON (master_server_address,
+        protocol, master_metrics_port, ssd_offload_path, ...).  The master
+        ports come from that document -- never hardcoded here; only the
+        admin-port fallback (mooncake's factory 9003) applies when the
+        deployment does not state one.
+        """
+        info = probe.get("server_info") or {}
+        if str(info.get("hicache_storage_backend") or "") != "mooncake":
+            return None
+        raw = info.get("hicache_storage_backend_extra_config")
+        conf: Dict[str, Any] = {}
+        if isinstance(raw, dict):
+            conf = raw
+        elif isinstance(raw, str) and raw.strip() and raw.strip() != "null":
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    conf = parsed
+            except ValueError:
+                pass
+        rpc = str(conf.get("master_server_address") or "").strip()
+        if not rpc:
+            return None
+        host, _, _port = rpc.rpartition(":")
+        admin_port = conf.get("master_metrics_port") or MOONCAKE_DEFAULT_ADMIN_PORT
+        ssd = ()
+        if conf.get("enable_ssd_offload") and conf.get("ssd_offload_path"):
+            ssd = (str(conf["ssd_offload_path"]),)
+        return MooncakeTargets(
+            master_rpc=rpc,
+            master_metrics="%s:%s" % (host or "127.0.0.1", admin_port),
+            protocol=str(conf.get("protocol") or "tcp"),
+            metadata_server=str(conf.get("metadata_server")
+                                or "P2PHANDSHAKE"),
+            tenant_id=str(conf.get("tenant_id") or "default"),
+            ssd_paths=ssd,
+            backend_label="hicache",
+            extra={key: value for key, value in conf.items()},
+        )

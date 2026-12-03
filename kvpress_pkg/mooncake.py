@@ -1,0 +1,1348 @@
+"""kvpress mooncake bench|purge: direct mooncake access, engine stack bypassed.
+
+``--endpoint`` addresses the inference engine (SGLang / vLLM) whose HiCache or
+KV-offload mounts a mooncake cluster.  The engine adaptor resolves the master
+addresses from what the engine itself exposes -- ports are parsed from the
+deployment, not hardcoded (mooncake's factory 50051/9003 are only the last
+fallback of the resolution chain).  Everything after resolution is
+mooncake-native:
+
+  data plane     mooncake.store.MooncakeDistributedStore (the wheel that
+                 ships as dependency ``mooncake-transfer-engine`` -- the same
+                 client SGLang mounts): put / get / is_exist / remove
+  control plane  master HTTP admin API: GET /health /version /metrics
+                 /metrics/summary /get_segments_detail, and POST
+                 /api/v1/remove_all for purge -- the only mutating call, and
+                 only after an explicit --yes.
+
+Reports are Markdown on stdout plus runs/mooncake-bench-<label>-<stamp>.{md,
+json} / runs/mooncake-purge-<stamp>.json -- files ``run`` never writes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
+
+import httpx
+
+from .adaptors.base import (MOONCAKE_DEFAULT_ADMIN_PORT,
+                            MOONCAKE_DEFAULT_RPC_PORT, MooncakeTargets)
+from .detect import Detection, DetectionError, detect
+from .report import _table
+
+PURGE_SCHEMA = "kvpress.mooncake-purge/1"
+BENCH_SCHEMA = "kvpress.mooncake-bench/1"
+
+_SIZE_RE = re.compile(r"^([0-9.]+)\s*([bkmg]?b?)$", re.IGNORECASE)
+_SIZE_MULT = {"b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+
+
+# batch phases: API name -> underlying single-op name
+BATCH_PHASES = {"batch_put": "put", "batch_get": "get",
+                "batch_is_exist": "exist"}
+ALL_PHASES = ("put", "get", "exist", "batch_put", "batch_get",
+              "batch_is_exist")
+
+
+class BenchError(SystemExit):
+    """Fatal, user-facing failure (exit 2 like DetectionError)."""
+
+
+def parse_size(text: Any, default: Optional[int] = None) -> Optional[int]:
+    """'1mb' / '16gb' / '4096' -> bytes.  None when unset and no default."""
+    if text is None:
+        return default
+    if isinstance(text, (int, float)):
+        return int(text)
+    m = _SIZE_RE.match(str(text).strip())
+    if not m:
+        raise BenchError("cannot parse size %r (use 4096, 64kb, 1mb, 16gb)"
+                         % text)
+    unit = m.group(2).lower().rstrip("b") or "b"
+    return int(float(m.group(1)) * _SIZE_MULT[unit[0]])
+
+
+def format_bytes(n: Optional[float]) -> str:
+    if n is None:
+        return "-"
+    value = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if abs(value) < 1024.0 or unit == "PB":
+            return "%.2f %s" % (value, unit) if unit != "B" else "%d B" % value
+        value /= 1024.0
+    return "%.0f B" % n
+
+
+# --------------------------------------------------------------------------
+# target resolution
+# --------------------------------------------------------------------------
+def resolve_targets(endpoint: str, api_key: str = "", insecure: bool = False,
+                    refresh: bool = False, master: Optional[str] = None,
+                    metrics_port: Optional[int] = None,
+                    timeout: float = 5.0) -> Tuple[Detection, MooncakeTargets]:
+    """detect -> adaptor parses -> explicit flags win -> defaults last."""
+    detection = detect(endpoint, api_key=api_key, insecure=insecure,
+                       refresh=refresh, timeout=timeout)
+    probe = {"server_info": detection.server_info,
+             "metrics": detection.metrics,
+             "version": detection.version,
+             "owned_by": detection.owned_by,
+             "metric_prefixes": detection.metric_prefixes}
+    parsed = detection.adaptor().mooncake_targets(probe)
+    host = urlparse(endpoint).hostname or ""
+    if parsed is None and not master:
+        raise BenchError(
+            "engine %s at %s does not expose a resolvable mooncake master "
+            "address.\n%s\n  pass --master HOST:PORT (and optionally "
+            "--metrics-port PORT) to point at the cluster directly."
+            % (detection.engine, endpoint, _mount_hint(detection)))
+    if master:
+        rpc_host, sep, rpc_port = master.rpartition(":")
+        if not sep:                                   # bare host -> default
+            rpc_host, rpc_port = master, str(MOONCAKE_DEFAULT_RPC_PORT)
+        elif not rpc_host:                            # bare port -> engine host
+            rpc_host = host or "127.0.0.1"
+        rpc = "%s:%s" % (rpc_host, rpc_port)
+        if metrics_port:
+            admin_port = metrics_port
+        elif parsed:
+            admin_port = parsed.master_metrics.rpartition(":")[2]
+        else:
+            admin_port = MOONCAKE_DEFAULT_ADMIN_PORT
+        targets = MooncakeTargets(
+            master_rpc=rpc,
+            master_metrics="%s:%s" % (rpc_host, admin_port),
+            protocol=(parsed.protocol if parsed else "tcp"),
+            metadata_server=(parsed.metadata_server if parsed
+                             else "P2PHANDSHAKE"),
+            segment_size=(parsed.segment_size if parsed else "1gb"),
+            tenant_id=(parsed.tenant_id if parsed else "default"),
+            ssd_paths=parsed.ssd_paths if parsed else (),
+            backend_label=(parsed.backend_label if parsed else "explicit"),
+            extra=dict(parsed.extra) if parsed else {})
+    else:
+        targets = parsed
+    return detection, targets.resolved(host)
+
+
+def _mount_hint(detection: Detection) -> str:
+    """True when the engine mounted mooncake but published no address."""
+    info = detection.server_info or {}
+    metrics = detection.metrics or {}
+    if str(info.get("hicache_storage_backend") or "") == "mooncake":
+        return ("note: the engine DOES mount mooncake (HiCache storage "
+                "backend), but its exposed config lacks master_server_address")
+    config = metrics.get("vllm:cache_config_info") or {}
+    if isinstance(config, dict) and "mooncake" in str(
+            config.get("kv_offloading_backend", "")).lower():
+        return ("note: the engine DOES mount mooncake (kv offloading), but "
+                "vLLM does not publish the master address over HTTP")
+    return "note: no mooncake mount detected on this endpoint"
+
+
+# --------------------------------------------------------------------------
+# master admin HTTP (control plane)
+# --------------------------------------------------------------------------
+_BYTES_RE = re.compile(r"([0-9.]+)\s*(B|KB|MB|GB|TB|PB)", re.IGNORECASE)
+
+
+def _bytes_from_text(text: str) -> Optional[float]:
+    match = _BYTES_RE.search(text)
+    if not match:
+        return None
+    mult = _SIZE_MULT[match.group(2)[0].lower()]
+    return float(match.group(1)) * mult
+
+
+def parse_summary(text: str) -> Dict[str, Any]:
+    """Parse one /metrics/summary line into a flat dict.
+
+    Sample: role=leader, state=serving, service_ready=true, master={Mem
+    Storage: 4.19 GB / 16.00 GB (26.2%) | ... | Keys: 819912 ...}, ha={...}
+    Unknown shapes degrade to keeping whatever was understood; never raises.
+    """
+    out: Dict[str, Any] = {"raw": text.strip()}
+    try:
+        for token in ("role", "state"):
+            m = re.search(r"\b%s=([^,]+)" % token, text)
+            if m:
+                out[token] = m.group(1).strip()
+        m = re.search(r"service_ready=(\w+)", text)
+        if m:
+            out["service_ready"] = m.group(1) == "true"
+        master = text[text.find("master={"):] if "master={" in text else ""
+        body = master[master.find("{") + 1:master.rfind("}")]
+        for segment in body.split(" | "):
+            segment = segment.strip()
+            name, _, value = segment.partition(":")
+            name = name.strip()
+            if name == "Keys":
+                m = re.match(r"\s*(\d+)", value)
+                if m:
+                    out["keys"] = int(m.group(1))
+            elif name == "Mem Storage":
+                parts = _BYTES_RE.findall(value)
+                if len(parts) >= 2:
+                    out["mem_used_bytes"] = _bytes_from_text(
+                        "%s %s" % parts[0])
+                    out["mem_total_bytes"] = _bytes_from_text(
+                        "%s %s" % parts[1])
+            elif name == "SSD Storage":
+                parts = _BYTES_RE.findall(value)
+                if len(parts) >= 2:
+                    out["ssd_used_bytes"] = _bytes_from_text(
+                        "%s %s" % parts[0])
+                    out["ssd_total_bytes"] = _bytes_from_text(
+                        "%s %s" % parts[1])
+            elif name == "Clients":
+                m = re.match(r"\s*(\d+)", value)
+                if m:
+                    out["clients"] = int(m.group(1))
+            elif name.startswith("Eviction"):
+                m = re.search(r"keys=(\d+)", value)
+                if m:
+                    out["eviction_keys"] = int(m.group(1))
+    except Exception:            # summary is best-effort, never fatal
+        pass
+    return out
+
+
+class MasterAdmin:
+    """GET-only admin access; the single mutating call is remove_all()."""
+
+    def __init__(self, addr: str, timeout: float = 5.0):
+        self.addr = addr
+        self.base = "http://%s" % addr
+        self.timeout = timeout
+
+    def _get(self, path: str, timeout: Optional[float] = None
+             ) -> Optional[str]:
+        try:
+            r = httpx.get(self.base + path, timeout=timeout or self.timeout)
+            if r.status_code == 200:
+                return r.text
+        except httpx.HTTPError:
+            pass
+        return None
+
+    def alive(self) -> bool:
+        try:
+            r = httpx.get(self.base + "/health", timeout=self.timeout)
+            return r.status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    def health(self) -> Optional[Dict[str, Any]]:
+        text = self._get("/health")
+        try:
+            return json.loads(text) if text else None
+        except ValueError:
+            return None
+
+    def version(self) -> Optional[str]:
+        text = self._get("/version")
+        if not text:
+            return None
+        try:
+            doc = json.loads(text)
+            return str(doc.get("version") or doc)
+        except ValueError:
+            return text.strip()[:80]
+
+    def summary(self) -> Dict[str, Any]:
+        text = self._get("/metrics/summary")
+        return parse_summary(text) if text else {"raw": ""}
+
+    def metrics_text(self) -> Optional[str]:
+        return self._get("/metrics", timeout=max(10.0, self.timeout))
+
+    def segments_detail(self) -> Optional[Any]:
+        text = self._get("/get_segments_detail")
+        try:
+            return json.loads(text) if text else None
+        except ValueError:
+            return None
+
+    def remove_all(self, force: bool = True,
+                   tenant_id: Optional[str] = None,
+                   timeout: float = 60.0) -> Dict[str, Any]:
+        params = {"force": "true" if force else "false"}
+        if tenant_id:
+            params["tenant_id"] = tenant_id
+        r = httpx.post(self.base + "/api/v1/remove_all", params=params,
+                       timeout=timeout)
+        try:
+            body = r.json()
+        except ValueError:
+            body = {"raw": r.text[:500]}
+        body = body if isinstance(body, dict) else {"raw": body}
+        body.setdefault("http_status", r.status_code)
+        body["ok"] = r.status_code == 200 and body.get("success") is not False
+        return body
+
+
+def snapshot(admin: MasterAdmin) -> Dict[str, Any]:
+    return {"taken_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "summary": admin.summary(),
+            "health": admin.health(),
+            "segments_detail": admin.segments_detail(),
+            "metrics_text": admin.metrics_text()}
+
+
+# --------------------------------------------------------------------------
+# data plane via the wheel
+# --------------------------------------------------------------------------
+def import_store_class():
+    try:
+        from mooncake.store import MooncakeDistributedStore  # type: ignore
+    except ImportError as exc:
+        raise BenchError(
+            "the mooncake python client is not importable here: %s\n"
+            "  install the dependency:  pip install 'mooncake-transfer-engine>=0.3.14'\n"
+            "  note: PyPI publishes manylinux wheels only (cp310-cp314, "
+            "x86_64/aarch64).\n"
+            "        on macOS run bench from a Linux host; purge needs no "
+            "wheel (admin HTTP)." % exc)
+    return MooncakeDistributedStore
+
+
+def make_store(targets: MooncakeTargets, segment_bytes: int,
+               verbose: bool = False) -> Any:
+    """Connect one native client, mirroring SGLang's setup() call shape."""
+    store_cls = import_store_class()
+    store = store_cls()
+    hostname = (os.environ.get("LOCAL_HOSTNAME")
+                or os.environ.get("MOONCAKE_LOCAL_HOSTNAME")
+                or socket.gethostname() or "localhost")
+    args = (hostname, targets.metadata_server, segment_bytes,
+            16 * 1024 * 1024, targets.protocol, "", targets.master_rpc,
+            None)
+    _log("connecting mooncake client %s -> %s (protocol %s, segment %s)"
+         % (hostname, targets.master_rpc, targets.protocol,
+            format_bytes(segment_bytes)), verbose)
+    ret = store.setup(*args)
+    if ret:
+        raise BenchError("mooncake setup failed (rc=%s); check reachability "
+                         "of master rpc %s from this machine"
+                         % (ret, targets.master_rpc))
+    return store
+
+
+# REST body cap of the store service (aiohttp client_max_size=100MB), with
+# headroom for JSON framing and the key.
+REST_MAX_VALUE_BYTES = 90 * 1024 * 1024
+
+
+class RestStore:
+    """Wheel-free facade over the mooncake store REST service.
+
+    Same call semantics as the native client used by BenchRunner: put ->
+    0/non-zero, get -> bytes|None, is_exist -> 1/0, remove -> 0/non-zero.
+    ``httpx.Client`` is thread-safe; one instance is shared by all bench
+    threads.  Every op costs an HTTP round-trip and values cross a JSON
+    boundary, so REST numbers are NOT comparable with native numbers.
+    """
+
+    def __init__(self, base_url: str, timeout: float = 120.0,
+                 transport: Any = None, pool: int = 16):
+        self.base = base_url.rstrip("/")
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(timeout, connect=5.0),
+            limits=httpx.Limits(max_connections=max(4, pool),
+                                max_keepalive_connections=max(4, pool)),
+            transport=transport)          # injectable for tests
+
+    def put(self, key: str, value: bytes) -> int:
+        r = self._client.put(self.base + "/api/put",
+                             json={"key": key,
+                                   "value": value.decode("ascii", "replace")})
+        return 0 if r.status_code == 200 else r.status_code
+
+    def get(self, key: str) -> Optional[bytes]:
+        r = self._client.get("%s/api/get/%s" % (self.base, key))
+        if r.status_code == 200:
+            return r.content
+        if r.status_code == 404:
+            return None
+        raise RuntimeError("REST GET %s -> HTTP %d" % (key, r.status_code))
+
+    def is_exist(self, key: str) -> int:
+        r = self._client.get("%s/api/exist/%s" % (self.base, key))
+        if r.status_code == 200:
+            return 1 if r.json().get("exists") else 0
+        raise RuntimeError("REST EXIST %s -> HTTP %d" % (key, r.status_code))
+
+    def remove(self, key: str) -> int:
+        r = self._client.delete("%s/api/remove/%s" % (self.base, key))
+        return 0 if r.status_code == 200 else r.status_code
+
+    def close(self) -> None:
+        self._client.close()
+
+
+def rest_probe(store: RestStore) -> Optional[str]:
+    """Micro put->get->remove round-trip; None when the service works."""
+    key = "kvpress-probe-%d" % (time.time_ns() % 10 ** 12)
+    try:
+        if store.put(key, b"ping") != 0:
+            return "PUT failed"
+        if store.get(key) != b"ping":
+            return "GET mismatch"
+        store.remove(key)
+        return None
+    except httpx.HTTPError as exc:
+        return "unreachable (%s)" % type(exc).__name__
+    except Exception as exc:                       # noqa: BLE001
+        return str(exc)[:80]
+
+
+def discover_rest(candidates: Sequence[str], timeout: float = 5.0,
+                  transport: Any = None) -> Tuple[Optional[str], List[str]]:
+    errors: List[str] = []
+    for url in candidates:
+        store = RestStore(url, timeout=timeout, transport=transport)
+        problem = rest_probe(store)
+        store.close()
+        if problem is None:
+            return url, errors
+        errors.append("%s: %s" % (url, problem))
+    return None, errors
+
+
+def select_store(targets: MooncakeTargets, cfg: BenchConfig,
+                 endpoint_host: str, verbose: bool = False
+                 ) -> Tuple[Any, str]:
+    """auto: native wheel first, REST fallback; or an explicit choice."""
+    want = cfg.transport
+    native_err = None
+    if want in ("auto", "native"):
+        try:
+            store = make_store(targets, cfg.segment_bytes, verbose)
+            return store, "native"
+        except BenchError as exc:
+            native_err = str(exc)
+            if want == "native":
+                raise
+    if any(phase in BATCH_PHASES for phase in cfg.phases):
+        raise BenchError(
+            "--phases %s use the wheel's batch API (batch_put/batch_get/"
+            "batch_is_exist); the store REST service has no batch routes. "
+            "Run bench where the mooncake wheel is importable "
+            "(--transport native), or drop the batch phases."
+            % ",".join(ph for ph in cfg.phases if ph in BATCH_PHASES))
+    if cfg.value_bytes > REST_MAX_VALUE_BYTES:
+        raise BenchError(
+            "REST transport: --value-size exceeds the store service's "
+            "100MB request-body cap (%s > %s); use the native wheel "
+            "transport for large objects"
+            % (format_bytes(cfg.value_bytes),
+               format_bytes(REST_MAX_VALUE_BYTES)))
+    candidates = ([cfg.rest_url] if cfg.rest_url else
+                  ["http://%s:%d" % (h, cfg.rest_port)
+                   for h in dict.fromkeys(
+                       [endpoint_host,
+                        targets.master_rpc.rpartition(":")[0]] if endpoint_host
+                       else [targets.master_rpc.rpartition(":")[0]])])
+    _log("REST candidates: %s" % ", ".join(candidates), verbose)
+    url, errors = discover_rest(candidates)
+    if url is None:
+        raise BenchError(
+            "no mooncake data-plane transport available:\n"
+            "  native: %s\n  rest: %s\n"
+            "  start the store REST service (ships with the wheel):\n"
+            "      python -m mooncake.mooncake_store_service "
+            "--port %d --config <mooncake_config.json>\n"
+            "  then re-run, or point --rest-url at an existing one."
+            % (native_err or "skipped", "; ".join(errors) or "none probed",
+               cfg.rest_port))
+    _log("REST store service at %s" % url, verbose)
+    return RestStore(url, timeout=120.0,
+                     pool=cfg.concurrency * 2), "rest"
+
+
+# --------------------------------------------------------------------------
+# latency stats
+# --------------------------------------------------------------------------
+def percentile(values: Sequence[float], pct: float) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return round(ordered[0], 4)
+    idx = (len(ordered) - 1) * pct / 100.0
+    lo = int(idx)
+    hi = min(lo + 1, len(ordered) - 1)
+    return round(ordered[lo] + (ordered[hi] - ordered[lo]) * (idx - lo), 4)
+
+
+def latency_stats(values: Sequence[float]) -> Dict[str, Any]:
+    if not values:
+        return {"n": 0}
+    return {"n": len(values), "mean": round(sum(values) / len(values), 4),
+            "p50": percentile(values, 50), "p90": percentile(values, 90),
+            "p95": percentile(values, 95), "p99": percentile(values, 99),
+            "min": round(min(values), 4), "max": round(max(values), 4)}
+
+
+# --------------------------------------------------------------------------
+# bench
+# --------------------------------------------------------------------------
+@dataclass
+class BenchConfig:
+    objects: int = 256
+    value_bytes: int = 1024 * 1024
+    concurrency: int = 4
+    phases: Tuple[str, ...] = ("put", "get")
+    seconds: float = 0.0             # 0 = fixed --objects count
+    warmup_ratio: float = 0.1
+    verify: bool = True
+    keep_keys: bool = False
+    segment_bytes: int = 1024 ** 3
+    label: str = "bench"
+    transport: str = "auto"            # auto | native | rest
+    rest_url: Optional[str] = None
+    rest_port: int = 8080
+    batch_size: int = 32
+
+
+@dataclass
+class PhaseResult:
+    phase: str
+    latencies_ms: List[float] = field(default_factory=list)
+    warm_excluded: int = 0
+    ok: int = 0
+    fail: int = 0
+    errors: List[str] = field(default_factory=list)
+    duration_s: float = 0.0
+    verified: int = 0
+    mismatch: int = 0
+    missing: int = 0
+    bytes_moved: int = 0
+    batch_size: int = 0
+    batches: int = 0
+    batch_latencies_ms: List[float] = field(default_factory=list)
+
+    def to_json(self) -> Dict[str, Any]:
+        return {"phase": self.phase, "ops": self.ok + self.fail,
+                "ok": self.ok, "fail": self.fail,
+                "warmup_excluded": self.warm_excluded,
+                "duration_s": round(self.duration_s, 4),
+                "errors": self.errors[:5], "latency_ms": latency_stats(
+                    self.latencies_ms),
+                "verified": self.verified, "mismatch": self.mismatch,
+                "missing": self.missing,
+                "batch_size": self.batch_size or None,
+                "batches": self.batches or None,
+                "batch_latency_ms": (latency_stats(self.batch_latencies_ms)
+                                     if self.batch_latencies_ms else None),
+                "per_item_ms": (
+                    {"mean": round(sum(self.latencies_ms) /
+                                   len(self.latencies_ms), 4),
+                     "p50": percentile(self.latencies_ms, 50),
+                     "p95": percentile(self.latencies_ms, 95),
+                     "max": round(max(self.latencies_ms), 4)}
+                    if self.latencies_ms else None),
+                "ops_per_s": round((self.ok + self.fail) /
+                                   self.duration_s, 1) if self.duration_s
+                else None,
+                "mb_per_s": round(self.bytes_moved / 1024 / 1024 /
+                                  self.duration_s, 2) if self.duration_s
+                else None}
+
+
+class BenchRunner:
+    """One client, N threads; keys are unique to this invocation."""
+
+    def __init__(self, store: Any, targets: MooncakeTargets,
+                 cfg: BenchConfig, stamp: str):
+        self.store = store
+        self.targets = targets
+        self.cfg = cfg
+        self.stamp = stamp
+        alphabet = (b"0123456789abcdefghijklmnopqrstuvwxyz"
+                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZ+/")
+        self.value = bytes(alphabet[(i * 37 + 11) % len(alphabet)]
+                           for i in range(min(cfg.value_bytes, 64 * 1024)))
+        if cfg.value_bytes > len(self.value):
+            reps = cfg.value_bytes // len(self.value) + 1
+            self.value = (self.value * reps)[:cfg.value_bytes]
+        self.value_sha = hashlib.sha256(self.value).digest()
+        self._seq_lock = threading.Lock()
+        self._seq = 0
+
+    def key(self, phase: str, worker: int, seq: int) -> str:
+        return "kvpress-bench/%s/%s/%s/%d/%d" % (self.cfg.label, self.stamp,
+                                                 phase, worker, seq)
+
+    def next_seq(self) -> int:
+        with self._seq_lock:
+            self._seq += 1
+            return self._seq
+
+    @staticmethod
+    def _batch_api(store: Any, op: str):
+        """Resolve the wheel's batch_put / batch_get / batch_is_exist."""
+        fn = getattr(store, "batch_" + op, None)
+        if fn is None:
+            raise BenchError(
+                "this wheel exposes no batch_%s; mooncake >= 0.3.x is "
+                "required for batch phases" % op)
+        return fn
+
+    def _run_batch_phase(self, phase: str,
+                         keys_by_worker: List[List[str]]) -> PhaseResult:
+        single = BATCH_PHASES[phase]
+        bs = max(1, self.cfg.batch_size)
+        res = PhaseResult(phase=phase, batch_size=bs)
+        started = time.perf_counter()
+        api = self._batch_api(self.store, single if single != "exist"
+                              else "is_exist")
+
+        def chunks(seq: List[str]) -> List[List[str]]:
+            return [seq[i:i + bs] for i in range(0, len(seq), bs)]
+
+        def worker(worker_id: int):
+            lat: List[float] = []
+            errs: List[str] = []
+            ok = fail = 0
+            written: List[str] = []
+            for group in chunks(keys_by_worker[worker_id]):
+                t0 = time.perf_counter()
+                try:
+                    if single == "put":
+                        vals = [self.value] * len(group)
+                        try:
+                            rc = api(keys=group, values=vals)
+                        except TypeError:
+                            rc = api(group, vals)
+                        good = rc == 0
+                        if good:
+                            written.extend(group)
+                    elif single == "get":
+                        try:
+                            got = api(keys=group)
+                        except TypeError:
+                            got = api(group)
+                        good = isinstance(got, (list, tuple)) and \
+                            len(got) == len(group)
+                        if good:
+                            for k, v in zip(group, got):
+                                if v is None:
+                                    good = False
+                                    errs.append("missing: %s" % k)
+                                    break
+                                if hashlib.sha256(
+                                        v if isinstance(v, bytes)
+                                        else bytes(v)).digest() \
+                                        != self.value_sha:
+                                    good = False
+                                    errs.append("sha256 mismatch: %s" % k)
+                                    break
+                    else:    # exist
+                        try:
+                            flags = api(keys=group)
+                        except TypeError:
+                            flags = api(group)
+                        good = isinstance(flags, (list, tuple)) and \
+                            len(flags) == len(group) and \
+                            all(int(f) == 1 for f in flags)
+                except Exception as exc:            # noqa: BLE001
+                    good = False
+                    errs.append("%s: %s" % (type(exc).__name__, exc))
+                ms = (time.perf_counter() - t0) * 1000.0
+                if good:
+                    ok += len(group)
+                else:
+                    fail += len(group)
+                lat.append((ms, len(group)))
+            return lat, errs[:5], ok, fail, written
+
+        with ThreadPoolExecutor(max_workers=self.cfg.concurrency) as pool:
+            results = [f.result() for f in
+                       [pool.submit(worker, w) for w
+                        in range(self.cfg.concurrency)]]
+        all_batch = [v for r in results for v in r[0]]      # (ms, n_items)
+        cut = int(len(all_batch) * max(0.0, min(0.9,
+                                                self.cfg.warmup_ratio)))
+        res.warm_excluded = sum(n for _ms, n in all_batch[:cut])
+        res.batch_latencies_ms = [ms for ms, _n in all_batch[cut:]]
+        res.batches = len(res.batch_latencies_ms)
+        # per-item derived series: every item in a batch shares its time
+        for ms, n in all_batch[cut:]:
+            res.latencies_ms.extend([ms / n] * n)
+        res.ok = sum(r[2] for r in results)
+        res.fail = sum(r[3] for r in results)
+        res.errors = [e for r in results for e in r[1]][:10]
+        res.duration_s = time.perf_counter() - started
+        res.bytes_moved = res.ok * self.cfg.value_bytes
+        return res
+
+    def _run_phase(self, phase: str, keys_by_worker: List[List[str]]
+                   ) -> PhaseResult:
+        res = PhaseResult(phase=phase)
+        started = time.perf_counter()
+
+        def worker(worker_id: int) -> Tuple[List[float], List[str], int, int,
+                                            List[str]]:
+            lat: List[float] = []
+            errs: List[str] = []
+            keys = keys_by_worker[worker_id]
+            ok = fail = 0
+            for seq, key in enumerate(keys):
+                t0 = time.perf_counter()
+                try:
+                    if phase == "put":
+                        rc = self.store.put(key, self.value)
+                        good = rc == 0
+                    elif phase == "get":
+                        data = self.store.get(key)
+                        good = data is not None
+                        if good and (hashlib.sha256(data).digest()
+                                     != self.value_sha):
+                            good = False
+                            errs.append("sha256 mismatch: %s" % key)
+                    elif phase == "exist":
+                        good = self.store.is_exist(key) == 1
+                    else:
+                        raise BenchError("unknown phase %r" % phase)
+                except Exception as exc:            # noqa: BLE001
+                    good = False
+                    errs.append("%s: %s" % (type(exc).__name__, exc))
+                ms = (time.perf_counter() - t0) * 1000.0
+                if good:
+                    ok += 1
+                    lat.append(ms)
+                else:
+                    fail += 1
+            return lat, errs[:5], ok, fail, keys
+
+        total = sum(len(k) for k in keys_by_worker)
+        warm_target = int(total * max(0.0, min(0.9,
+                                               self.cfg.warmup_ratio)))
+        per_worker_warm = [min(len(k), warm_target // max(1, len(keys_by_worker)))
+                           for k in keys_by_worker]
+        with ThreadPoolExecutor(max_workers=self.cfg.concurrency) as pool:
+            futures = [pool.submit(worker, w)
+                       for w in range(self.cfg.concurrency)]
+            results = [f.result() for f in futures]
+        for (lat, errs, ok, fail, _), warm_n in zip(results, per_worker_warm):
+            res.warm_excluded += warm_n
+            res.latencies_ms.extend(lat[warm_n:])
+            res.ok += ok
+            res.fail += fail
+            res.errors.extend(errs)
+        res.duration_s = time.perf_counter() - started
+        res.bytes_moved = res.ok * self.cfg.value_bytes
+        return res
+
+    def _key_plan(self, phase: str) -> List[List[str]]:
+        plan: List[List[str]] = [[] for _ in range(self.cfg.concurrency)]
+        if self.cfg.seconds > 0:
+            return plan                     # dynamic; handled in timed run
+        per = [0] * self.cfg.concurrency
+        bs = max(1, self.cfg.batch_size)
+        for i in range(self.cfg.objects):
+            if phase in BATCH_PHASES:
+                # assign whole batches round-robin so every batch except
+                # the global remainder is full-size
+                w = (i // bs) % self.cfg.concurrency
+            else:
+                w = i % self.cfg.concurrency
+            plan[w].append(self.key(phase, w, per[w]))
+            per[w] += 1
+        return plan
+
+    def timed_phase(self, phase: str) -> Tuple[PhaseResult, List[str]]:
+        """--seconds mode: each worker loops until the deadline."""
+        if phase in BATCH_PHASES:
+            return self._timed_batch_phase(phase)
+        res = PhaseResult(phase=phase)
+        deadline = time.perf_counter() + self.cfg.seconds
+        started = time.perf_counter()
+
+        def worker(worker_id: int):
+            lat: List[float] = []
+            errs: List[str] = []
+            written: List[str] = []
+            ok = fail = 0
+            seq = 0
+            while time.perf_counter() < deadline:
+                key = self.key(phase, worker_id, seq)
+                t0 = time.perf_counter()
+                try:
+                    if phase == "put":
+                        good = self.store.put(key, self.value) == 0
+                        if good:
+                            written.append(key)
+                    elif phase == "get":
+                        data = self.store.get(key)
+                        good = (data is not None and hashlib.sha256(data)
+                                .digest() == self.value_sha)
+                    else:
+                        good = self.store.is_exist(key) == 1
+                except Exception as exc:            # noqa: BLE001
+                    good = False
+                    errs.append("%s: %s" % (type(exc).__name__, exc))
+                ms = (time.perf_counter() - t0) * 1000.0
+                seq += 1
+                if good:
+                    ok += 1
+                    lat.append(ms)
+                else:
+                    fail += 1
+            return lat, errs[:5], ok, fail, written
+
+        with ThreadPoolExecutor(max_workers=self.cfg.concurrency) as pool:
+            results = [f.result()
+                       for f in [pool.submit(worker, w) for w
+                                 in range(self.cfg.concurrency)]]
+        all_lat = [v for r in results for v in r[0]]
+        cut = int(len(all_lat) * max(0.0, min(0.9, self.cfg.warmup_ratio)))
+        res.warm_excluded = cut
+        res.latencies_ms = all_lat[cut:]
+        res.ok = sum(r[2] for r in results)
+        res.fail = sum(r[3] for r in results)
+        res.errors = [e for r in results for e in r[1]][:10]
+        res.duration_s = time.perf_counter() - started
+        res.bytes_moved = res.ok * self.cfg.value_bytes
+        written = [k for r in results for k in r[4]]
+        return res, written
+
+    def _timed_batch_phase(self, phase: str) -> Tuple[PhaseResult, List[str]]:
+        single = BATCH_PHASES[phase]
+        bs = max(1, self.cfg.batch_size)
+        res = PhaseResult(phase=phase, batch_size=bs)
+        deadline = time.perf_counter() + self.cfg.seconds
+        started = time.perf_counter()
+        api = self._batch_api(self.store, single if single != "exist"
+                              else "is_exist")
+
+        def worker(worker_id: int):
+            lat: List[Tuple[float, int]] = []
+            errs: List[str] = []
+            ok = fail = 0
+            written: List[str] = []
+            while time.perf_counter() < deadline:
+                group = [self.key(phase, worker_id, self.next_seq())
+                         for _ in range(bs)]
+                t0 = time.perf_counter()
+                try:
+                    if single == "put":
+                        vals = [self.value] * bs
+                        try:
+                            rc = api(keys=group, values=vals)
+                        except TypeError:
+                            rc = api(group, vals)
+                        good = rc == 0
+                        if good:
+                            written.extend(group)
+                    elif single == "get":
+                        try:
+                            got = api(keys=group)
+                        except TypeError:
+                            got = api(group)
+                        good = (isinstance(got, (list, tuple))
+                                and len(got) == bs and all(
+                                    v is not None and hashlib.sha256(
+                                        v if isinstance(v, bytes) else bytes(v)
+                                    ).digest() == self.value_sha
+                                    for v in got))
+                    else:
+                        try:
+                            flags = api(keys=group)
+                        except TypeError:
+                            flags = api(group)
+                        good = (isinstance(flags, (list, tuple))
+                                and len(flags) == bs
+                                and all(int(f) == 1 for f in flags))
+                except Exception as exc:            # noqa: BLE001
+                    good = False
+                    errs.append("%s: %s" % (type(exc).__name__, exc))
+                ms = (time.perf_counter() - t0) * 1000.0
+                if good:
+                    ok += bs
+                else:
+                    fail += bs
+                lat.append((ms, bs))
+            return lat, errs[:5], ok, fail, written
+
+        with ThreadPoolExecutor(max_workers=self.cfg.concurrency) as pool:
+            results = [f.result() for f in
+                       [pool.submit(worker, w) for w
+                        in range(self.cfg.concurrency)]]
+        all_batch = [v for r in results for v in r[0]]
+        cut = int(len(all_batch) * max(0.0, min(0.9, self.cfg.warmup_ratio)))
+        res.warm_excluded = sum(n for _ms, n in all_batch[:cut])
+        res.batch_latencies_ms = [ms for ms, _n in all_batch[cut:]]
+        res.batches = len(res.batch_latencies_ms)
+        for ms, n in all_batch[cut:]:
+            res.latencies_ms.extend([ms / n] * n)
+        res.ok = sum(r[2] for r in results)
+        res.fail = sum(r[3] for r in results)
+        res.errors = [e for r in results for e in r[1]][:10]
+        res.duration_s = time.perf_counter() - started
+        res.bytes_moved = res.ok * self.cfg.value_bytes
+        written = [k for r in results for k in r[4]]
+        return res, written
+
+    def prep_keys(self, phases: Sequence[str]) -> Dict[str, List[List[str]]]:
+        """Fixed-count keys; get/exist reuse the put phase's keys."""
+        plans: Dict[str, List[List[str]]] = {}
+        for phase in phases:
+            plans[phase] = self._key_plan(phase)
+        for reader in ("get", "exist", "batch_get", "batch_is_exist"):
+            if reader not in plans:
+                continue
+            for src in ("put", "batch_put", "get"):
+                if src in plans and src != reader:
+                    plans[reader] = [list(w) for w in plans[src]]
+                    break
+        if "get" in plans and "put" in plans:
+            plans["get"] = [list(w) for w in plans["put"]]
+        if "batch_get" in plans and "batch_put" in plans:
+            plans["batch_get"] = [list(w) for w in plans["batch_put"]]
+        return plans
+
+    def all_written_keys(self, plans: Dict[str, List[List[str]]]
+                         ) -> List[str]:
+        keys: List[str] = []
+        for src in ("put", "batch_put"):
+            if src in plans:
+                keys.extend(k for w in plans[src] for k in w)
+        return keys
+
+
+# --------------------------------------------------------------------------
+# report rendering
+# --------------------------------------------------------------------------
+def render_bench_markdown(doc: Dict[str, Any]) -> str:
+    cfg = doc["config"]
+    lines: List[str] = []
+    lines.append("mooncake bench · %s @ %s · master rpc %s · admin %s"
+                 % (doc["engine"], doc["endpoint"], doc["master_rpc"],
+                    doc["master_metrics"]))
+    lines.append("objects=%s · value=%s · concurrency=%s · phases=%s%s"
+                 % (cfg["objects"], format_bytes(cfg["value_bytes"]),
+                    cfg["concurrency"], ",".join(cfg["phases"]),
+                    "" if not cfg["seconds"]
+                    else " · %.0fs each" % cfg["seconds"]))
+    lines.append("")
+
+    detected = doc["detected"]
+    rows = [[k, v] for k, v in detected.items()]
+    lines.append("#### Detected mooncake configuration")
+    lines.append(_table(("item", "value"), rows or [["-", "-"]]))
+    lines.append("")
+
+    lines.append("#### Phase results")
+    lines.append("(batch phases report per-item derived latency; batch "
+                 "latency below)")
+    stats_rows = []
+    for phase in doc["phases"]:
+        lat = phase["latency_ms"]
+        label = phase["phase"]
+        if phase.get("batch_size"):
+            label += "(bs=%d)" % phase["batch_size"]
+        stats_rows.append([
+            label, phase["ops"], phase["ok"], phase["fail"],
+            phase["warmup_excluded"],
+            lat.get("mean"), lat.get("p50"), lat.get("p90"), lat.get("p95"),
+            lat.get("p99"), lat.get("min"), lat.get("max"),
+            phase["ops_per_s"], phase["mb_per_s"],
+        ])
+    lines.append(_table(
+        ("phase", "ops", "ok", "fail", "warm-", "mean ms", "p50", "p90",
+         "p95", "p99", "min", "max", "ops/s", "MB/s"),
+        stats_rows or [["-"] * 14]))
+    lines.append("")
+
+    batch_rows = []
+    for phase in doc["phases"]:
+        if not phase.get("batch_size"):
+            continue
+        bl = phase.get("batch_latency_ms") or {}
+        batch_rows.append([
+            phase["phase"], phase["batch_size"], phase.get("batches"),
+            bl.get("mean"), bl.get("p50"), bl.get("p95"), bl.get("p99"),
+            bl.get("max"),
+            round(phase["ops"] / phase["duration_s"], 1)
+            if phase.get("duration_s") and phase.get("ops") is not None
+            else None,
+        ])
+    if batch_rows:
+        lines.append("#### Batch detail")
+        lines.append(_table(("phase", "batch size", "batches", "mean ms",
+                             "p50", "p95", "p99", "max", "items/s"),
+                            batch_rows))
+        lines.append("")
+
+    integrity = doc.get("integrity") or {}
+    if integrity:
+        lines.append("#### Integrity")
+        lines.append(_table(("metric", "value"),
+                            [[k, v] for k, v in integrity.items()]))
+        lines.append("")
+
+    delta = doc.get("master_delta") or {}
+    if delta:
+        lines.append("#### Master counters (before → after)")
+        lines.append(_table(("counter", "before", "after", "delta"),
+                            delta))
+        lines.append("")
+
+    if doc.get("errors"):
+        lines.append("#### Errors")
+        for err in doc["errors"]:
+            lines.append("- %s" % err)
+        lines.append("")
+    if doc.get("warnings"):
+        lines.append("#### Warnings")
+        for warning in doc["warnings"]:
+            lines.append("- %s" % warning)
+        lines.append("")
+    lines.append("files:")
+    lines.append("  %s" % doc.get("report_md"))
+    lines.append("  %s" % doc.get("report_json"))
+    return "\n".join(lines)
+
+
+def _delta_rows(before: Dict[str, Any], after: Dict[str, Any]
+                ) -> List[List[Any]]:
+    rows: List[List[Any]] = []
+    for key, label, fmt in (("keys", "keys", "d"),
+                            ("mem_used_bytes", "mem used", "b"),
+                            ("ssd_used_bytes", "ssd used", "b"),
+                            ("clients", "clients", "d"),
+                            ("eviction_keys", "eviction keys", "d")):
+        b, a = before.get(key), after.get(key)
+        if b is None and a is None:
+            continue
+        if fmt == "d":
+            delta = None if (b is None or a is None) else a - b
+            rows.append([label, b, a, delta])
+        else:
+            delta = None if (b is None or a is None) else a - b
+            rows.append([label, format_bytes(b), format_bytes(a),
+                         format_bytes(delta)])
+    return rows
+
+
+# --------------------------------------------------------------------------
+# commands
+# --------------------------------------------------------------------------
+def _log(msg: str, verbose: bool) -> None:
+    if verbose:
+        print("[mooncake] %s" % msg, file=sys.stderr)
+
+
+def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
+              insecure: bool = False, refresh: bool = False,
+              master: Optional[str] = None,
+              metrics_port: Optional[int] = None,
+              as_json: bool = False, verbose: bool = False) -> int:
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    detection, targets = resolve_targets(endpoint, api_key=api_key,
+                                         insecure=insecure, refresh=refresh,
+                                         master=master,
+                                         metrics_port=metrics_port)
+    admin = MasterAdmin(targets.master_metrics)
+    warnings: List[str] = []
+    if not admin.alive():
+        raise BenchError(
+            "master admin API not reachable at http://%s "
+            "(parsed from the engine deployment; override with "
+            "--metrics-port / --master)" % targets.master_metrics)
+    health = admin.health() or {}
+    if health.get("status") != "ok" or not health.get("service_ready", True):
+        warnings.append("master health: %s" % json.dumps(health)[:200])
+
+    before = snapshot(admin)
+    _log("before snapshot: %s keys" % before["summary"].get("keys"), verbose)
+
+    endpoint_host = urlparse(endpoint).hostname or ""
+    store, transport = select_store(targets, cfg, endpoint_host, verbose)
+    runner = BenchRunner(store, targets, cfg, stamp)
+    phases = list(cfg.phases)
+
+    timed = cfg.seconds > 0
+    written_keys: List[str] = []
+    plans: Dict[str, List[List[str]]] = (runner.prep_keys(phases)
+                                         if not timed else {})
+    results: List[PhaseResult] = []
+    for phase in phases:
+        _log("phase %s: %s" % (
+            phase, "%s objects x %s threads" % (cfg.objects, cfg.concurrency)
+            if not timed else "%.0fs x %s threads" % (cfg.seconds,
+                                                      cfg.concurrency)),
+             verbose)
+        timed_keys: List[str] = []
+        if timed:
+            res, timed_keys = runner.timed_phase(phase)
+        else:
+            single = BATCH_PHASES.get(phase, phase)
+            writers = [p for p in plans if
+                       BATCH_PHASES.get(p, p) == "put"]
+            if single in ("get", "exist") and not writers:
+                res = PhaseResult(phase=phase)     # nothing to read
+                res.errors.append("no put/batch_put phase in this run; "
+                                  "readers need written keys first")
+                results.append(res)
+                continue
+            if phase in BATCH_PHASES:
+                res = runner._run_batch_phase(phase, plans[phase])
+            else:
+                res = runner._run_phase(phase, plans[phase])
+        if phase in ("get", "batch_get"):
+            res.verified, res.mismatch = res.ok, res.fail
+        if phase in ("exist", "batch_is_exist"):
+            pass  # counts already in ok/fail
+        results.append(res)
+        if timed and BATCH_PHASES.get(phase, phase) == "put":
+            written_keys.extend(timed_keys)
+
+    written = (written_keys if timed
+               else runner.all_written_keys(plans))
+    removed = 0
+    cleanup_fail = 0
+    if written and not cfg.keep_keys:
+        for key in written:
+            try:
+                if store.remove(key) == 0:
+                    removed += 1
+                else:
+                    cleanup_fail += 1
+            except Exception:                       # noqa: BLE001
+                cleanup_fail += 1
+    elif written and cfg.keep_keys:
+        warnings.append("--keep-keys: %d bench objects left in the store "
+                        "(prefix kvpress-bench/%s/%s)"
+                        % (len(written), cfg.label, stamp))
+
+    after = snapshot(admin)
+    _log("after snapshot: %s keys" % after["summary"].get("keys"), verbose)
+    b_sum = before["summary"]
+    a_sum = after["summary"]
+    if (b_sum.get("keys") is not None and a_sum.get("keys") is not None
+            and not cfg.keep_keys and written):
+        restored = abs(a_sum["keys"] - b_sum["keys"])
+        if restored > max(8, 0.02 * b_sum["keys"]):
+            warnings.append("master key count did not return to the "
+                            "pre-bench value (Δ=%d); cleanup may still be "
+                            "settling or other clients are active" % restored)
+
+    detected = {
+        "engine": "%s (%s)" % (detection.engine, detection.confidence),
+        "mooncake mount": targets.backend_label,
+        "data plane": (
+            "native wheel client (MooncakeDistributedStore)"
+            if transport == "native" else
+            "HTTP REST store service (%s) -- numbers include HTTP+JSON "
+            "overhead, not comparable with native"
+            % (cfg.rest_url or "auto-discovered")),
+        "master rpc": targets.master_rpc,
+        "admin (metrics)": targets.master_metrics,
+        "protocol": targets.protocol,
+        "metadata server": targets.metadata_server,
+        "role / state": "%s / %s" % (b_sum.get("role", "-"),
+                                     b_sum.get("state", "-")),
+        "service_ready": b_sum.get("service_ready"),
+        "clients before": b_sum.get("clients"),
+        "keys before": b_sum.get("keys"),
+        "mem before": "%s / %s" % (format_bytes(b_sum.get("mem_used_bytes")),
+                                   format_bytes(b_sum.get("mem_total_bytes"))),
+        "ssd before": format_bytes(b_sum.get("ssd_used_bytes")),
+        "ssd paths": ", ".join(targets.ssd_paths) or "-",
+        "version": admin.version() or "-",
+        "bench client segment": format_bytes(cfg.segment_bytes),
+    }
+    integrity: Dict[str, Any] = {}
+    for res in results:
+        if res.phase == "get":
+            integrity["get sha256 verified"] = res.verified
+            integrity["get mismatch/fail"] = res.fail
+        if res.phase == "exist":
+            integrity["exist expected"] = res.ok
+            integrity["exist unexpected/fail"] = res.fail
+    if written:
+        integrity["cleanup removed"] = removed
+        integrity["cleanup failed"] = cleanup_fail
+
+    errors = [e for res in results for e in res.errors]
+    doc = {
+        "schema": BENCH_SCHEMA,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "endpoint": endpoint,
+        "engine": detection.engine,
+        "master_rpc": targets.master_rpc,
+        "master_metrics": targets.master_metrics,
+        "backend_label": targets.backend_label,
+        "targets_extra": targets.extra,
+        "config": {"label": cfg.label, "objects": cfg.objects,
+                   "value_bytes": cfg.value_bytes,
+                   "concurrency": cfg.concurrency, "phases": phases,
+                   "seconds": cfg.seconds, "warmup_ratio": cfg.warmup_ratio,
+                   "verify": cfg.verify, "keep_keys": cfg.keep_keys,
+                   "segment_bytes": cfg.segment_bytes,
+                   "transport": transport, "requested_transport":
+                   cfg.transport,
+                   "rest_url": cfg.rest_url},
+        "detected": detected,
+        "phases": [r.to_json() for r in results],
+        "integrity": integrity,
+        "master_delta": _delta_rows(b_sum, a_sum),
+        "before": {k: v for k, v in before.items() if k != "metrics_text"},
+        "after": {k: v for k, v in after.items() if k != "metrics_text"},
+        "metrics_before_len": len(before.get("metrics_text") or ""),
+        "metrics_after_len": len(after.get("metrics_text") or ""),
+        "errors": errors[:20],
+        "warnings": warnings,
+    }
+
+    runs = "runs"
+    os.makedirs(runs, exist_ok=True)
+    json_path = os.path.join(
+        runs, "mooncake-bench-%s-%s.json" % (cfg.label, stamp))
+    md_path = os.path.join(runs, "mooncake-bench-%s-%s.md"
+                           % (cfg.label, stamp))
+    doc["report_json"] = json_path
+    doc["report_md"] = md_path
+    with open(json_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+    md = render_bench_markdown(doc)
+    with open(md_path, "w", encoding="utf-8") as fh:
+        fh.write(md + "\n")
+    print(json.dumps(doc, ensure_ascii=False, indent=2) if as_json else md)
+    failed = any(r.fail for r in results)
+    return 1 if failed or errors else 0
+
+
+def run_purge(endpoint: str, yes: bool, dry_run: bool = False,
+              tenant_id: Optional[str] = None, api_key: str = "",
+              insecure: bool = False, refresh: bool = False,
+              master: Optional[str] = None,
+              metrics_port: Optional[int] = None, timeout: float = 60.0,
+              as_json: bool = False, verbose: bool = False) -> int:
+    detection, targets = resolve_targets(endpoint, api_key=api_key,
+                                         insecure=insecure, refresh=refresh,
+                                         master=master,
+                                         metrics_port=metrics_port)
+    admin = MasterAdmin(targets.master_metrics)
+    if not admin.alive():
+        raise BenchError("master admin API not reachable at http://%s "
+                         "(override with --metrics-port / --master)"
+                         % targets.master_metrics)
+    before = snapshot(admin)
+    b_sum = before["summary"]
+    will = {
+        "request": "POST http://%s/api/v1/remove_all?force=true%s"
+                   % (targets.master_metrics,
+                      "&tenant_id=%s" % tenant_id if tenant_id else ""),
+        "keys": b_sum.get("keys"),
+        "mem_used": format_bytes(b_sum.get("mem_used_bytes")),
+        "ssd_used": format_bytes(b_sum.get("ssd_used_bytes")),
+        "clients_connected": b_sum.get("clients"),
+    }
+    audit: Dict[str, Any] = {
+        "schema": PURGE_SCHEMA,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "endpoint": endpoint,
+        "engine": detection.engine,
+        "master_metrics": targets.master_metrics,
+        "tenant_id": tenant_id or None,
+        "plan": will,
+        "before": before["summary"],
+        "executed": False,
+    }
+    _log("before: %s keys, %s mem, %s ssd"
+         % (b_sum.get("keys"), will["mem_used"], will["ssd_used"]), verbose)
+
+    if dry_run or not yes:
+        audit["note"] = ("not executed; re-run with --yes to perform the "
+                         "removal" if not dry_run
+                         else "dry-run: no request sent")
+        _finish_purge(audit, {}, targets, verbose, as_json)
+        print("PURGE NOT EXECUTED — pass --yes to perform it (destructive: "
+              "removes every key in this mooncake cluster and notifies all "
+              "connected clients to delete their local + SSD copies).")
+        return 0
+
+    started = time.perf_counter()
+    result = admin.remove_all(force=True, tenant_id=tenant_id,
+                              timeout=min(600.0, max(60.0, timeout)))
+    audit["executed"] = bool(result.get("ok"))
+    audit["remove_all_response"] = result
+    audit["elapsed_s"] = round(time.perf_counter() - started, 3)
+
+    deadline = time.time() + max(5.0, timeout)
+    settled = None
+    while time.time() < deadline:
+        settled = admin.summary().get("keys")
+        if settled == 0:
+            break
+        time.sleep(1.0)
+    audit["keys_after"] = settled
+    audit["keys_zero"] = settled == 0
+    if settled != 0:
+        audit.setdefault("warnings", []).append(
+            "key count after purge = %r (expected 0); master may report "
+            "asynchronously — re-check /metrics/summary" % settled)
+    _finish_purge(audit, result, targets, verbose, as_json)
+    print("purged: removed=%s keys_after=%s"
+          % (result.get("removed_count"), settled))
+    return 0 if audit["executed"] and audit.get("keys_zero", True) else 1
+
+
+def _finish_purge(audit: Dict[str, Any], result: Dict[str, Any],
+                  targets: MooncakeTargets, verbose: bool,
+                  as_json: bool) -> None:
+    # local visibility into SSD offload files (works only when the path is
+    # on this machine; the authoritative cleanup happens inside each client)
+    ssd: Dict[str, Any] = {}
+    for path in targets.ssd_paths:
+        try:
+            with os.scandir(path) as it:
+                ssd[path] = sum(1 for _ in it)
+        except OSError as exc:
+            ssd[path] = "not visible here (%s)" % exc.strerror
+    audit["ssd_local_entries"] = ssd or None
+    runs = "runs"
+    os.makedirs(runs, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    path = os.path.join(runs, "mooncake-purge-%s.json" % stamp)
+    audit["audit_path"] = path
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(audit, ensure_ascii=False, indent=2) + "\n")
+    _log("audit written: %s" % path, verbose)
+    if as_json:
+        print(json.dumps(audit, ensure_ascii=False, indent=2))
+    else:
+        plan = audit["plan"]
+        print("action:        mooncake purge (remove_all force=true)")
+        print("engine:        %s  (%s)" % (audit["engine"], audit["endpoint"]))
+        print("admin:         %s" % audit["master_metrics"])
+        print("plan:          %s" % plan["request"])
+        print("before:        %s keys · %s mem · %s ssd · %s client(s)"
+              % (plan["keys"], plan["mem_used"], plan["ssd_used"],
+                 plan["clients_connected"]))
+        if not audit["executed"]:
+            print("executed:      %s" % audit.get("note", "no"))
+        else:
+            print("removed_count: %s" % result.get("removed_count"))
+            print("keys_after:    %s" % audit.get("keys_after"))
+        if ssd:
+            print("ssd paths:     %s" % ", ".join(
+                "%s=%s" % item for item in ssd.items()))
+        for warning in audit.get("warnings", []):
+            print("warning:       %s" % warning)
+        print("audit:         %s" % path)

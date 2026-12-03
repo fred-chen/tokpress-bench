@@ -11,6 +11,7 @@ from typing import Optional, Sequence
 from . import __version__
 from .adaptors import ADAPTORS
 from .control import ACTION_HELP, SUPPORTED_ACTIONS, run_control
+from .mooncake import BenchError
 from .detect import DetectionError, detect
 from .run import (analyze_result, empty_experiment, load_experiment, run_experiment, validate_experiment)
 
@@ -22,6 +23,9 @@ Commands:
             (--cache-layer places the run's KV in the host/storage tier)
   analyze   re-analyse a stored tokspress result without re-running
   control   engine actions (flush/pause/sleep; `control -h` lists effects)
+  mooncake  bench|purge the mooncake cluster directly, bypassing the
+            inference stack (the engine endpoint is used only to locate
+            the master; ports are parsed from the deployment, not fixed)
 
 Examples:
   ./kvpress detect --endpoint http://192.0.2.10:19000
@@ -29,6 +33,8 @@ Examples:
   ./kvpress run --config experiments/sglang-19000.toml --cache-layer host --cache-verify
   ./kvpress analyze runs/tokpress-*.json --engine sglang
   ./kvpress control drop_cache --endpoint http://192.0.2.10:19000 --dry-run
+  ./kvpress mooncake bench --endpoint http://ai4090:30000/v1 --objects 512
+  ./kvpress mooncake purge --endpoint http://ai4090:30000/v1 --yes
 """
 
 
@@ -144,6 +150,90 @@ def build_parser() -> argparse.ArgumentParser:
                    help="force a fresh engine probe when detecting")
     p.add_argument("--label", default="analyze",
                    help="label for the analysis output file")
+
+    mcp = sub.add_parser(
+        "mooncake",
+        help="direct mooncake access (bench / purge), engine stack bypassed",
+        description="Locate the mooncake cluster behind --endpoint via the "
+                    "engine's exposed config (SGLang: hicache storage extra "
+                    "config; vLLM best-effort), then talk to mooncake "
+                    "natively: the wheel client for the data plane, the "
+                    "master HTTP admin API for monitoring and purge.")
+    mcsub = mcp.add_subparsers(dest="mc_command")
+
+    mb = mcsub.add_parser(
+        "bench", help="put/get/exist throughput, latency and bandwidth "
+                      "against the store, with master counters around it")
+    _add_endpoint_args(mb)
+    mb.add_argument("--label", default="bench", help="run label")
+    mb.add_argument("--objects", type=int, default=256,
+                    help="objects per timed phase (ignored with --seconds)")
+    mb.add_argument("--value-size", default="1mb", metavar="SIZE",
+                    help="object size, e.g. 4096 / 64kb / 1mb (default 1mb)")
+    mb.add_argument("--concurrency", type=int, default=4,
+                    help="client threads (default 4)")
+    mb.add_argument("--phases", default="put,get",
+                    help="comma list over put,get,exist,batch_put,"
+                         "batch_get,batch_is_exist (default put,get); batch "
+                         "phases need the native wheel transport")
+    mb.add_argument("--batch-size", type=int, default=32,
+                    help="items per batch_* call for batch phases "
+                         "(default 32)")
+    mb.add_argument("--seconds", type=float, default=0.0,
+                    help="run each phase for N seconds instead of a fixed "
+                         "--objects count")
+    mb.add_argument("--warmup", type=float, default=0.1,
+                    help="fraction of each phase's samples dropped from "
+                         "latency stats (default 0.1)")
+    mb.add_argument("--keep-keys", action="store_true",
+                    help="leave bench objects in the store (default: remove)")
+    mb.add_argument("--transport", choices=("auto", "native", "rest"),
+                    default="auto",
+                    help="data-plane channel: auto = native wheel when "
+                         "importable, else fall back to a reachable store "
+                         "REST service; native / rest force one")
+    mb.add_argument("--rest-url", default=None, metavar="URL",
+                    help="store REST service base URL (default: probe "
+                         "http://<engine|master host>:<--rest-port>)")
+    mb.add_argument("--rest-port", type=int, default=8080,
+                    help="port for REST auto-discovery (default 8080)")
+    mb.add_argument("--segment-size", default="1gb", metavar="SIZE",
+                    help="segment the bench client mounts (default 1gb; "
+                         "0 = pure client, no mounted segment)")
+    mb.add_argument("--refresh", action="store_true",
+                    help="force a fresh engine probe")
+    mb.add_argument("--master", default=None, metavar="HOST[:PORT]",
+                    help="override the parsed master rpc address")
+    mb.add_argument("--metrics-port", type=int, default=None,
+                    help="override the parsed admin/metrics port")
+    mb.add_argument("--json", action="store_true",
+                    help="print the result document as JSON instead of MD")
+    mb.add_argument("--verbose", action="store_true",
+                    help="progress on stderr")
+
+    mp = mcsub.add_parser(
+        "purge", help="remove ALL keys/values incl. SSD-offloaded files "
+                      "(destructive; needs --yes)")
+    _add_endpoint_args(mp)
+    mp.add_argument("--yes", action="store_true",
+                    help="actually perform the removal; without it the "
+                         "command only prints the plan")
+    mp.add_argument("--dry-run", action="store_true",
+                    help="print what would be called; no request sent")
+    mp.add_argument("--tenant-id", default=None,
+                    help="restrict removal to one tenant (default: all)")
+    mp.add_argument("--timeout", type=float, default=60.0,
+                    help="seconds to wait for the key count to reach 0")
+    mp.add_argument("--refresh", action="store_true",
+                    help="force a fresh engine probe")
+    mp.add_argument("--master", default=None, metavar="HOST[:PORT]",
+                    help="override the parsed master rpc address")
+    mp.add_argument("--metrics-port", type=int, default=None,
+                    help="override the parsed admin/metrics port")
+    mp.add_argument("--json", action="store_true",
+                    help="print the audit document as JSON")
+    mp.add_argument("--verbose", action="store_true",
+                    help="progress on stderr")
 
     epilog = ["actions (engine support, effect):", ""]
     for action in SUPPORTED_ACTIONS:
@@ -298,6 +388,51 @@ def control_main(args: argparse.Namespace) -> int:
     return 0 if audit.get("ok") else 1
 
 
+def mooncake_bench_main(args: argparse.Namespace) -> int:
+    from .mooncake import BenchConfig, run_bench
+    phases = tuple(x.strip() for x in args.phases.split(",") if x.strip())
+    from .mooncake import ALL_PHASES
+    bad = [x for x in phases if x not in ALL_PHASES]
+    if bad or not phases:
+        raise SystemExit("--phases: unknown %s (allowed: %s)"
+                         % (",".join(bad or phases or ["<empty>"]),
+                            ",".join(ALL_PHASES)))
+    if args.batch_size < 1:
+        raise SystemExit("--batch-size must be >= 1")
+    if args.concurrency < 1 or args.objects < 1:
+        raise SystemExit("--concurrency and --objects must be >= 1")
+    from .mooncake import parse_size
+    cfg = BenchConfig(
+        objects=args.objects,
+        value_bytes=parse_size(args.value_size),
+        concurrency=args.concurrency,
+        phases=phases,
+        seconds=args.seconds,
+        warmup_ratio=args.warmup,
+        keep_keys=args.keep_keys,
+        segment_bytes=parse_size(args.segment_size, default=0),
+        label=args.label,
+        transport=args.transport,
+        rest_url=args.rest_url,
+        rest_port=args.rest_port,
+        batch_size=args.batch_size,
+    )
+    return run_bench(args.endpoint, cfg, api_key=args.api_key,
+                     insecure=args.insecure, refresh=args.refresh,
+                     master=args.master, metrics_port=args.metrics_port,
+                     as_json=args.json, verbose=args.verbose)
+
+
+def mooncake_purge_main(args: argparse.Namespace) -> int:
+    from .mooncake import run_purge
+    return run_purge(args.endpoint, yes=args.yes, dry_run=args.dry_run,
+                     tenant_id=args.tenant_id, api_key=args.api_key,
+                     insecure=args.insecure, refresh=args.refresh,
+                     master=args.master, metrics_port=args.metrics_port,
+                     timeout=args.timeout, as_json=args.json,
+                     verbose=args.verbose)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
@@ -322,7 +457,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return analyze_main(args)
         if args.command == "control":
             return control_main(args)
+        if args.command == "mooncake":
+            if args.mc_command == "bench":
+                return mooncake_bench_main(args)
+            if args.mc_command == "purge":
+                return mooncake_purge_main(args)
+            mcp_note = build_parser()   # no sub-command chosen
+            mcp_note.parse_args(["mooncake", "-h"])
+            return 0
     except DetectionError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except BenchError as exc:
         print(str(exc), file=sys.stderr)
         return 2
     except SystemExit:

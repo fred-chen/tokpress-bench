@@ -12,8 +12,10 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional
 
-from .base import (Adaptor, Attribution, Capabilities, SqueezePlan,
-                   SqueezeState,
+import json
+
+from .base import (MOONCAKE_DEFAULT_ADMIN_PORT, Adaptor, Attribution,
+                   Capabilities, MooncakeTargets, SqueezePlan, SqueezeState,
                    Telemetry, negligible_cache_tokens)
 
 _METRIC = re.compile(r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?P<labels>\{[^}]*\})?"
@@ -287,3 +289,48 @@ class VLLMAdaptor(Adaptor):
             "sleep": "/sleep",
             "wake": "/wake_up",
         }
+
+    def mooncake_targets(self, probe: Dict[str, Any]
+                         ) -> Optional[MooncakeTargets]:
+        """Best-effort: vLLM rarely publishes the mooncake master address.
+
+        Two honest sources:
+        * /server_info (newer vLLM) with kv_transfer_config naming the
+          Mooncake connector and carrying its extra config;
+        * the vllm:cache_config_info metric labels (tells us mooncake IS
+          mounted, but without an address -> None, the caller will ask
+          for --master).
+        """
+        info = probe.get("server_info") or {}
+        transfer = info.get("kv_transfer_config") or {}
+        if isinstance(transfer, str):
+            try:
+                transfer = json.loads(transfer)
+            except ValueError:
+                transfer = {}
+        if isinstance(transfer, dict) and transfer:
+            connector = str(transfer.get("kv_connector") or "")
+            extra = transfer.get("kv_connector_extra_config") or {}
+            if isinstance(extra, str):
+                try:
+                    extra = json.loads(extra)
+                except ValueError:
+                    extra = {}
+            blob = (connector + " " + str(extra.get("shared_storage_path", ""))
+                    ).lower()
+            if "mooncake" in blob and isinstance(extra, dict):
+                rpc = str(extra.get("master_service_address")
+                          or extra.get("master_server_address") or "").strip()
+                if rpc:
+                    host, _, _ = rpc.rpartition(":")
+                    admin_port = (extra.get("master_metrics_port")
+                                  or MOONCAKE_DEFAULT_ADMIN_PORT)
+                    return MooncakeTargets(
+                        master_rpc=rpc,
+                        master_metrics="%s:%s" % (host or "127.0.0.1",
+                                                  admin_port),
+                        protocol=str(extra.get("protocol") or "tcp"),
+                        backend_label="kv-transfer",
+                        extra={"kv_connector": connector},
+                    )
+        return None

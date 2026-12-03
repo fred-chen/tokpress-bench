@@ -13,3 +13,7 @@ datasets/*.ids
 *.token
 .env
 deck/
+
+# local virtualenvs and backup artifacts
+.venv*/
+datasets/*.bak

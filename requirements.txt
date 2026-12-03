@@ -13,5 +13,13 @@ transformers>=4.51.0
 # Some HuggingFace tokenizers (SentencePiece-based models) use this at runtime.
 sentencepiece>=0.1.99
 
+# Only `kvpress mooncake bench` needs this: the native store client (import
+# name `mooncake.store`).  PyPI ships manylinux wheels only (cp310-cp314,
+# x86_64/aarch64), so it is marked Linux-only; without the wheel
+# `kvpress mooncake bench` automatically falls back to the cluster's store
+# REST service (pure HTTP), and `mooncake purge` (admin-plane HTTP) works
+# anywhere.  Not needed by detect/run/analyze/control.
+mooncake-transfer-engine>=0.3.14; sys_platform == "linux"
+
 # Tests (mock engine + kvpress end-to-end)
 pytest>=7.0

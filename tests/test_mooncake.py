@@ -1,0 +1,494 @@
+"""Offline tests for kvpress mooncake bench|purge (no wheel, no network)."""
+
+import json
+import os
+
+import pytest
+
+from kvpress_pkg import mooncake as mc
+from kvpress_pkg.adaptors import adaptor_for
+from kvpress_pkg.adaptors.base import MooncakeTargets
+
+REAL_SUMMARY = (
+    "role=leader, state=serving, service_ready=true, "
+    "master={Mem Storage: 4.19 GB / 16.00 GB (26.2%) | NVMe-oF SSD: 0 B / 0 B"
+    " | SSD Storage: 523.44 GB / 0 B | Keys: 819912 (soft-pinned: 0) "
+    "| Clients: 2 | Requests (Success/Total per sec): Ping=2.24/2.24 "
+    "| Eviction: Success/Attempts=1200/14962, keys=346868, size=219.18 GB}, "
+    "ha={...}")
+
+
+# ---------------------------------------------------------------- sizes ----
+@pytest.mark.parametrize("text,expect", [
+    ("4096", 4096), ("64kb", 65536), ("1mb", 1024 ** 2), ("16gb", 16 * 1024**3),
+    ("1G", 1024 ** 3), ("512B", 512),
+])
+def test_parse_size(text, expect):
+    assert mc.parse_size(text) == expect
+
+
+def test_parse_size_bad():
+    with pytest.raises(mc.BenchError):
+        mc.parse_size("lots")
+
+
+# -------------------------------------------------------------- summary ----
+def test_parse_summary_real_line():
+    out = mc.parse_summary(REAL_SUMMARY)
+    assert out["role"] == "leader" and out["state"] == "serving"
+    assert out["service_ready"] is True
+    assert out["keys"] == 819912
+    assert out["clients"] == 2
+    assert abs(out["mem_used_bytes"] - 4.19 * 1024 ** 3) < 1024 ** 2
+    assert out["mem_total_bytes"] == 16 * 1024 ** 3
+    assert abs(out["ssd_used_bytes"] - 523.44 * 1024 ** 3) < 1024 ** 2
+    assert out["eviction_keys"] == 346868
+
+
+def test_parse_summary_garbage_never_raises():
+    assert mc.parse_summary("role=x, master={}")["role"] == "x"
+    assert "raw" in mc.parse_summary("total garbage")
+
+
+# ------------------------------------------------------------ targets ------
+def _sg_probe(extra):
+    return {"server_info": {
+        "hicache_storage_backend": "mooncake",
+        "hicache_storage_backend_extra_config": extra}}
+
+
+def test_sglang_targets_parses_ports_and_loopback():
+    probe = _sg_probe(json.dumps({
+        "master_server_address": "127.0.0.1:50051", "protocol": "tcp",
+        "global_segment_size": "16gb", "enable_ssd_offload": True,
+        "ssd_offload_path": "/mnt/mc"}))
+    targets = adaptor_for("sglang").mooncake_targets(probe)
+    assert targets is not None
+    assert targets.master_rpc == "127.0.0.1:50051"
+    assert targets.master_metrics == "127.0.0.1:9003"   # factory fallback
+    got = targets.resolved("ai4090")
+    assert got.master_rpc == "ai4090:50051"
+    assert got.master_metrics == "ai4090:9003"
+    assert got.ssd_paths == ("/mnt/mc",)
+
+
+def test_sglang_targets_honours_nondefault_ports_and_dict():
+    probe = _sg_probe({"master_server_address": "10.0.0.1:51111",
+                       "master_metrics_port": 9111, "protocol": "rdma"})
+    targets = adaptor_for("sglang").mooncake_targets(probe).resolved("e")
+    assert targets.master_rpc == "10.0.0.1:51111"      # not loopback: kept
+    assert targets.master_metrics == "10.0.0.1:9111"   # parsed, not 9003
+    assert targets.protocol == "rdma"
+
+
+def test_sglang_targets_without_mooncake_returns_none():
+    assert adaptor_for("sglang").mooncake_targets(
+        {"server_info": {"hicache_storage_backend": "file"}}) is None
+    assert adaptor_for("sglang").mooncake_targets(
+        _sg_probe({"protocol": "tcp"})) is None         # no address
+
+
+def test_vllm_targets_only_from_transfer_config():
+    v = adaptor_for("vllm")
+    assert v.mooncake_targets({"server_info": {}, "metrics": {}}) is None
+    probe = {"server_info": {"kv_transfer_config": {
+        "kv_connector": "MooncakeConnector",
+        "kv_connector_extra_config":
+            {"master_service_address": "10.1.2.3:50051"}}}}
+    targets = v.mooncake_targets(probe).resolved("e")
+    assert targets.master_rpc == "10.1.2.3:50051"
+    assert targets.backend_label == "kv-transfer"
+
+
+# ------------------------------------------------------- resolution chain --
+class _FakeDetection:
+    engine = "sglang"
+    confidence = "high"
+    endpoint = "http://engine-host:30000/v1"
+    server_info = {}
+    metrics = {}
+    version = None
+    owned_by = []
+    metric_prefixes = []
+
+    def adaptor(self):
+        return adaptor_for(self.engine)
+
+
+def test_resolve_targets_adaptor_wins_over_defaults(monkeypatch):
+    det = _FakeDetection()
+    det.server_info = _sg_probe("")["server_info"]
+    det.server_info["hicache_storage_backend_extra_config"] = json.dumps(
+        {"master_server_address": "127.0.0.1:7777",
+         "master_metrics_port": 8888})
+    monkeypatch.setattr(mc, "detect", lambda *a, **k: det)
+    _, targets = mc.resolve_targets(det.endpoint)
+    assert targets.master_rpc == "engine-host:7777"
+    assert targets.master_metrics == "engine-host:8888"
+
+
+def test_resolve_targets_explicit_overrides_everything(monkeypatch):
+    monkeypatch.setattr(mc, "detect", lambda *a, **k: _FakeDetection())
+    _, targets = mc.resolve_targets("http://engine-host:30000/v1",
+                                    master="mc.example:6000",
+                                    metrics_port=7000)
+    assert targets.master_rpc == "mc.example:6000"
+    assert targets.master_metrics == "mc.example:7000"
+
+
+def test_resolve_targets_bare_master_gets_defaults(monkeypatch):
+    monkeypatch.setattr(mc, "detect", lambda *a, **k: _FakeDetection())
+    _, targets = mc.resolve_targets("http://engine-host:30000/v1",
+                                    master="mc.example")
+    assert targets.master_rpc == "mc.example:50051"      # factory rpc
+    assert targets.master_metrics == "mc.example:9003"   # factory admin
+
+
+def test_resolve_targets_unresolvable_mentions_master_and_mount(monkeypatch):
+    det = _FakeDetection()
+    det.server_info = {"hicache_storage_backend": "mooncake"}  # no address
+    monkeypatch.setattr(mc, "detect", lambda *a, **k: det)
+    with pytest.raises(SystemExit) as exc:
+        mc.resolve_targets(det.endpoint)
+    message = str(exc.value)
+    assert "--master" in message and "DOES mount mooncake" in message
+
+
+# ----------------------------------------------------------- fake plane ----
+class FakeStore:
+    """Minimal mooncake-store stand-in: put/get/is_exist/remove."""
+
+    def __init__(self, *args, **kwargs):
+        self.data = {}
+        self.setup_rc = 0
+
+    def setup(self, *args):
+        return self.setup_rc
+
+    def put(self, key, value):
+        self.data[key] = value
+        return 0
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def is_exist(self, key):
+        return 1 if key in self.data else 0
+
+    def remove(self, key):
+        self.data.pop(key, None)
+        return 0
+
+    # batch API, kwargs-first like the rs wheel wrapper
+    def batch_put(self, keys=None, values=None, **kw):
+        for k, v in zip(keys, values):
+            self.data[k] = v
+        return 0
+
+    def batch_get(self, keys=None, **kw):
+        return [self.data.get(k) for k in keys]
+
+    def batch_is_exist(self, keys=None, **kw):
+        return [1 if k in self.data else 0 for k in keys]
+
+
+class FakeAdmin:
+    def __init__(self, addr, timeout=5.0):
+        self.addr = addr
+        self.keys = 100
+        self.removed = None
+        self.removed_after = None
+
+    def alive(self):
+        return True
+
+    def health(self):
+        return {"status": "ok", "service_ready": True, "role": "leader"}
+
+    def version(self):
+        return "9.9.9-test"
+
+    def summary(self):
+        keys = 0 if self.removed_after else self.keys
+        return {"raw": "", "role": "leader", "state": "serving",
+                "service_ready": True, "keys": keys, "clients": 1,
+                "mem_used_bytes": 1024, "mem_total_bytes": 4096,
+                "ssd_used_bytes": 0, "ssd_total_bytes": 0}
+
+    def metrics_text(self):
+        return "# fake\n"
+
+    def segments_detail(self):
+        return []
+
+    def remove_all(self, force=True, tenant_id=None, timeout=60.0):
+        self.removed = self.keys
+        self.removed_after = True
+        return {"success": True, "removed_count": self.removed,
+                "http_status": 200, "ok": True}
+
+
+@pytest.fixture
+def fake_env(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    store = FakeStore()
+    admin = FakeAdmin("admin:9003")
+
+    def fake_import():
+        return lambda *a, **k: store
+    monkeypatch.setattr(mc, "import_store_class", fake_import)
+    monkeypatch.setattr(mc, "MasterAdmin", lambda addr, timeout=5.0: admin)
+    det = _FakeDetection()
+    det.server_info = {"hicache_storage_backend": "mooncake"}
+    targets = MooncakeTargets(master_rpc="engine-host:50051",
+                              master_metrics="engine-host:9003",
+                              backend_label="hicache")
+    monkeypatch.setattr(mc, "resolve_targets",
+                        lambda *a, **k: (det, targets))
+    return store, admin
+
+
+# --------------------------------------------------------------- bench ----
+def test_bench_end_to_end_with_fakes(fake_env, capsys):
+    store, _admin = fake_env
+    cfg = mc.BenchConfig(objects=20, value_bytes=512, concurrency=4,
+                         phases=("put", "get", "exist"), label="tst")
+    rc = mc.run_bench("http://engine-host:30000/v1", cfg)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Phase results" in out and "ops/s" in out and "MB/s" in out
+    # reports on disk, distinct from run's file names
+    files = sorted(os.listdir("runs"))
+    assert any(f.startswith("mooncake-bench-tst-") and f.endswith(".md")
+               for f in files)
+    jsons = [f for f in files if f.endswith(".json")]
+    assert jsons and jsons[0].startswith("mooncake-bench-tst-")
+    doc = json.load(open(os.path.join("runs", jsons[0])))
+    by_phase = {p["phase"]: p for p in doc["phases"]}
+    assert by_phase["put"]["ok"] == 20
+    assert by_phase["get"]["ok"] == 20 and by_phase["get"]["verified"] == 20
+    assert by_phase["exist"]["ok"] == 20
+    # keys cleaned up: nothing left behind
+    assert store.data == {}
+
+
+def test_bench_keep_keys_leaves_objects(fake_env):
+    store, _ = fake_env
+    cfg = mc.BenchConfig(objects=5, value_bytes=128, concurrency=2,
+                         phases=("put",), keep_keys=True, label="keep")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    assert len(store.data) == 5
+
+
+def test_bench_seconds_mode_counts_and_cleans(fake_env):
+    store, _ = fake_env
+    cfg = mc.BenchConfig(seconds=0.05, value_bytes=256, concurrency=2,
+                         phases=("put",), label="timed")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    assert store.data == {}                     # timed keys cleaned too
+
+
+# --------------------------------------------------------------- purge ----
+def test_purge_requires_yes(fake_env, capsys):
+    _store, admin = fake_env
+    assert mc.run_purge("http://engine-host:30000/v1", yes=False) == 0
+    out = capsys.readouterr().out
+    assert "NOT EXECUTED" in out
+    assert admin.removed is None
+    audit = json.load(open(os.path.join("runs", os.listdir("runs")[0])))
+    assert audit["executed"] is False
+
+
+def test_purge_dry_run(fake_env, capsys):
+    _store, admin = fake_env
+    assert mc.run_purge("http://engine-host:30000/v1", yes=False,
+                        dry_run=True) == 0
+    assert admin.removed is None
+
+
+def test_purge_yes_executes_and_audits(fake_env, capsys):
+    _store, admin = fake_env
+    assert mc.run_purge("http://engine-host:30000/v1", yes=True,
+                        timeout=5) == 0
+    assert admin.removed == 100
+    audit = json.load(open(os.path.join("runs", os.listdir("runs")[0])))
+    assert audit["executed"] is True
+    assert audit["keys_zero"] is True
+    assert audit["remove_all_response"]["removed_count"] == 100
+
+
+# -------------------------------------------------------------- helpers ----
+def test_percentiles():
+    stats = mc.latency_stats([float(i) for i in range(1, 101)])
+    assert stats["n"] == 100
+    assert stats["p50"] == pytest.approx(50.5, abs=0.6)
+    assert stats["max"] == 100.0
+
+
+def test_make_store_surfaces_setup_failure(monkeypatch):
+    store = FakeStore()
+    store.setup_rc = 7
+    monkeypatch.setattr(mc, "import_store_class", lambda: lambda *a, **k: store)
+    targets = MooncakeTargets(master_rpc="h:1", master_metrics="h:2")
+    with pytest.raises(SystemExit) as exc:
+        mc.make_store(targets, 1024)
+    assert "rc=7" in str(exc.value)
+
+
+# ------------------------------------------------------------ REST path ----
+import httpx
+
+
+def _mock_rest(store=None, fail_put=False):
+    data = store if store is not None else {}
+
+    def handler(request):
+        if request.url.path == "/api/put":
+            if fail_put:
+                return httpx.Response(500, json={"error": "PUT failed"})
+            body = json.loads(request.content)
+            data[body["key"]] = body["value"].encode()
+            return httpx.Response(200)
+        if request.url.path.startswith("/api/get/"):
+            key = request.url.path.split("/api/get/")[1]
+            if key in data:
+                return httpx.Response(200, content=data[key])
+            return httpx.Response(404, json={"error": "Key not found"})
+        if request.url.path.startswith("/api/exist/"):
+            key = request.url.path.split("/api/exist/")[1]
+            return httpx.Response(200, json={"exists": key in data})
+        if request.url.path.startswith("/api/remove/"):
+            key = request.url.path.split("/api/remove/")[1]
+            data.pop(key, None)
+            return httpx.Response(200, json={"status": "success"})
+        return httpx.Response(404)
+    return httpx.MockTransport(handler), data
+
+
+def test_rest_store_semantics():
+    transport, data = _mock_rest()
+    store = mc.RestStore("http://svc:8080", transport=transport)
+    assert store.put("k1", b"hello") == 0
+    assert data["k1"] == b"hello"
+    assert store.get("k1") == b"hello"
+    assert store.get("absent") is None
+    assert store.is_exist("k1") == 1
+    assert store.is_exist("absent") == 0
+    assert store.remove("k1") == 0
+    assert store.get("k1") is None
+def test_rest_store_error_paths():
+    def handler(request):
+        return httpx.Response(500, json={"error": "boom"})
+    store = mc.RestStore("http://svc:8080",
+                         transport=httpx.MockTransport(handler))
+    assert store.put("k", b"v") == 500
+    assert store.remove("k") == 500
+    with pytest.raises(RuntimeError):
+        store.get("k")
+    with pytest.raises(RuntimeError):
+        store.is_exist("k")
+
+
+def test_discover_rest_accepts_working_service():
+    transport, _ = _mock_rest()
+    url, errors = mc.discover_rest(["http://svc:8080"], transport=transport)
+    assert url == "http://svc:8080" and errors == []
+
+
+def test_select_store_falls_back_to_rest(monkeypatch, fake_env):
+    def no_native(*a, **k):
+        raise mc.BenchError("no wheel here")
+    monkeypatch.setattr(mc, "make_store", no_native)
+    rest_store = FakeStore()
+    monkeypatch.setattr(mc, "RestStore", lambda *a, **k: rest_store)
+    monkeypatch.setattr(mc, "discover_rest",
+                        lambda cands, **k: ("http://svc:8080", []))
+    targets = MooncakeTargets(master_rpc="h:1", master_metrics="h:2")
+    cfg = mc.BenchConfig(transport="auto", label="fb")
+    store, kind = mc.select_store(targets, cfg, "engine-host")
+    assert kind == "rest" and store is rest_store
+
+
+def test_select_store_value_cap(monkeypatch, fake_env):
+    def no_native(*a, **k):
+        raise mc.BenchError("no wheel here")
+    monkeypatch.setattr(mc, "make_store", no_native)
+    cfg = mc.BenchConfig(transport="rest",
+                         value_bytes=95 * 1024 * 1024)
+    with pytest.raises(SystemExit) as exc:
+        mc.select_store(MooncakeTargets(master_rpc="h:1",
+                                        master_metrics="h:2"),
+                        cfg, "host")
+    assert "100MB" in str(exc.value)
+
+
+def test_bench_forced_rest_end_to_end(fake_env, monkeypatch, capsys):
+    rest = FakeStore()
+    monkeypatch.setattr(mc, "RestStore", lambda *a, **k: rest)
+    monkeypatch.setattr(mc, "discover_rest",
+                        lambda cands, **k: ("http://svc:8080", []))
+    monkeypatch.setattr(mc, "make_store",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            mc.BenchError("no wheel")))
+    cfg = mc.BenchConfig(objects=10, value_bytes=256, concurrency=2,
+                         phases=("put", "get"), transport="auto",
+                         label="rest")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    out = capsys.readouterr().out
+    assert "HTTP REST store service" in out
+    assert rest.data == {}                 # cleanup happened over REST too
+
+
+# ---------------------------------------------------------- batch phases --
+def test_batch_phases_end_to_end(fake_env, capsys):
+    store, _ = fake_env
+    cfg = mc.BenchConfig(objects=24, value_bytes=512, concurrency=2,
+                         batch_size=8,
+                         phases=("batch_put", "batch_get", "batch_is_exist"),
+                         label="bat")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    out = capsys.readouterr().out
+    assert "Batch detail" in out and "bs=8" in out
+    jsons = [f for f in os.listdir("runs") if f.endswith(".json")]
+    doc = json.load(open(os.path.join("runs", jsons[0])))
+    by = {p["phase"]: p for p in doc["phases"]}
+    assert by["batch_put"]["ok"] == 24
+    assert by["batch_put"]["batch_size"] == 8
+    assert by["batch_put"]["batches"] == 3          # 3 batches of 8 items
+    assert by["batch_get"]["verified"] == 24
+    assert by["batch_is_exist"]["ok"] == 24
+    # per-item derived ≈ batch latency / size (stats round to 4 decimals,
+    # so allow the double-rounding band; real wheel latencies are ms-scale)
+    bl = by["batch_put"]["batch_latency_ms"]["mean"]
+    pi = by["batch_put"]["per_item_ms"]["mean"]
+    assert 0 < pi < bl and abs(bl / 8 - pi) < 2e-4
+    assert store.data == {}                          # cleanup covered batch keys
+
+
+def test_batch_reader_without_writer_reports(fake_env, capsys):
+    cfg = mc.BenchConfig(objects=4, value_bytes=64, concurrency=1,
+                         phases=("batch_get",), label="orphan")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 1
+    out = capsys.readouterr().out
+    assert "no put/batch_put phase" in out
+
+
+def test_batch_phases_reject_rest_transport(fake_env, monkeypatch):
+    def no_native(*a, **k):
+        raise mc.BenchError("no wheel")
+    monkeypatch.setattr(mc, "make_store", no_native)
+    cfg = mc.BenchConfig(phases=("put", "batch_put"), transport="rest",
+                         label="brest")
+    with pytest.raises(SystemExit) as exc:
+        mc.select_store(MooncakeTargets(master_rpc="h:1",
+                                        master_metrics="h:2"),
+                        cfg, "host")
+    assert "batch" in str(exc.value)
+
+
+def test_timed_batch_phase(fake_env):
+    store, _ = fake_env
+    cfg = mc.BenchConfig(seconds=0.05, value_bytes=128, concurrency=2,
+                         batch_size=4, phases=("batch_put",), label="tbat")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    assert store.data == {}                          # timed keys cleaned
