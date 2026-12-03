@@ -197,8 +197,12 @@ class FakeAdmin:
     def __init__(self, addr, timeout=5.0):
         self.addr = addr
         self.keys = 100
+        self.key_list = []                 # backs all_keys()
         self.removed = None
         self.removed_after = None
+
+    def all_keys(self, timeout=30.0):
+        return list(self.key_list)
 
     def alive(self):
         return True
@@ -759,3 +763,91 @@ def test_circuit_breaker_stops_early(fake_env, monkeypatch, capsys):
         assert "circuit" in out and "capacity" in out
     finally:
         _m.import_store_class = orig
+
+
+# -------------------------------------------------- reader-only (external) --
+def _seed_foreign(store, n, size=777):
+    data = {}
+    for i in range(n):
+        k = "sglang-kv/foreign/%d" % i
+        v = bytes([65 + (i % 26)]) * size
+        store.data[k] = v
+        data[k] = v
+    return data
+
+
+def test_reader_only_reads_existing_keyspaces(fake_env, capsys):
+    store, admin = fake_env
+    _seed_foreign(store, 20)
+    admin.key_list = list(store.data)
+    cfg = mc.BenchConfig(objects=12, value_bytes=4096, concurrency=2,
+                         phases=("get", "exist"), label="ext")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    out = capsys.readouterr().out
+    assert "reader-only run" in out and "read source" in out
+    doc = json.load(open(os.path.join("runs", [
+        f for f in os.listdir("runs") if f.endswith(".json")][0])))
+    getp, existp = doc["phases"][0], doc["phases"][1]
+    assert getp["external"] and getp["ok"] == 12 and getp["found"] == 12
+    assert getp["fail"] == 0 and existp["found"] == 12
+    # foreign bytes are not the bench value: sha must have been skipped
+    assert len(store.data) == 20 and admin.key_list            # untouched
+
+
+def test_reader_only_batch_skips_sha_for_foreign(fake_env):
+    store, admin = fake_env
+    _seed_foreign(store, 16, size=64)
+    admin.key_list = list(store.data)
+    cfg = mc.BenchConfig(objects=16, batch_size=4, concurrency=2,
+                         value_bytes=4096,
+                         phases=("batch_get", "batch_is_exist"),
+                         label="extb")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    doc = json.load(open(os.path.join("runs", [
+        f for f in os.listdir("runs") if f.endswith(".json")][0])))
+    assert doc["phases"][0]["found"] == 16          # get_batch external
+    assert doc["phases"][1]["found"] == 16          # batch_is_exist
+    assert doc["phases"][0]["ok"] == 16             # no sha failures
+    assert len(store.data) == 16
+
+
+def test_reader_only_partial_eviction_counts_misses(fake_env):
+    store, admin = fake_env
+    _seed_foreign(store, 10)
+    admin.key_list = list(store.data) + ["ghost/%d" % i for i in range(6)]
+    cfg = mc.BenchConfig(objects=16, concurrency=1, value_bytes=64,
+                         phases=("get",), label="extm")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    doc = json.load(open(os.path.join("runs", [
+        f for f in os.listdir("runs") if f.endswith(".json")][0])))
+    assert doc["phases"][0]["found"] + doc["phases"][0]["misses"] == 16
+    assert doc["phases"][0]["misses"] >= 1
+
+
+def test_reader_only_empty_keyspace_errors(fake_env, capsys):
+    cfg = mc.BenchConfig(objects=4, concurrency=1, value_bytes=64,
+                         phases=("get",), label="ext0")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 1
+    assert "nothing to read" in capsys.readouterr().out
+
+
+def test_reader_only_runs_use_no_external_when_writer_present(fake_env):
+    # put,get together must stay on the internal sha-verified path
+    cfg = mc.BenchConfig(objects=6, concurrency=1, value_bytes=64,
+                         phases=("put", "get"), label="exti")
+    assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    doc = json.load(open(os.path.join("runs", [
+        f for f in os.listdir("runs") if f.endswith(".json")][0])))
+    assert doc["phases"][1]["verified"] == 6
+    assert not doc["phases"][1].get("external")
+
+
+def test_all_keys_parses_text_and_json(monkeypatch):
+    m = mc.MasterAdmin("x:1")
+    monkeypatch.setattr(m, "_get", lambda path, timeout=5.0: "a\nb\n")
+    assert m.all_keys() == ["a", "b"]
+    monkeypatch.setattr(m, "_get",
+                        lambda path, timeout=5.0: '{"keys": ["k1", "k2"]}')
+    assert m.all_keys() == ["k1", "k2"]
+    monkeypatch.setattr(m, "_get", lambda path, timeout=5.0: None)
+    assert m.all_keys() is None

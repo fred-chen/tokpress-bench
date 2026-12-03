@@ -167,7 +167,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_endpoint_args(mb)
     mb.add_argument("--label", default="bench", help="run label")
     mb.add_argument("--objects", type=int, default=256,
-                    help="objects per timed phase (ignored with --seconds)")
+                    help="objects per phase; --seconds: seed-pool size for "
+                         "timed readers; reader-only runs (no put phase): "
+                         "number of EXISTING keys to sample from the "
+                         "cluster and read")
     mb.add_argument("--value-size", default="1mb", metavar="SIZE",
                     help="object size, e.g. 4096 / 64kb / 1mb (default 1mb)")
     mb.add_argument("--concurrency", type=int, default=4,

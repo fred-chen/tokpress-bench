@@ -408,6 +408,11 @@ native offload 到 CPU 为止，没有 storage 层，直接拒绝。
   100MB——服务侧 aiohttp 限制），报告会标注所用通道。REST 对象值走 JSON 文本，
   bench 因此使用 ASCII 值缓冲（native 同用，不影响校验）。两通道都不可达时
   exit 2，错误信息会列出探测过的候选与起服务的命令。
+- **reader-only 直读现存量**：`--phases get,exist`（或 batch 读）不带写阶段时，自动改读
+  集群**现有 keyspace**——经 master `GET /get_all_keys` 枚举（纯文本一行一键），随机抽样
+  `--objects` 个键测读延迟/带宽；外部值不做 sha256（无法预知内容），以 found/misses 计
+  在位率（miss 通常是驱逐竞态，不算失败）；全程零写入零删除，不碰别人的数据。适合
+  「L3 已热、只想看读路径性能」的场景。
 - `purge` 纯管理面 HTTP，任何平台可用（不需要 wheel，也不需要 REST 服务）。
 - **stderr 噪声说明**：wheel 客户端偶发
   `W... Batch <id> is still busy; cleanup has been deferred`——传输引擎的

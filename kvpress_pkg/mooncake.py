@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import socket
 import sys
@@ -276,6 +277,25 @@ class MasterAdmin:
 
     def metrics_text(self) -> Optional[str]:
         return self._get("/metrics", timeout=max(10.0, self.timeout))
+
+    def all_keys(self, timeout: float = 30.0) -> Optional[List[str]]:
+        """GET /get_all_keys -> list of keys (None = unavailable).  Live
+        deployments answer plain text, one key per line; JSON variants are
+        tolerated defensively."""
+        text = self._get("/get_all_keys", timeout=max(30.0, timeout))
+        if text is None:
+            return None
+        try:
+            doc = json.loads(text)
+            if isinstance(doc, dict):
+                for k in ("keys", "all_keys", "data"):
+                    if isinstance(doc.get(k), list):
+                        return [str(x) for x in doc[k]]
+            if isinstance(doc, list):
+                return [str(x) for x in doc]
+        except ValueError:
+            pass
+        return [ln.strip() for ln in text.splitlines() if ln.strip()]
 
     def segments_detail(self) -> Optional[Any]:
         text = self._get("/get_segments_detail")
@@ -672,6 +692,9 @@ class PhaseResult:
     batch_latencies_ms: List[float] = field(default_factory=list)
     stopped_reason: Optional[str] = None
     seed_ops: int = 0
+    external: bool = False
+    found: int = 0
+    misses: int = 0
 
     def to_json(self) -> Dict[str, Any]:
         return {"phase": self.phase, "ops": self.ok + self.fail,
@@ -680,6 +703,9 @@ class PhaseResult:
                 "duration_s": round(self.duration_s, 4),
                 "errors": self.errors[:5], "latency_ms": latency_stats(
                     self.latencies_ms),
+                "external": self.external or None,
+                "found": self.found if self.external else None,
+                "misses": self.misses if self.external else None,
                 "verified": self.verified, "mismatch": self.mismatch,
                 "missing": self.missing,
                 "batch_size": self.batch_size or None,
@@ -752,11 +778,11 @@ class BenchRunner:
             "this wheel exposes no batch %s API (tried: %s)"
             % (op, ", ".join(cls.BATCH_API_CANDIDATES[op])))
 
-    def _run_batch_phase(self, phase: str,
-                         keys_by_worker: List[List[str]]) -> PhaseResult:
+    def _run_batch_phase(self, phase: str, keys_by_worker: List[List[str]],
+                         external: bool = False) -> PhaseResult:
         single = BATCH_PHASES[phase]
         bs = max(1, self.cfg.batch_size)
-        res = PhaseResult(phase=phase, batch_size=bs)
+        res = PhaseResult(phase=phase, batch_size=bs, external=external)
         started = time.perf_counter()
         api = self._batch_api(self.store, single if single != "exist"
                               else "is_exist")
@@ -767,7 +793,7 @@ class BenchRunner:
         def worker(worker_id: int):
             lat: List[float] = []
             errs: List[str] = []
-            ok = fail = 0
+            ok = fail = found = nbytes = 0
             written: List[str] = []
             for group in chunks(keys_by_worker[worker_id]):
                 t0 = time.perf_counter()
@@ -788,7 +814,13 @@ class BenchRunner:
                             got = api(group)
                         good = isinstance(got, (list, tuple)) and \
                             len(got) == len(group)
-                        if good:
+                        if good and external:
+                            vals = [v for v in got if v]
+                            found += len(vals)
+                            nbytes += sum(len(v if isinstance(v, bytes)
+                                              else bytes(v))
+                                          for v in vals)
+                        elif good:
                             for k, v in zip(group, got):
                                 if v is None or len(v) == 0:
                                     good = False
@@ -806,9 +838,16 @@ class BenchRunner:
                             flags = api(keys=group)
                         except TypeError:
                             flags = api(group)
-                        good = isinstance(flags, (list, tuple)) and \
-                            len(flags) == len(group) and \
-                            all(int(f) == 1 for f in flags)
+                        shape = (isinstance(flags, (list, tuple))
+                                 and len(flags) == len(group))
+                        if external:
+                            good = shape
+                            if shape:
+                                found += sum(1 for f in flags
+                                             if int(f) == 1)
+                        else:
+                            good = shape and all(int(f) == 1
+                                                 for f in flags)
                 except Exception as exc:            # noqa: BLE001
                     good = False
                     errs.append("%s: %s" % (type(exc).__name__, exc))
@@ -818,7 +857,7 @@ class BenchRunner:
                 else:
                     fail += len(group)
                 lat.append((ms, len(group)))
-            return lat, errs[:5], ok, fail, written
+            return lat, errs[:5], ok, fail, written, found, nbytes
 
         with ThreadPoolExecutor(max_workers=self.cfg.concurrency) as pool:
             results = [f.result() for f in
@@ -836,21 +875,24 @@ class BenchRunner:
         res.ok = sum(r[2] for r in results)
         res.fail = sum(r[3] for r in results)
         res.errors = [e for r in results for e in r[1]][:10]
+        res.found = sum(r[5] for r in results)
+        res.misses = (res.ok + res.fail) - res.found if external else 0
         res.duration_s = time.perf_counter() - started
-        res.bytes_moved = res.ok * self.cfg.value_bytes
+        ext_bytes = sum(r[6] for r in results)
+        res.bytes_moved = ext_bytes if external else (
+            res.ok * self.cfg.value_bytes)
         return res
 
-    def _run_phase(self, phase: str, keys_by_worker: List[List[str]]
-                   ) -> PhaseResult:
-        res = PhaseResult(phase=phase)
+    def _run_phase(self, phase: str, keys_by_worker: List[List[str]],
+                   external: bool = False) -> PhaseResult:
+        res = PhaseResult(phase=phase, external=external)
         started = time.perf_counter()
 
-        def worker(worker_id: int) -> Tuple[List[float], List[str], int, int,
-                                            List[str]]:
+        def worker(worker_id: int):
             lat: List[float] = []
             errs: List[str] = []
             keys = keys_by_worker[worker_id]
-            ok = fail = 0
+            ok = fail = found = miss = nbytes = 0
             for seq, key in enumerate(keys):
                 t0 = time.perf_counter()
                 try:
@@ -859,13 +901,27 @@ class BenchRunner:
                         good = rc == 0
                     elif phase == "get":
                         data = self.store.get(key)
-                        good = data is not None
-                        if good and (hashlib.sha256(data).digest()
-                                     != self.value_sha):
-                            good = False
-                            errs.append("sha256 mismatch: %s" % key)
+                        if external:      # foreign values: presence, not sha
+                            good = True
+                            if data:
+                                found += 1
+                                nbytes += len(data)
+                            else:
+                                miss += 1
+                        else:
+                            good = data is not None
+                            if good and (hashlib.sha256(data).digest()
+                                         != self.value_sha):
+                                good = False
+                                errs.append("sha256 mismatch: %s" % key)
                     elif phase == "exist":
-                        good = self.store.is_exist(key) == 1
+                        r = self.store.is_exist(key)
+                        if external:
+                            good = r >= 0
+                            found += 1 if r == 1 else 0
+                            miss += 1 if r == 0 else 0
+                        else:
+                            good = r == 1
                     else:
                         raise BenchError("unknown phase %r" % phase)
                 except Exception as exc:            # noqa: BLE001
@@ -877,7 +933,7 @@ class BenchRunner:
                     lat.append(ms)
                 else:
                     fail += 1
-            return lat, errs[:5], ok, fail, keys
+            return lat, errs[:5], ok, fail, keys, found, miss, nbytes
 
         total = sum(len(k) for k in keys_by_worker)
         warm_target = int(total * max(0.0, min(0.9,
@@ -888,14 +944,19 @@ class BenchRunner:
             futures = [pool.submit(worker, w)
                        for w in range(self.cfg.concurrency)]
             results = [f.result() for f in futures]
-        for (lat, errs, ok, fail, _), warm_n in zip(results, per_worker_warm):
+        for (lat, errs, ok, fail, _, found, miss, nbytes), warm_n in \
+                zip(results, per_worker_warm):
             res.warm_excluded += warm_n
             res.latencies_ms.extend(lat[warm_n:])
             res.ok += ok
             res.fail += fail
             res.errors.extend(errs)
+            res.found += found
+            res.misses += miss
+            res.bytes_moved += nbytes
         res.duration_s = time.perf_counter() - started
-        res.bytes_moved = res.ok * self.cfg.value_bytes
+        if not external:
+            res.bytes_moved = res.ok * self.cfg.value_bytes
         return res
 
     def _key_plan(self, phase: str) -> List[List[str]]:
@@ -1360,6 +1421,43 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
     written_keys: List[str] = []
     plans: Dict[str, List[List[str]]] = (runner.prep_keys(phases)
                                          if not timed else {})
+    # reader-only fixed runs read the EXISTING keyspace (nothing is
+    # written or removed): sample --objects keys from /get_all_keys
+    ext_total = 0
+    if not timed:
+        writers0 = [x for x in phases if BATCH_PHASES.get(x, x) == "put"]
+        readers = [x for x in phases if BATCH_PHASES.get(x, x)
+                   in ("get", "exist")]
+        if readers and not writers0:
+            avail = admin.all_keys()
+            if avail is None:
+                warnings.append("master /get_all_keys is unavailable; "
+                                "reader-only phases cannot enumerate the "
+                                "keyspace")
+            elif not avail:
+                warnings.append("keyspace is empty and no writer phase was "
+                                "requested; nothing to read")
+            else:
+                take = min(cfg.objects, len(avail))
+                sample = random.sample(avail, take)
+                ext_total = len(avail)
+                for ph in readers:
+                    if ph in BATCH_PHASES:
+                        bs = max(1, cfg.batch_size)
+                        bplan = [[] for _ in range(cfg.concurrency)]
+                        for gi in range((take + bs - 1) // bs):
+                            bplan[gi % cfg.concurrency].extend(
+                                sample[gi * bs:(gi + 1) * bs])
+                        plans[ph] = bplan
+                    else:
+                        plans[ph] = [sample[w::cfg.concurrency]
+                                     for w in range(cfg.concurrency)]
+                warnings.append(
+                    "reader-only run: %s read %d existing keys sampled "
+                    "from %d in the cluster; values are foreign so sha256 "
+                    "is skipped (presence counted as found/misses), and "
+                    "nothing is written or removed"
+                    % (",".join(readers), take, len(avail)))
     results: List[PhaseResult] = []
     for phase in phases:
         _log("phase %s: %s" % (
@@ -1372,20 +1470,26 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
             res, timed_keys = runner.timed_phase(phase)
         else:
             single = BATCH_PHASES.get(phase, phase)
-            writers = [p for p in plans if
+            writers = [p for p in phases if
                        BATCH_PHASES.get(p, p) == "put"]
-            if single in ("get", "exist") and not writers:
+            if single in ("get", "exist") and not writers \
+                    and ext_total == 0:
                 res = PhaseResult(phase=phase)     # nothing to read
-                res.errors.append("no put/put_batch phase in this run; "
-                                  "readers need written keys first")
+                res.errors.append("no put/put_batch phase in this run and "
+                                  "no readable keyspace; nothing to read")
                 results.append(res)
                 continue
+            ext = ext_total > 0
             if phase in BATCH_PHASES:
-                res = runner._run_batch_phase(phase, plans[phase])
+                res = runner._run_batch_phase(phase, plans[phase],
+                                              external=ext)
             else:
-                res = runner._run_phase(phase, plans[phase])
+                res = runner._run_phase(phase, plans[phase], external=ext)
         if phase in ("get", "get_batch"):
-            res.verified, res.mismatch = res.ok, res.fail
+            if res.external:
+                res.verified, res.mismatch = res.found, res.ok - res.found
+            else:
+                res.verified, res.mismatch = res.ok, res.fail
         if phase in ("exist", "batch_is_exist"):
             pass  # counts already in ok/fail
         results.append(res)
@@ -1462,8 +1566,17 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
         "bench client buffer": format_bytes(
             getattr(cfg, "local_buffer_bytes", 16 * 1024 * 1024)),
     }
+    if ext_total:
+        detected["read source"] = ("existing cluster keyspace (%d keys, %d "
+                                   "sampled; values foreign, sha skipped)"
+                                   % (ext_total, sum(r.ok for r in results
+                                                     if r.external)))
     integrity: Dict[str, Any] = {}
     for res in results:
+        if res.external:
+            integrity["%s found" % res.phase] = res.found
+            integrity["%s miss" % res.phase] = res.misses
+            continue
         if res.phase == "get":
             integrity["get sha256 verified"] = res.verified
             integrity["get mismatch/fail"] = res.fail
