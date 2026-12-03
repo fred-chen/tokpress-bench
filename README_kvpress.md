@@ -400,8 +400,8 @@ native offload 到 CPU 为止，没有 storage 层，直接拒绝。
 - **读分层统计（DRAM vs SSD offload）**：读阶段报告附 `Read tier split` 表——offload
   命中数与取回耗时直接归因自 wheel 客户端自己的 fetch 日志行（每次 offload 读恰好一行、
   同步打印于调用内，经 fd 级捕获按阶段汇总，零额外 RPC），`DRAM = reads - offload`。
-  注意 fetch ms 只是客户端内的恢复段而非整个 get；阶段边界归因以毫秒级计，基本精确；
-  REST 通道无此信号（表自动缺席）。
+  注意：计数是精确的，分层延迟/吞吐是可加模型分解（DRAM 行吸收了 wheel 未记录的 offload
+  额外开销，属上界；offload 行相应为下界；REST 通道无信号，表自动缺席）。
 - **数据面双通道，自动降级**（`--transport auto|native|rest`）：
 
   | 通道 | 条件 | 说明 |

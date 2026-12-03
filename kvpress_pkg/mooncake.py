@@ -818,6 +818,7 @@ class PhaseResult:
     misses: int = 0
     offload_items: Optional[int] = None
     offload_fetch_ms: int = 0
+    ok_latency_sum_ms: float = 0.0
 
     def to_json(self) -> Dict[str, Any]:
         return {"phase": self.phase, "ops": self.ok + self.fail,
@@ -826,6 +827,7 @@ class PhaseResult:
                 "duration_s": round(self.duration_s, 4),
                 "errors": self.errors[:5], "latency_ms": latency_stats(
                     self.latencies_ms),
+                "ok_latency_sum_ms": round(self.ok_latency_sum_ms, 1),
                 "offload_items": self.offload_items,
                 "offload_fetch_ms": self.offload_fetch_ms or None,
                 "external": self.external or None,
@@ -849,6 +851,7 @@ class PhaseResult:
                 "ops_per_s": round((self.ok + self.fail) /
                                    self.duration_s, 1) if self.duration_s
                 else None,
+                "bytes_moved": self.bytes_moved,
                 "mb_per_s": round(self.bytes_moved / 1024 / 1024 /
                                   self.duration_s, 2) if self.duration_s
                 else None}
@@ -1000,6 +1003,8 @@ class BenchRunner:
         res.ok = sum(r[2] for r in results)
         res.fail = sum(r[3] for r in results)
         res.errors = [e for r in results for e in r[1]][:10]
+        res.ok_latency_sum_ms = sum(ms for r in results
+                                    for ms, _n in r[0])
         res.found = sum(r[5] for r in results)
         res.misses = (res.ok + res.fail) - res.found if external else 0
         res.duration_s = time.perf_counter() - started
@@ -1079,6 +1084,7 @@ class BenchRunner:
             res.found += found
             res.misses += miss
             res.bytes_moved += nbytes
+            res.ok_latency_sum_ms += sum(lat)
         res.duration_s = time.perf_counter() - started
         if not external:
             res.bytes_moved = res.ok * self.cfg.value_bytes
@@ -1434,23 +1440,48 @@ def render_bench_markdown(doc: Dict[str, Any]) -> str:
             if ph.get("offload_items") is not None and ph.get("ok")]
     if tier:
         lines.append("#### Read tier split")
-        lines.append("(offload hits counted from the wheel client's own "
-                     "fetch log lines; DRAM = reads - offload; the fetch "
-                     "ms is the in-client restore leg, not the full get)")
+        lines.append("(counts are hard measurements from the wheel's "
+                     "per-fetch log lines; per-tier latency/throughput is "
+                     "an additive decomposition at closed-loop concurrency "
+                     "%s: DRAM avg = (sum of measured get latencies - sum "
+                     "of logged restore ms) / reads, offload avg = that + "
+                     "restore. The offload path also carries unlogged cost "
+                     "(buffer lease, TE fetch) that smears into the base, "
+                     "so the DRAM row is an upper bound and the offload "
+                     "row a lower bound; the counts are exact."
+                     % (doc.get("config", {}).get("concurrency"),))
         tier_rows = []
+        cfgd = doc.get("config", {})
         for ph in tier:
             reads = ph["found"] if ph.get("external") else ph["ok"]
             off = ph["offload_items"]
+            dram = max(reads - off, 0)
+            lat_sum = ph.get("ok_latency_sum_ms", 0.0)
+            fetch = ph.get("offload_fetch_ms", 0) or 0
+            base = max(lat_sum - fetch, 0.0) / reads if reads else 0.0
+            item_bytes = (ph.get("bytes_moved") or 0) / reads \
+                if ph.get("external") and reads \
+                else cfgd.get("value_bytes", 0)
             label = ph["phase"] + ("(bs=%d)" % ph["batch_size"]
                                    if ph.get("batch_size") else "")
-            tier_rows.append([
-                label, reads, max(reads - off, 0), off,
-                "%.1f%%" % (100.0 * off / reads) if reads else "-",
-                round(ph.get("offload_fetch_ms", 0) / off, 3)
-                if off else None])
-        lines.append(_table(("phase", "reads", "DRAM", "SSD offload",
-                             "offload share", "avg offload fetch ms"),
-                            tier_rows))
+            for tier_name, ops, avg, restore in (
+                    ("DRAM", dram, base, None),
+                    ("SSD offload", off,
+                     base + (fetch / off if off else 0.0),
+                     fetch / off if off else None)):
+                if ops <= 0:
+                    continue        # tier untouched: no row, no fiction
+                ops_s = 1000.0 * (doc.get("config", {}).get(
+                    "concurrency", 1)) / avg if avg > 0 else None
+                tier_rows.append([
+                    label, tier_name, ops,
+                    round(avg, 3) if ops else None,
+                    round(restore, 3) if restore else None,
+                    round(ops_s, 1) if ops_s else None,
+                    round(ops_s * item_bytes / 1048576.0, 2)
+                    if ops_s else None])
+        lines.append(_table(("phase", "tier", "reads", "avg ms",
+                             "restore ms", "ops/s", "MB/s"), tier_rows))
         lines.append("")
 
     integrity = doc.get("integrity") or {}

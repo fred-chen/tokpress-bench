@@ -935,3 +935,6 @@ def test_tier_split_appears_in_report(fake_env):
     md = open(os.path.join("runs", [
         f for f in os.listdir("runs") if f.endswith(".md")][0])).read()
     assert "Read tier split" in md and "SSD offload" in md
+    assert "closed-loop" in md                       # model note present
+    assert "| DRAM" in md
+    getp["ok_latency_sum_ms"] > 0
