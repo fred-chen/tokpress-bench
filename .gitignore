@@ -17,3 +17,4 @@ deck/
 # local virtualenvs and backup artifacts
 .venv*/
 datasets/*.bak
+测试规格/
