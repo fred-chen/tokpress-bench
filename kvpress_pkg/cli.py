@@ -30,7 +30,7 @@ Commands:
 Examples:
   ./kvpress detect --endpoint http://192.0.2.10:19000
   ./kvpress run --config experiments/sglang-19000.toml
-  ./kvpress run --config experiments/sglang-19000.toml --cache-layer host --cache-verify
+  ./kvpress run --config experiments/sglang-19000.toml --cache-layer host
   ./kvpress analyze runs/tokpress-*.json --engine sglang
   ./kvpress control drop_cache --endpoint http://192.0.2.10:19000 --dry-run
   ./kvpress mooncake bench --endpoint http://ai4090:30000/v1 --objects 512
@@ -104,17 +104,9 @@ def build_parser() -> argparse.ArgumentParser:
                      default=None,
                      help="after the run, place its KV in the given tier; "
                           "host squeezes it out of HBM with filler rows the "
-                          "run did not send, storage drops device+host so "
-                          "only L3 survives (default device = no-op)")
-    run.add_argument("--cache-verify",
-                     action=argparse.BooleanOptionalAction, default=None,
-                     help="replay the warm prompts after placement and show "
-                          "the landing tier. DESTRUCTIVE: every hit is "
-                          "loaded back into HBM, so the next same-prompt "
-                          "run measures HBM, not the placed tier. Default "
-                          "off -- placement leaves the KV where it put it; "
-                          "run the same prompt again to both verify and "
-                          "measure the tier's benefit in one shot")
+                          "run did not send, storage keeps only the L3 copy "
+                          "(drop for write_through, squeeze+drop for "
+                          "write_back); default device = no-op")
     run.add_argument("--cache-preflush",
                      action=argparse.BooleanOptionalAction, default=None,
                      help="drop_cache BEFORE the measured run when "
@@ -326,7 +318,6 @@ _RUN_OVERRIDES = {
     "request_extra": "request_extra",
     "verify_dataset": "verify_dataset",
     "cache_layer": "cache_layer",
-    "cache_verify": "cache_verify",
     "cache_preflush": "cache_preflush",
     "filler_chunk": "filler_chunk",
 }

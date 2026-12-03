@@ -202,22 +202,21 @@ server_info = true
 
 ## run --cache-layer：把本次 run 的 KV 放到 host / storage
 
-`run` 正常发完 warm 请求后，把**这批请求**的 KV 安置到指定层级，再由服务端回执
-验证。`device` 是默认值（什么都不做）；能力不支持时直接拒绝，不会静默降级。
+`run` 正常发完 warm 请求后，把**这批请求**的 KV 安置到指定层级；落点是否成立，
+由紧接着不带 `--cache-layer` 的重放给出（服务端 tier 回执）。`device` 是默认值（什么都不做）；能力不支持时直接拒绝，不会静默降级。
 
 ```bash
 ./kvpress run --config experiments/sglang-router.toml --cache-layer host
 ./kvpress run --config experiments/sglang-router.toml --cache-layer storage
 ```
 
-`--cache-layer host|storage` 时的默认组合是 **preflush 开、verify 关**：
+放置完**就地收手**，kvpress 不做任何回放验证：任何命中 L2/L3 的重放都必须
+`load_back` 回 HBM 才能 prefill（**读即搬运**），自证成功的同一时刻就毁掉了
+落点状态——验证本来就没有无损的回放。落点证明 = 紧接着用同一 prompt 再跑一次
+（见下 A/B 两步），那一发既是证据也是收益本身。
 
 - `--cache-preflush`（默认开）：测量请求前先 `drop_cache`，实验从空缓存开始，
   可重复执行。`--no-cache-preflush` 关闭（闸门仍生效）。
-- `--cache-verify`（默认关）：放置完**就地收手**，KV 留在目标层。回放验证是
-  破坏性的——任何命中 L2/L3 的重放都必须 `load_back` 回 HBM 才能 prefill，
-  **读即搬运**，自证成功的同一时刻就毁掉了下一次运行要测的状态。落点的真正
-  验证 = 紧接着用同一 prompt 再跑一次（见下），那一发既是证据也是收益本身。
 
 `--cache-layer storage` 的放置方式跟随推理引擎的写策略（探测自
 `/server_info` 的 `hicache_write_policy`，记录在 placement 报告的
@@ -230,7 +229,7 @@ server_info = true
   先按 `--cache-layer host` 的方式挤（filler 触发逐出回写）→ 等 L3 备份落定
   → 再 `drop_cache`（`ongoing_backup` 未清零时 flush 门会拒绝，最多重试 3
   次）。挤不干净（`partial`）时残留在 device 的 warm 副本会被 drop 销毁，
-  回放报告以 `dropped-lost` 标警，不会静默假测。
+  下一发重放的 tier 列会如实暴露落点，不会静默假测。
 
 ### 两步评估某层的收益（推荐用法）
 
@@ -244,10 +243,9 @@ server_info = true
     --decode-tokens 700
 ```
 
-注意 B 自己会把 KV 拉回 HBM（读即搬运）；要再次做 L2 实验须重跑 A。不带
-`--cache-verify` 时 `achieved` 是分配计数级的（`squeezed`/`partial`/`failed`），
-落点以 B 的 tier 列为准；`--cache-verify` 仍可用，适合"只要证明、不在乎现场"
-的排查场景。
+注意 B 自己会把 KV 拉回 HBM（读即搬运）；要再次做 L2 实验须重跑 A。
+`achieved` 是分配计数级的（`squeezed`/`partial`/`failed`/`dropped`），落点以
+B 的 tier 列为准。
 
 ### host：精确压力挤出（eviction-fill）
 
@@ -285,9 +283,9 @@ LRU）。因此只要 L2 发生任何溢出，最先被淘汰的必然是目标�
    `host_used + fillers + warm ≤ host_total`，不满足直接拒绝并报出三个数
    （此时无论怎么挤都保不住 L2 落点），提示扩 L2（`--hicache-size` /
    `--hicache-ratio`）或改用 `write_through_selective`（filler 单次触达不到
-   备份阈值，L2 占用为零）。`--no-cache-preflush` 不豁免该闸门。
+   备份阈值，L2 占用为零）。`--no-cache-preflush` 不豁免该闸门。write_back
+   部署下 filler 留在 device 不进 L2，该闸门偏保守但安全。
 
-`--cache-verify` 对 host 层是**严格判定**（`device==0 且 host>0` 才算数）。
 注意 preflush 会丢弃实例上的既有缓存（含之前实验的行）——需要保留现场时用
 `--no-cache-preflush`，代价是落点受历史残渣影响。
 
@@ -303,49 +301,24 @@ Mooncake 里（此前实验写过），在 `prefetch_policy=wait_complete` 下�
 
 ### achieved 结局码
 
-`achieved` 先描述分配进度（`squeezed`/`partial`/`failed`/`nothing-to-squeeze`/
-`dropped`），带 `--cache-verify` 时再升级为安置结论：
-
-| 值 | 含义 |
-|---|---|
-| `squeezed-to-host` | 回放 `device=0, host>0`：KV 确实留在了内存（host 层） |
-| `squeezed-reloaded` | 回放命中但该引擎把重载页计入 device（PD router 实测如此）；挤出算术已达成，故判定为来自 HBM 之下、回放时读回 |
-| `squeezed-partial` | 部分行留在 host |
-| `past-host` | 回放只从 L3 命中：没留在内存 |
-| `evicted-lost` / `dropped-lost` | 回放全 miss：KV 离开了 device 且没有任何层接住（此部署 host 装不下 + L3 未命中） |
-| `dropped-to-storage` | storage 层验收通过：device/host 已清空，回放仍命中（来自 L3） |
+`achieved` 只描述放置动作本身：`squeezed`（挤走量达成）/ `partial` / `failed` /
+`nothing-to-squeeze`（device 本来为空）/ `dropped`（drop_cache 成功）。
+**落点结论不在这里**——它属于下一发重放：tier 列给出 `host`/`storage`/`miss`，
+那就是 KV 真正所在的位置。
 
 ### storage：drop_cache 下沉（只属于 SGLang + HiCache L3）
 
-指定 `--cache-layer storage` 时不再灌 filler：直接调用 control 的
+write_through 下 `--cache-layer storage` 不灌 filler：直接调用 control 的
 `drop_cache`（SGLang `/flush_cache`，PD router 会广播到全部 worker），使 device
-与 host 层同时失效，而 L3（Mooncake）不受影响——KV 只留在 storage。
-默认 preflush 同样生效：主请求是 cold 全量 prefill（测量可重复），落点验证
-仍由回放完成。vLLM 的
+与 host 层同时失效，而 L3（Mooncake）不受影响——KV 只留在 storage（write_back
+下自动改走挤+drop，见上）。默认 preflush 同样生效：主请求是 cold 全量 prefill
+（测量可重复），落点证明由下一发不带 `--cache-layer` 的重放完成。vLLM 的
 native offload 到 CPU 为止，没有 storage 层，直接拒绝。
-
-### --cache-verify：确认-放置-回放三段协议
-
-回放本身既是测量也是污染（miss 会重新计算并把 KV 塞回缓存），而 PD prefill
-对 radix cache 的提交是**迟到**的（实测要再等 1~2 个请求才可见）。因此
-`--cache-verify` 分三段：
-
-1. **确认**：放置前先重发 warm 窗口，直到服务端自己把这些行报成缓存命中
-   （最多 3 次）；确认不了 → 记 warning，回放结论仅作参考，achieved 不升级；
-2. **放置**：挤出或 drop_cache；
-3. **一次权威回放**：前置状态已被确认，放置后的单次回放即结论，不再重试
-   污染状态。
-
-- SGLang：用 `cached_tokens_details` 给出精确证据（host 层期望
-  `device=0, host>0`；storage 层期望 `device=0, host=0, storage>0`）。
-- vLLM：没有 per-request 层级，改比 `kv_offload_load_bytes_total` 增量。
-- **探测本身会改变状态**：命中 host/L3 后引擎会把 KV 拉回 HBM（报告 note 中
-  注明）。
 
 ### 全部层级都不命中时的排障
 
-如果 `--cache-verify` 连续在 write_through / write_back 两种策略下都得到
-`evicted-lost`（回放全量重算、details 从不出现 `host>0` 或 `storage>0`），说明
+如果放置后的重放（不带 `--cache-layer` 的 A/B 第二步）在 write_through /
+write_back 两种策略下都全量重算、tier 列从不出现 `host` 或 `storage`，说明
 该部署的**下层数据通路**没有工作，而不是挤出算术的问题（算术由服务端确认的
 新分配数背书）。按序检查：
 

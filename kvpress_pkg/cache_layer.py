@@ -137,8 +137,6 @@ def _filler_rows(row_count: int, offset: int, num_requests: int,
 SETTLE_BACKUP_S = float(os.environ.get("KVPRESS_SETTLE_BACKUP_S", "4"))
 DROP_RETRY_S = float(os.environ.get("KVPRESS_DROP_RETRY_S", "5"))
 DROP_MAX_ATTEMPTS = int(os.environ.get("KVPRESS_DROP_MAX_ATTEMPTS", "3"))
-SETTLE_VERIFY_S = float(os.environ.get("KVPRESS_SETTLE_VERIFY_S", "3"))
-VERIFY_MAX_ATTEMPTS = 3
 
 
 def apply_cache_layer(experiment: Dict[str, Any], detection: Any,
@@ -192,24 +190,9 @@ def apply_cache_layer(experiment: Dict[str, Any], detection: Any,
         "write_policy": None,
         "preflush": run_cfg.get("preflush_audit"),
         "preflush_skipped": (run_cfg.get("cache_preflush", True) is False),
-        "verify": None, "state_before": None, "state_after": None,
+        "state_before": None, "state_after": None,
         "achieved": None, "warnings": warnings,
     }
-
-    prompt_tokens = int(dataset.get("prompt_tokens") or 0)
-    pre_confirmed = False
-    if run_cfg.get("cache_verify"):
-        # Before touching anything, make the server itself confirm the warm
-        # entries are visible in its radix cache.  PD prefill commits radix
-        # entries late; without this, a verify miss cannot be told apart
-        # from "never cached", and every replay pollutes the state it
-        # measures.  After confirmation the post-placement replay is a
-        # single authoritative probe.
-        pre = _confirm_warm(experiment, detection, adaptor, endpoint,
-                            api_key, insecure, offset, num_requests,
-                            prompt_tokens, stamp, warnings, verbose)
-        doc["warm_visible"] = pre
-        pre_confirmed = bool(pre["confirmed"])
 
     if layer == "host":
         _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
@@ -230,17 +213,11 @@ def apply_cache_layer(experiment: Dict[str, Any], detection: Any,
                              tbase, api_key, insecure, stamp, base_label,
                              warnings, verbose)
 
-    if not run_cfg.get("cache_verify"):
-        warnings.append(
-            "placement was not replayed (--cache-verify off): 'achieved' only "
-            "proves the fillers allocated the planned volume, not which tier "
-            "serves the warm rows; replay them or rerun with --cache-verify")
-
-    if run_cfg.get("cache_verify"):
-        _verify(experiment, detection, adaptor, doc, endpoint, tbase, api_key,
-                insecure, layer, offset, num_requests, prompt_tokens, stamp,
-                base_label, warnings, verbose,
-                pre_confirmed=pre_confirmed)
+    warnings.append(
+        "placement is never replayed in place: every L2/L3 hit would "
+        "load_back into HBM and destroy the placed state (read-is-transfer). "
+        "'achieved' proves the placement step; the landing tier is proven by "
+        "the next run of the same prompts WITHOUT --cache-layer")
 
     runs_dir = Path("runs")
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -516,8 +493,7 @@ def _squeeze_to_storage(experiment, detection, adaptor, doc, endpoint, tbase,
     write_backup_storage).  So: run the host squeeze, let the backups land,
     and only then invalidate device+host.  A drop before the eviction would
     destroy the only copy -- which is exactly what ``write_through`` mode
-    must NOT do and what the achieved labels (dropped-to-storage /
-    dropped-lost) prove either way.
+    must NOT do; the next replay's tier column proves either way.
     """
     from .control import run_control
 
@@ -537,7 +513,7 @@ def _squeeze_to_storage(experiment, detection, adaptor, doc, endpoint, tbase,
         warnings.append(
             "write_back: the squeeze was partial; any warm copy still in "
             "the device tier will be destroyed by drop_cache without ever "
-            "reaching L3 (verify will report dropped-lost)")
+            "reaching L3 (the next replay's tier column will show it)")
     _log("waiting %.0fs for eviction-triggered L3 backups to land"
          % SETTLE_BACKUP_S, verbose)
     time.sleep(SETTLE_BACKUP_S)
@@ -572,184 +548,6 @@ def _squeeze_to_storage(experiment, detection, adaptor, doc, endpoint, tbase,
                     "write-back ack chained the L3 backup), then device and "
                     "host tiers were invalidated; the run survives only in "
                     "the L3 storage backend")
-
-
-def _confirm_warm(experiment, detection, adaptor, endpoint, api_key,
-                  insecure, offset, num_requests, prompt_tokens, stamp,
-                  warnings, verbose) -> Dict[str, Any]:
-    extras = dict(adaptor.request_extras(
-        {"server_info": detection.server_info, "metrics": {},
-         "request_api": detection.request_api}))
-    attempts = 0
-    confirmed = False
-    while attempts < VERIFY_MAX_ATTEMPTS and not confirmed:
-        attempts += 1
-        if attempts > 1:
-            _log("warm entries not cached yet; retrying confirm (%d/%d)"
-                 % (attempts, VERIFY_MAX_ATTEMPTS), verbose)
-            time.sleep(SETTLE_VERIFY_S)
-        result, _path = _send(
-            experiment, "clwarm-%s-a%d" % (stamp, attempts), offset,
-            num_requests, prompt_tokens, verbose, extras=extras or None)
-        samples = result.get("samples") or []
-        confirmed = bool(samples) and all(
-            s.get("ok")
-            and (adaptor.classify(s, prompt_tokens).cached_tokens or 0) > 0
-            for s in samples)
-    if not confirmed:
-        warnings.append(
-            "the warm entries were never reported as cached before "
-            "placement (late PD commit, or prefix caching off): the "
-            "--cache-verify verdict stays informational and achieved is "
-            "not re-labelled")
-    return {"confirmed": confirmed, "attempts": attempts}
-
-
-def _placement_verdict(layer, achieved, ok_all, host_hits, past_host, n,
-                       any_cached, pre_confirmed):
-    """Replay evidence outranks the allocation counter.
-
-    Every probe reading device==0 && host>0 proves L2 residency whatever
-    churn evicted the device copy (prefill allocations, or L3 load-backs
-    whose tokens the filler counter skipped).  Where the replay cannot
-    prove it -- device>0 reloads, mixed results -- only a completed
-    placement step ("squeezed"/"dropped") lends credit.
-    """
-    if not n or not pre_confirmed:
-        return achieved
-    if layer == "host":
-        if ok_all and host_hits == n:
-            return "squeezed-to-host"
-        if ok_all and achieved == "squeezed":
-            return "squeezed-reloaded"
-        if past_host == n:
-            return "past-host"
-        if achieved == "squeezed":
-            return "squeezed-partial" if any_cached else "evicted-lost"
-        return achieved
-    if layer == "storage" and achieved == "dropped":
-        return "dropped-to-storage" if ok_all else "dropped-lost"
-    return achieved
-
-
-def _verify(experiment, detection, adaptor, doc, endpoint, tbase, api_key,
-            insecure, layer, offset, num_requests, prompt_tokens, stamp,
-            base_label, warnings, verbose, pre_confirmed=False) -> None:
-    extras = dict(adaptor.request_extras(
-        {"server_info": detection.server_info, "metrics": {},
-         "request_api": detection.request_api}))
-    # device->host eviction and PD KV transfer settle asynchronously.
-    _log("waiting %.0fs before the verify replay" % SETTLE_VERIFY_S, verbose)
-    time.sleep(SETTLE_VERIFY_S)
-    load_before = _load_bytes(adaptor, tbase, api_key, insecure)
-    label = "clverify-%s" % stamp
-    result, path = _send(experiment, label, offset, num_requests,
-                         prompt_tokens, verbose, extras=extras or None)
-    attempts = 1
-    while (not pre_confirmed and attempts < VERIFY_MAX_ATTEMPTS and all(
-            not (s.get("cached_tokens") or 0) for s in
-            (result.get("samples") or []) if s.get("ok"))):
-        # PD prefill commits the radix entry late (the entry only becomes
-        # visible to the next request after a scheduler tick); each replay
-        # doubles as another touch, so retry with a short settle.
-        attempts += 1
-        _log("verify saw no cache hit; replaying (attempt %d/%d)"
-             % (attempts, VERIFY_MAX_ATTEMPTS), verbose)
-        time.sleep(SETTLE_VERIFY_S)
-        label = "clverify-%s-r%d" % (stamp, attempts)
-        result, path = _send(experiment, label, offset, num_requests,
-                             prompt_tokens, verbose, extras=extras or None)
-    load_after = _load_bytes(adaptor, tbase, api_key, insecure)
-    samples = []
-    tiers = {}
-    ok_all = True
-    past_host = 0
-    host_hits = 0
-    reloaded_hits = 0
-    for sample in result.get("samples") or []:
-        attribution = adaptor.classify(sample, prompt_tokens)
-        tiers[attribution.tier] = tiers.get(attribution.tier, 0) + 1
-        entry = {"index": sample.get("index"),
-                 "row": sample.get("dataset_row"),
-                 "ok": bool(sample.get("ok")),
-                 "ttft_ms": sample.get("ttft_ms"),
-                 "tier": attribution.tier,
-                 "device": attribution.device,
-                 "host": attribution.host,
-                 "storage": attribution.storage,
-                 "cached_tokens": attribution.cached_tokens}
-        samples.append(entry)
-        if not sample.get("ok"):
-            ok_all = False
-            continue
-        cached = attribution.cached_tokens or 0
-        tiersplit = adaptor.per_request_tiers()
-        # reload_credit: the placement step itself proved the warm KV left
-        # the device (server-confirmed allocations reached the squeeze
-        # target / the drop_cache wiped device+host).  A later hit whose
-        # split says "device" is then a lower-tier reload, not a failure.
-        # Credit a device hit as a lower-tier reload only once an earlier
-        # verify sample in this same placement showed the KV coming back from a
-        # lower tier.  Otherwise the allocation-level claim certifies its own
-        # placement and a failed squeeze (device hit) reads back as success.
-        credit = (doc.get("achieved") in ("squeezed", "dropped")
-                  and (host_hits + reloaded_hits) > 0)
-        host_hit = attribution.device == 0 and attribution.host > 0
-        below = (attribution.device == 0 and attribution.host == 0
-                 and cached > 0)
-        if not tiersplit:
-            # The engine cannot split tiers; any hit is lower-tier evidence
-            # (host for this layer), and "below_host" is not claimable.
-            below = False
-        reload = cached > 0 and (attribution.device > 0 or not tiersplit)
-        if layer == "host":
-            placed = host_hit or (credit and reload and not below)
-            if not placed and below:
-                past_host += 1
-        else:
-            placed = cached > 0 and attribution.host == 0
-        entry["state"] = ("host_hit" if host_hit else
-                          "below_host" if below else
-                          "hit" if (cached and not tiersplit) else
-                          "reloaded" if (placed and layer == "host") else
-                          "hit" if cached else "miss")
-        if host_hit:
-            host_hits += 1
-        elif placed and layer == "host":
-            reloaded_hits += 1
-        if not placed:
-            ok_all = False
-    load_delta = (load_after - load_before
-                  if load_before is not None and load_after is not None
-                  else None)
-    # Refine the allocation-level verdict into a placement verdict.
-    doc["achieved"] = _placement_verdict(
-        layer, doc.get("achieved"), ok_all, host_hits, past_host,
-        len(samples), any((e.get("cached_tokens") or 0) > 0
-                          for e in samples), pre_confirmed)
-    doc["verify"] = {
-        "attempts": attempts,
-        "pre_confirmed": pre_confirmed,
-        "past_host": past_host,
-        "host_hits": host_hits,
-        "reloaded_hits": reloaded_hits,
-        "result_path": str(path),
-        "samples": samples,
-        "tier_counts": tiers,
-        "offload_load_bytes_delta": load_delta,
-        "note": "the probe reloads lower-tier hits back into HBM",
-    }
-    if past_host:
-        warnings.append("--cache-verify: %d replay(s) landed BELOW the host "
-                        "tier (storage-only): the host copy was evicted, the "
-                        "KV did not stay in memory" % past_host)
-    if not ok_all:
-        warnings.append("--cache-verify: at least one replay did not land in "
-                        "the requested %s tier (see the Replay table)" % layer)
-    elif layer == "host" and not adaptor.per_request_tiers() \
-            and load_delta == 0:
-        warnings.append("--cache-verify: no CPU-offload load traffic was "
-                        "observed during the replay")
 
 
 def _load_bytes(adaptor, tbase, api_key, insecure) -> Optional[float]:
@@ -787,16 +585,6 @@ def render_markdown(doc: Dict[str, Any]) -> str:
                  ["drop_cache ok", drop.get("ok")]]
     rows.append(["achieved", doc.get("achieved")])
     lines.append(_table(("item", "value"), rows))
-    verify = doc.get("verify")
-    if verify:
-        lines += ["", "#### Replay (--cache-verify)", ""]
-        header = ("#", "row", "ok", "TTFT ms", "device", "host", "storage",
-                  "tier", "placement")
-        table = [(s.get("index"), s.get("row"), "ok" if s.get("ok") else "err",
-                  s.get("ttft_ms"), s.get("device"), s.get("host"),
-                  s.get("storage"), s.get("tier"), s.get("state"))
-                 for s in verify.get("samples") or []]
-        lines.append(_table(header, table))
     lines.append("")
     lines.append("report: %s" % doc.get("report_path"))
     return "\n".join(lines)

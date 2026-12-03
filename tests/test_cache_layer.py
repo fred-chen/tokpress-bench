@@ -41,37 +41,6 @@ def _run(workdir: Path, *args):
 
 
 # -- planner math --------------------------------------------------------
-def test_placement_verdict_evidence_over_counters():
-    from kvpress_pkg.cache_layer import _placement_verdict as v
-
-    # the ai4090 case: every filler row was >=75% cached (allocated 0,
-    # achieved "failed") but the load-back churn really evicted the device
-    # copy and the replay proves L2 residency -> upgrade on evidence
-    assert v("host", "failed", True, 1, 0, 1, True, True) == \
-        "squeezed-to-host"
-    assert v("host", "partial", True, 4, 0, 4, True, True) == \
-        "squeezed-to-host"
-    # pure host hits are required for the no-credit upgrade: reloads
-    # (device hits) and misses stay at the allocation verdict
-    assert v("host", "failed", True, 0, 0, 2, True, True) == "failed"
-    assert v("host", "partial", False, 1, 0, 2, True, True) == "partial"
-    # below-host on every row is L3 evidence regardless of allocation
-    assert v("host", "failed", False, 0, 3, 3, True, True) == "past-host"
-    # credit paths keep their labels
-    assert v("host", "squeezed", True, 1, 0, 2, True, True) == \
-        "squeezed-reloaded"
-    assert v("host", "squeezed", False, 0, 0, 2, False, True) == \
-        "evicted-lost"
-    assert v("host", "squeezed", False, 0, 0, 2, True, True) == \
-        "squeezed-partial"
-    # without pre-confirm nothing is provable
-    assert v("host", "failed", True, 1, 0, 1, True, False) == "failed"
-    # storage unchanged: a failed drop is not papered over
-    assert v("storage", "dropped", True, 0, 0, 1, True, True) == \
-        "dropped-to-storage"
-    assert v("storage", "failed", True, 0, 0, 1, True, True) == "failed"
-
-
 def test_sglang_cache_layers():
     from kvpress_pkg.adaptors.sglang import SGLangAdaptor
 
@@ -154,12 +123,10 @@ def test_run_cache_layer_host_end_to_end(workdir, dataset, small_sglang):
     config = _experiment(workdir / "e.toml", dataset, small_sglang.endpoint,
                          "cl-host")
     proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                "--cache-layer", "host", "--cache-verify", "--filler-chunk",
-                "32")
+                "--cache-layer", "host", "--filler-chunk", "32")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "#### Cache layer: host" in proc.stdout
     assert "eviction-fill" in proc.stdout
-    assert "#### Replay (--cache-verify)" in proc.stdout
     reports = sorted(workdir.glob("runs/kvpress-cache-layer-cl-host-*.json"))
     assert reports, proc.stdout
     doc = json.loads(reports[-1].read_text())
@@ -176,9 +143,7 @@ def test_run_cache_layer_host_end_to_end(workdir, dataset, small_sglang):
     assert doc["filler"]["rows_used"] == [7, 6, 5, 4][:len(
         doc["filler"]["rows_used"])]
     assert doc["filler"]["served_tokens"] >= doc["plan"]["target_tokens"]
-    assert doc["verify"]["tier_counts"].get("host") == 1
-    assert doc["verify"]["samples"][0]["device"] == 0
-    assert doc["verify"]["samples"][0]["host"] == 32
+    assert doc["achieved"] == "squeezed"
 
 
 def test_cache_layer_defaults_leave_state(workdir, dataset, small_sglang):
@@ -193,8 +158,7 @@ def test_cache_layer_defaults_leave_state(workdir, dataset, small_sglang):
     reports = sorted(workdir.glob("runs/kvpress-cache-layer-cl-def-*.json"))
     doc = json.loads(reports[-1].read_text())
     assert doc["preflush"]["ok"] is True     # clean-slate default
-    assert doc["verify"] is None             # no destructive replay
-    assert "Replay (--cache-verify)" not in proc.stdout
+    assert doc["method"] == "eviction-fill"  # placement leaves KV in place
 
 
 def test_cache_layer_no_preflush_skips(workdir, dataset, small_sglang):
@@ -208,7 +172,6 @@ def test_cache_layer_no_preflush_skips(workdir, dataset, small_sglang):
     doc = json.loads(reports[-1].read_text())
     assert doc["preflush"] is None           # explicitly skipped
     assert doc["preflush_skipped"] is True
-    assert doc["verify"] is None
 
 
 def test_cache_layer_host_budget_gate_refuses(workdir, dataset):
@@ -235,7 +198,7 @@ def test_run_cache_layer_storage_uses_drop_cache(workdir, dataset,
     # a fresh warm row is backed up to storage by write_through; drop_cache
     # then removes device+host so only L3 survives.
     proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                "--cache-layer", "storage", "--cache-verify",
+                "--cache-layer", "storage",
                 "--dataset-offset", "5")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "#### Cache layer: storage" in proc.stdout
@@ -246,9 +209,7 @@ def test_run_cache_layer_storage_uses_drop_cache(workdir, dataset,
     assert doc["write_policy"] == "write_through"
     assert doc["filler"] is None
     assert doc["drop_cache"]["ok"] is True
-    assert doc["verify"]["samples"][0]["device"] == 0
-    assert doc["verify"]["samples"][0]["host"] == 0
-    assert doc["verify"]["samples"][0]["storage"] == 32
+    assert doc["achieved"] == "dropped"
 
 
 def test_sglang_write_policy_probe():
@@ -274,7 +235,7 @@ def test_run_cache_layer_storage_write_back_squeezes(workdir, dataset):
         config = _experiment(workdir / "wb.toml", dataset, server.endpoint,
                              "cl-wb")
         proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                    "--cache-layer", "storage", "--cache-verify",
+                    "--cache-layer", "storage",
                     "--dataset-offset", "5")
         assert proc.returncode == 0, proc.stdout + proc.stderr
         reports = sorted(
@@ -286,12 +247,9 @@ def test_run_cache_layer_storage_write_back_squeezes(workdir, dataset):
         assert doc["filler"]["requests"] >= 1
         assert doc["filler"]["allocated_tokens"] > 0
         assert doc["drop_cache"]["ok"] is True
-        assert doc["achieved"] == "dropped-to-storage"  # verify 复核后的终判
+        assert doc["achieved"] == "dropped"
         assert "#### Cache layer: storage" in proc.stdout
-        assert "dropped-to-storage" in proc.stdout
-        sample = doc["verify"]["samples"][0]
-        assert sample["device"] == 0 and sample["host"] == 0
-        assert sample["storage"] == 32
+        assert doc["achieved"] == "dropped"
     finally:
         server.stop()
 
@@ -300,14 +258,14 @@ def test_run_cache_layer_host_vllm(workdir, dataset, small_vllm):
     config = _experiment(workdir / "e.toml", dataset, small_vllm.endpoint,
                          "cl-vllm")
     proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                "--cache-layer", "host", "--cache-verify", "--filler-chunk",
+                "--cache-layer", "host", "--filler-chunk",
                 "32")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     reports = sorted(workdir.glob("runs/kvpress-cache-layer-cl-vllm-*.json"))
     doc = json.loads(reports[-1].read_text())
     assert doc["engine"] == "vllm"
     assert doc["filler"]["allocated_tokens"] > 0
-    assert doc["verify"] is not None
+    assert doc["achieved"] in ("squeezed", "partial")
 
 
 def test_run_cache_layer_host_requires_tier(workdir, dataset, sglang_server):
@@ -352,7 +310,7 @@ def test_pd_router_cache_layer_host_estimated(workdir, dataset):
         config = _experiment(workdir / "e.toml", dataset, router.endpoint,
                              "cl-pd-host")
         proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                    "--cache-layer", "host", "--cache-verify",
+                    "--cache-layer", "host",
                     "--filler-chunk", "32")
         assert proc.returncode == 0, proc.stdout + proc.stderr
         reports = sorted(workdir.glob(
@@ -364,9 +322,7 @@ def test_pd_router_cache_layer_host_estimated(workdir, dataset):
         assert doc["plan"]["target_tokens"] == 128
         assert doc["filler"]["allocated_tokens"] >= 128
         assert 0 not in doc["filler"]["rows_used"]
-        assert doc["verify"]["tier_counts"].get("host") == 1
-        assert doc["verify"]["samples"][0]["device"] == 0
-        assert doc["verify"]["samples"][0]["host"] == 32
+        assert doc["achieved"] == "squeezed"
         assert any("idle, exclusive" in w for w in doc["warnings"])
     finally:
         router.stop()
@@ -379,7 +335,7 @@ def test_pd_router_cache_layer_storage_drop(workdir, dataset):
         config = _experiment(workdir / "e.toml", dataset, router.endpoint,
                              "cl-pd-store")
         proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                    "--cache-layer", "storage", "--cache-verify",
+                    "--cache-layer", "storage",
                     "--dataset-offset", "5")
         assert proc.returncode == 0, proc.stdout + proc.stderr
         reports = sorted(workdir.glob(
@@ -387,9 +343,7 @@ def test_pd_router_cache_layer_storage_drop(workdir, dataset):
         doc = json.loads(reports[-1].read_text())
         assert doc["method"] == "drop_cache"
         assert doc["drop_cache"]["ok"] is True  # routed via the router
-        assert doc["verify"]["samples"][0]["device"] == 0
-        assert doc["verify"]["samples"][0]["host"] == 0
-        assert doc["verify"]["samples"][0]["storage"] == 32
+        assert doc["achieved"] == "dropped"
     finally:
         router.stop()
         worker.stop()
