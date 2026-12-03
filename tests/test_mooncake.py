@@ -340,6 +340,21 @@ def test_import_hint_for_cuda_build_without_driver(monkeypatch):
     assert "non-cuda" in str(exc.value)
 
 
+def test_import_hint_plain_missing_wheel(monkeypatch):
+    import builtins
+    real_import = builtins.__import__
+
+    def boom(name, *a, **k):
+        if name == "mooncake.store":
+            raise ImportError("No module named 'mooncake'")
+        return real_import(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", boom)
+    with pytest.raises(SystemExit) as exc:
+        mc.import_store_class()
+    message = str(exc.value)
+    assert "non-cuda>=0.3.14" in message and "No module named" in message
+
+
 def test_make_store_surfaces_setup_failure(monkeypatch):
     store = FakeStore()
     store.setup_rc = 7

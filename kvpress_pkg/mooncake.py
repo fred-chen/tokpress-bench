@@ -364,15 +364,15 @@ def import_store_class():
                 "  (same import name `mooncake.store`; install exactly one "
                 "of the two variants)" % exc)
         raise BenchError(
-            "the mooncake python client is not importable here: %s\n"
-            "  install the dependency:  pip install "
-            "'mooncake-transfer-engine-non-cuda>=0.3.14'\n"
-            "  note: PyPI publishes manylinux wheels only (cp310-cp314, "
-            "x86_64/aarch64).\n"
-            "        macOS: run bench from a Linux host (purge needs no "
-            "wheel).\n"
-            "        Python 3.9: recreate the venv with python3.10+ "
-            "(current: %s)." % sys.version.split()[0])
+            ("the mooncake python client is not importable here: %s\n"
+             "  install the dependency:  pip install "
+             "'mooncake-transfer-engine-non-cuda>=0.3.14'\n"
+             "  note: PyPI publishes manylinux wheels only (cp310-cp314, "
+             "x86_64/aarch64).\n"
+             "        macOS: run bench from a Linux host (purge needs no "
+             "wheel).\n"
+             "        Python 3.9: recreate the venv with python3.10+ "
+             "(current: %s).") % (exc, sys.version.split()[0]))
     return MooncakeDistributedStore
 
 
@@ -496,10 +496,13 @@ def select_store(targets: MooncakeTargets, cfg: BenchConfig,
     if any(phase in BATCH_PHASES for phase in cfg.phases):
         raise BenchError(
             "--phases %s use the wheel's batch API (put_batch/get_batch/"
-            "batch_is_exist); the store REST service has no batch routes. "
-            "Run bench where the mooncake wheel is importable "
+            "batch_is_exist); the store REST service has no batch routes."
+            "%s  Run bench where the mooncake wheel is importable "
             "(--transport native), or drop the batch phases."
-            % ",".join(ph for ph in cfg.phases if ph in BATCH_PHASES))
+            % (",".join(normalize_phase(ph) for ph in cfg.phases
+                        if normalize_phase(ph) in BATCH_PHASES),
+               ("\n  native attempt: %s\n" % native_err.splitlines()[0]
+                if native_err else "\n")))
     if cfg.value_bytes > REST_MAX_VALUE_BYTES:
         raise BenchError(
             "REST transport: --value-size exceeds the store service's "
