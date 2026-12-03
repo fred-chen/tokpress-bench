@@ -312,8 +312,10 @@ def import_store_class():
             "  install the dependency:  pip install 'mooncake-transfer-engine>=0.3.14'\n"
             "  note: PyPI publishes manylinux wheels only (cp310-cp314, "
             "x86_64/aarch64).\n"
-            "        on macOS run bench from a Linux host; purge needs no "
-            "wheel (admin HTTP)." % exc)
+            "        macOS: run bench from a Linux host (purge needs no "
+            "wheel).\n"
+            "        Python 3.9: recreate the venv with python3.10+ "
+            "(current: %s)." % sys.version.split()[0])
     return MooncakeDistributedStore
 
 

@@ -15,11 +15,13 @@ sentencepiece>=0.1.99
 
 # Only `kvpress mooncake bench` needs this: the native store client (import
 # name `mooncake.store`).  PyPI ships manylinux wheels only (cp310-cp314,
-# x86_64/aarch64), so it is marked Linux-only; without the wheel
+# x86_64/aarch64), so it is marked Linux + Python>=3.10 (on Python 3.9 the
+# marker skips it; rebuild the venv with python3.10+ to get bench);
+# without the wheel
 # `kvpress mooncake bench` automatically falls back to the cluster's store
 # REST service (pure HTTP), and `mooncake purge` (admin-plane HTTP) works
 # anywhere.  Not needed by detect/run/analyze/control.
-mooncake-transfer-engine>=0.3.14; sys_platform == "linux"
+mooncake-transfer-engine>=0.3.14; sys_platform == "linux" and python_version >= "3.10"
 
 # Tests (mock engine + kvpress end-to-end)
 pytest>=7.0
