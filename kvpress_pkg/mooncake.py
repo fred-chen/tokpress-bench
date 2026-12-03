@@ -318,7 +318,8 @@ def import_store_class():
                 "of the two variants)" % exc)
         raise BenchError(
             "the mooncake python client is not importable here: %s\n"
-            "  install the dependency:  pip install 'mooncake-transfer-engine>=0.3.14'\n"
+            "  install the dependency:  pip install "
+            "'mooncake-transfer-engine-non-cuda>=0.3.14'\n"
             "  note: PyPI publishes manylinux wheels only (cp310-cp314, "
             "x86_64/aarch64).\n"
             "        macOS: run bench from a Linux host (purge needs no "
