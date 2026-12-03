@@ -414,14 +414,16 @@ native offload 到 CPU 为止，没有 storage 层，直接拒绝。
   在位率（miss 通常是驱逐竞态，不算失败）；全程零写入零删除，不碰别人的数据。适合
   「L3 已热、只想看读路径性能」的场景。
 - `purge` 纯管理面 HTTP，任何平台可用（不需要 wheel，也不需要 REST 服务）。
-- **stderr 噪声说明**：wheel 客户端偶发
-  `W... Batch <id> is still busy; cleanup has been deferred`——传输引擎的
-  batch 句柄回收竞态（调用已返回、完成回调尚在收尾），后台线程每 100ms
-  自动补收，无数据影响、无泄漏、不影响报告数字；出现频率随并发与批量升高
-  属正常。工具默认设 `GLOG_minloglevel=2` 压制 store 侧 INFO 刷屏，但
-  transfer engine 走独立日志路径，个别 I/W 行仍会露出。bench 客户端会
-  以第二节点身份挂载一个自己的段（默认 1 GB，`--segment-size 0` 变为纯客户端），
-  所以 kvpress 所在机器必须能连通 master rpc 端口（从引擎暴露的配置里解析，非固定）。
+- **stderr 噪声说明**：wheel 的 C++ 客户端在部分路径上**无条件打 INFO**（如每次 SSD
+  offload 取回一行 `Time taken for batch_get_into_offload_object_internal`，
+  real_client.cpp:9003），且该库副本不认 `GLOG_minloglevel`（store 副本认）。工具因此
+  在压测期间做 **fd 级 stderr 转发**：全量原始日志存入报告旁的
+  `runs/mooncake-bench-<label>-<stamp>.client.log`，终端只回显 WARNING/ERROR/FATAL 行
+  （`--verbose` 恢复全显）；客户端 teardown 也被收纳进 sidecar。排查异常时先看这个
+  文件，它比终端完整。另有偶发
+  `W... Batch <id> is still busy; cleanup has been deferred`——传输引擎的 batch 句柄
+  回收竞态（调用已返回、完成回调尚在收尾），后台线程每 100ms 自动补收，无数据影响、
+  无泄漏、不影响报告数字；出现频率随并发与批量升高属正常。
 - **管理面只读**：压测的监控全部来自 `GET /metrics` / `/metrics/summary` /
   `/get_segments_detail` 的前后快照 diff（keys、mem/ssd 用量、每秒 Put/Get 速率、
   逐出计数）。整个 mooncake 子命令里唯一的写路由是 purge 的

@@ -322,6 +322,84 @@ class MasterAdmin:
         return body
 
 
+class _GlogTee:
+    """fd-level stderr guardian.  The wheel's C++ logs INFO unconditionally
+    on some paths (e.g. every SSD-offload fetch: real_client.cpp:9003), and
+    that library copy ignores GLOG_minloglevel.  While phases run, stderr
+    is redirected into the report's sidecar client.log; only WARNING/ERROR/
+    FATAL glog lines (or everything with --verbose) are echoed to the real
+    terminal.  Python-level output (stdout) is untouched."""
+    _GLOG = re.compile(r"^([IWEF])\d{4} \d{2}:\d{2}:\d{2}")
+    BANNER = "WARNING: Logging before InitGoogleLogging"
+
+    def __init__(self):
+        self.active = False
+        self._saved = self._reader = self._log = None
+        self._thread = None
+        self._echo_all = False
+
+    def activate(self, path: str, echo_all: bool = False) -> None:
+        try:
+            self._log = open(path, "wb")
+        except OSError:
+            return
+        sys.stderr.flush()
+        self._echo_all = echo_all
+        self._saved = os.dup(2)
+        read_fd, write_fd = os.pipe()
+        os.dup2(write_fd, 2)
+        os.close(write_fd)
+        self._reader = read_fd
+        self.active = True
+        self._thread = threading.Thread(target=self._pump, daemon=True)
+        self._thread.start()
+
+    def _pump(self):
+        buf = b""
+        while True:
+            try:
+                chunk = os.read(self._reader, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            self._log.write(chunk)
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                self._route(line)
+        if buf:
+            self._route(buf)
+        self._log.flush()
+
+    def _route(self, line: bytes):
+        text = line.decode("utf-8", "replace")
+        m = self._GLOG.match(text)
+        echo = self._echo_all or m is None or m.group(1) in "WEF"
+        if m is None and text.startswith(self.BANNER):
+            echo = self._echo_all        # known startup noise
+        if echo:
+            try:
+                os.write(self._saved, line + b"\n")
+            except OSError:
+                pass
+
+    def stop(self):
+        if not self.active:
+            return
+        self.active = False
+        sys.stderr.flush()
+        os.dup2(self._saved, 2)          # closes the pipe's last writer
+        if self._thread:
+            self._thread.join(timeout=2.0)
+        try:
+            os.close(self._reader)
+        except OSError:
+            pass
+        os.close(self._saved)
+        self._log.close()
+
+
 def _is_loopback_host(name: str) -> bool:
     return name in ("localhost", "::1", "0.0.0.0") or name.startswith("127.")
 
@@ -1332,6 +1410,9 @@ def render_bench_markdown(doc: Dict[str, Any]) -> str:
     lines.append("files:")
     lines.append("  %s" % doc.get("report_md"))
     lines.append("  %s" % doc.get("report_json"))
+    if doc.get("client_log"):
+        lines.append("  %s   (wheel client log; terminal shows only "
+                     "W/E echoes)" % doc["client_log"])
     return "\n".join(lines)
 
 
@@ -1375,6 +1456,21 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
               metrics_port: Optional[int] = None,
               as_json: bool = False, verbose: bool = False,
               allow_remote: bool = False) -> int:
+    tee = _GlogTee()
+    try:
+        return _run_bench_inner(endpoint, cfg, api_key, insecure, refresh,
+                                master, metrics_port, as_json, verbose,
+                                allow_remote, tee)
+    finally:
+        tee.stop()
+
+
+def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
+                     insecure: bool, refresh: bool,
+                     master: Optional[str],
+                     metrics_port: Optional[int],
+                     as_json: bool, verbose: bool, allow_remote: bool,
+                     tee: "_GlogTee") -> int:
     _quiet_glog()          # before the wheel's client initializes glog
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
     detection, targets = resolve_targets(endpoint, api_key=api_key,
@@ -1406,6 +1502,13 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
 
     endpoint_host = urlparse(endpoint).hostname or ""
     cfg.local_buffer_bytes = local_buffer_bytes(cfg)
+    client_log = os.path.join(
+        "runs", "mooncake-bench-%s-%s.client.log" % (cfg.label, stamp))
+    try:
+        os.makedirs("runs", exist_ok=True)
+    except OSError:
+        pass
+    tee.activate(client_log, echo_all=verbose)
     store, transport = select_store(targets, cfg, endpoint_host, verbose)
     runner = BenchRunner(store, targets, cfg, stamp)
     phases = [normalize_phase(x) for x in cfg.phases]
@@ -1628,12 +1731,17 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
 
     runs = "runs"
     os.makedirs(runs, exist_ok=True)
+    try:                       # teardown logs land in the sidecar too
+        store.close()          # type: ignore[attr-defined]
+    except Exception:           # noqa: BLE001
+        pass
     json_path = os.path.join(
         runs, "mooncake-bench-%s-%s.json" % (cfg.label, stamp))
     md_path = os.path.join(runs, "mooncake-bench-%s-%s.md"
                            % (cfg.label, stamp))
     doc["report_json"] = json_path
     doc["report_md"] = md_path
+    doc["client_log"] = client_log
     with open(json_path, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
     md = render_bench_markdown(doc)

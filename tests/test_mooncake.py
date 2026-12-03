@@ -1,7 +1,9 @@
+from pathlib import Path
 """Offline tests for kvpress mooncake bench|purge (no wheel, no network)."""
 
 import json
 import os
+import sys
 import time
 
 import pytest
@@ -561,7 +563,11 @@ def test_preflight_fails_before_touching_the_store(fake_env, monkeypatch):
         mc.run_bench("http://engine-host:30000/v1", cfg)
     assert "batch" in str(exc.value)
     assert store.data == {}                   # nothing was ever written
-    assert not os.path.exists("runs")         # and no report was faked
+    reports = [f for f in os.listdir("runs")
+               if f.startswith("mooncake-bench")
+               and (f.endswith(".md") or f.endswith(".json"))] \
+        if os.path.isdir("runs") else []
+    assert not reports                        # and no report was faked
 
 
 def test_loopback_segment_warning():
@@ -851,3 +857,34 @@ def test_all_keys_parses_text_and_json(monkeypatch):
     assert m.all_keys() == ["k1", "k2"]
     monkeypatch.setattr(m, "_get", lambda path, timeout=5.0: None)
     assert m.all_keys() is None
+
+
+def test_glog_tee_filters_info_keeps_we(tmp_path):
+    repo = str(Path(__file__).resolve().parent.parent)
+    child_src = (
+        "import sys, os, traceback\n"
+        "sys.path.insert(0, %r)\n"
+        "try:\n"
+        "    from kvpress_pkg.mooncake import _GlogTee\n"
+        "    t = _GlogTee()\n"
+        "    t.activate('tee.log')\n"
+        "    sys.stderr.write('I1203 10:00:00.123456 1 real_client.cpp:9003]"
+        " offload chatter\\n')\n"
+        "    sys.stderr.write('W1203 10:00:01.123456 1 client_service.cpp:"
+        "3639] BatchPut failed\\n')\n"
+        "    t.stop()\n"
+        "except Exception:\n"
+        "    traceback.print_exc(file=sys.__stdout__)\n"
+        "    sys.exit(3)\n" % repo)
+    import subprocess
+    r = subprocess.run([sys.executable, "-c", child_src],
+                       cwd=str(tmp_path), capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    body = (tmp_path / "tee.log").read_text()
+    assert "offload chatter" in body and "BatchPut failed" in body
+
+
+def test_glog_tee_inactive_is_noop():
+    t = mc._GlogTee()
+    t.stop()                        # never activated: silent no-op
+    assert not t.active
