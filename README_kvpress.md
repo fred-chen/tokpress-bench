@@ -408,7 +408,13 @@ native offload 到 CPU 为止，没有 storage 层，直接拒绝。
   100MB——服务侧 aiohttp 限制），报告会标注所用通道。REST 对象值走 JSON 文本，
   bench 因此使用 ASCII 值缓冲（native 同用，不影响校验）。两通道都不可达时
   exit 2，错误信息会列出探测过的候选与起服务的命令。
-- `purge` 纯管理面 HTTP，任何平台可用（不需要 wheel，也不需要 REST 服务）。bench 客户端会
+- `purge` 纯管理面 HTTP，任何平台可用（不需要 wheel，也不需要 REST 服务）。
+- **stderr 噪声说明**：wheel 客户端偶发
+  `W... Batch <id> is still busy; cleanup has been deferred`——传输引擎的
+  batch 句柄回收竞态（调用已返回、完成回调尚在收尾），后台线程每 100ms
+  自动补收，无数据影响、无泄漏、不影响报告数字；出现频率随并发与批量升高
+  属正常。工具默认设 `GLOG_minloglevel=2` 压制 store 侧 INFO 刷屏，但
+  transfer engine 走独立日志路径，个别 I/W 行仍会露出。bench 客户端会
   以第二节点身份挂载一个自己的段（默认 1 GB，`--segment-size 0` 变为纯客户端），
   所以 kvpress 所在机器必须能连通 master rpc 端口（从引擎暴露的配置里解析，非固定）。
 - **管理面只读**：压测的监控全部来自 `GET /metrics` / `/metrics/summary` /
