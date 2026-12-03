@@ -397,6 +397,11 @@ native offload 到 CPU 为止，没有 storage 层，直接拒绝。
   mooncake 本身。确要从别的机器跑（如段均以可路由地址注册、或有意测跨机带宽）用
   `--allow-remote` 显式越过。`mooncake purge` 同此前提（虽然它只走管理面 HTTP，
   远程也能执行——统一前提避免误操作扩散到错误的集群）。
+- **读分层统计（DRAM vs SSD offload）**：读阶段报告附 `Read tier split` 表——offload
+  命中数与取回耗时直接归因自 wheel 客户端自己的 fetch 日志行（每次 offload 读恰好一行、
+  同步打印于调用内，经 fd 级捕获按阶段汇总，零额外 RPC），`DRAM = reads - offload`。
+  注意 fetch ms 只是客户端内的恢复段而非整个 get；阶段边界归因以毫秒级计，基本精确；
+  REST 通道无此信号（表自动缺席）。
 - **数据面双通道，自动降级**（`--transport auto|native|rest`）：
 
   | 通道 | 条件 | 说明 |

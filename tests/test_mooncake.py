@@ -888,3 +888,50 @@ def test_glog_tee_inactive_is_noop():
     t = mc._GlogTee()
     t.stop()                        # never activated: silent no-op
     assert not t.active
+
+
+# ------------------------------------------------------ read tier split --
+def test_offload_tally_parses_fetch_lines():
+    t = mc._OffloadTally()
+    t.begin("get")
+    t.feed("I1203 14:22:44.621469 2511749 real_client.cpp:9649] Time taken "
+           "for batch_get_into_offload_object_internal: 2ms, with "
+           "target_rpc_service_addr: localhost:37975, key size: 1, "
+           "batch_id: 3041, gc ttl: 5000ms.")
+    t.feed("I1203 ... Time taken for batch_get_into_offload_object_internal: "
+           "1ms, ... key size: 32, ...")
+    t.feed("unrelated line")
+    assert t.snapshot("get") == (33, 3)
+    assert t.total_lines == 2
+
+
+def test_tier_split_appears_in_report(fake_env):
+    store, _ = fake_env
+
+    off = FakeStore()
+
+    def get(k):          # ~30% of hits "restore from the SSD tier"
+        d = off.data.get(k)
+        if d and (k[-1] in "012"):
+            os.write(2, ("I1203 14:22:44.621469 1 real_client.cpp:9003] "
+                         "Time taken for batch_get_into_offload_object_"
+                         "internal: 1ms, target: localhost:37975, key "
+                         "size: 1, batch_id: 1, gc ttl: 5000ms.\n").encode())
+        return d
+    off.get = get
+    import kvpress_pkg.mooncake as _m
+    orig = _m.import_store_class
+    _m.import_store_class = lambda: (lambda *a, **k: off)
+    try:
+        cfg = mc.BenchConfig(objects=10, value_bytes=64, concurrency=1,
+                             phases=("put", "get"), label="tier")
+        assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+    finally:
+        _m.import_store_class = orig
+    doc = json.load(open(os.path.join("runs", [
+        f for f in os.listdir("runs") if f.endswith(".json")][0])))
+    getp = doc["phases"][1]
+    assert getp["offload_items"] >= 1
+    md = open(os.path.join("runs", [
+        f for f in os.listdir("runs") if f.endswith(".md")][0])).read()
+    assert "Read tier split" in md and "SSD offload" in md

@@ -322,6 +322,43 @@ class MasterAdmin:
         return body
 
 
+class _OffloadTally:
+    """Per-phase SSD-offload read attribution.  The wheel client logs one
+    real_client.cpp line INSIDE every offload fetch (before the get call
+    returns), carrying elapsed ms and key count.  Those lines pass through
+    _GlogTee; summing them per phase splits read stats into DRAM-tier vs
+    SSD-offload-tier without any extra RPCs."""
+    PATTERN = re.compile(
+        r"Time taken for batch_get_into_offload_object_internal:\s*(\d+)ms"
+        r".*?key size:\s*(\d+)")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._phase = None
+        self._buckets = {}            # phase -> [items, fetch_ms]
+        self.total_lines = 0
+
+    def begin(self, phase):
+        with self._lock:
+            self._phase = phase
+            self._buckets.setdefault(phase, [0, 0])
+
+    def feed(self, text):
+        m = self.PATTERN.search(text)
+        if not m:
+            return
+        with self._lock:
+            self.total_lines += 1
+            bucket = self._buckets.setdefault(
+                self._phase or "?", [0, 0])
+            bucket[0] += int(m.group(2))          # key size (items)
+            bucket[1] += int(m.group(1))          # fetch ms
+
+    def snapshot(self, phase):
+        with self._lock:
+            return tuple(self._buckets.get(phase, (0, 0)))
+
+
 class _GlogTee:
     """fd-level stderr guardian.  The wheel's C++ logs INFO unconditionally
     on some paths (e.g. every SSD-offload fetch: real_client.cpp:9003), and
@@ -337,6 +374,7 @@ class _GlogTee:
         self._saved = self._reader = self._log = None
         self._thread = None
         self._echo_all = False
+        self.on_line = None                       # _OffloadTally.feed
 
     def activate(self, path: str, echo_all: bool = False) -> None:
         try:
@@ -374,6 +412,11 @@ class _GlogTee:
 
     def _route(self, line: bytes):
         text = line.decode("utf-8", "replace")
+        if self.on_line is not None:
+            try:
+                self.on_line(text)
+            except Exception:                     # noqa: BLE001
+                pass
         m = self._GLOG.match(text)
         echo = self._echo_all or m is None or m.group(1) in "WEF"
         if m is None and text.startswith(self.BANNER):
@@ -773,6 +816,8 @@ class PhaseResult:
     external: bool = False
     found: int = 0
     misses: int = 0
+    offload_items: Optional[int] = None
+    offload_fetch_ms: int = 0
 
     def to_json(self) -> Dict[str, Any]:
         return {"phase": self.phase, "ops": self.ok + self.fail,
@@ -781,6 +826,8 @@ class PhaseResult:
                 "duration_s": round(self.duration_s, 4),
                 "errors": self.errors[:5], "latency_ms": latency_stats(
                     self.latencies_ms),
+                "offload_items": self.offload_items,
+                "offload_fetch_ms": self.offload_fetch_ms or None,
                 "external": self.external or None,
                 "found": self.found if self.external else None,
                 "misses": self.misses if self.external else None,
@@ -1383,6 +1430,29 @@ def render_bench_markdown(doc: Dict[str, Any]) -> str:
                             batch_rows))
         lines.append("")
 
+    tier = [ph for ph in doc.get("phases", [])
+            if ph.get("offload_items") is not None and ph.get("ok")]
+    if tier:
+        lines.append("#### Read tier split")
+        lines.append("(offload hits counted from the wheel client's own "
+                     "fetch log lines; DRAM = reads - offload; the fetch "
+                     "ms is the in-client restore leg, not the full get)")
+        tier_rows = []
+        for ph in tier:
+            reads = ph["found"] if ph.get("external") else ph["ok"]
+            off = ph["offload_items"]
+            label = ph["phase"] + ("(bs=%d)" % ph["batch_size"]
+                                   if ph.get("batch_size") else "")
+            tier_rows.append([
+                label, reads, max(reads - off, 0), off,
+                "%.1f%%" % (100.0 * off / reads) if reads else "-",
+                round(ph.get("offload_fetch_ms", 0) / off, 3)
+                if off else None])
+        lines.append(_table(("phase", "reads", "DRAM", "SSD offload",
+                             "offload share", "avg offload fetch ms"),
+                            tier_rows))
+        lines.append("")
+
     integrity = doc.get("integrity") or {}
     if integrity:
         lines.append("#### Integrity")
@@ -1509,6 +1579,8 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
     except OSError:
         pass
     tee.activate(client_log, echo_all=verbose)
+    tally = _OffloadTally()
+    tee.on_line = tally.feed
     store, transport = select_store(targets, cfg, endpoint_host, verbose)
     runner = BenchRunner(store, targets, cfg, stamp)
     phases = [normalize_phase(x) for x in cfg.phases]
@@ -1568,6 +1640,8 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
             if not timed else "%.0fs x %s threads" % (cfg.seconds,
                                                       cfg.concurrency)),
              verbose)
+        if transport == "native":
+            tally.begin(phase)
         timed_keys: List[str] = []
         if timed:
             res, timed_keys = runner.timed_phase(phase)
@@ -1588,6 +1662,18 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
                                               external=ext)
             else:
                 res = runner._run_phase(phase, plans[phase], external=ext)
+        if transport == "native" and BATCH_PHASES.get(phase, phase) == "get":
+            # the wheel logs each offload fetch synchronously inside the
+            # get call; a brief settle covers pump-thread delivery lag
+            prev = -1
+            settle = time.time() + 0.25
+            while time.time() < settle:
+                cur = tally.total_lines
+                if cur == prev:
+                    break
+                prev = cur
+                time.sleep(0.02)
+            res.offload_items, res.offload_fetch_ms = tally.snapshot(phase)
         if phase in ("get", "get_batch"):
             if res.external:
                 res.verified, res.mismatch = res.found, res.ok - res.found
