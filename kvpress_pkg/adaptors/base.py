@@ -256,6 +256,10 @@ class Adaptor:
         """Engine-reported capacity/usage used to plan a squeeze."""
         return None
 
+    def write_policy(self, probe: Dict[str, Any]) -> Optional[str]:
+        """Engine-level cache write policy, for engines that expose one."""
+        return None
+
     def squeeze_plan(self, state: SqueezeState, warm_tokens: int,
                      chunk_tokens: int = 64000) -> Optional[SqueezePlan]:
         """New tokens to allocate so the warm tokens leave the device tier.

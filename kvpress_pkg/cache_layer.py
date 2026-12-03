@@ -10,8 +10,15 @@ implements the placement itself:
                 device token and then the warm set itself, so the warm KV
                 lands in the host tier.  The fillers are ordinary tokpress
                 requests, counted by what the server confirms it allocated.
-* ``storage`` – no fillers needed: ``drop_cache`` invalidates the device and
-                host tiers, so the KV survives only in the L3 storage backend.
+* ``storage`` – placement follows the engine's write policy
+                (``hicache_write_policy`` from ``/server_info``).  Under
+                ``write_through``/``write_through_selective`` the backup is
+                already in flight when the warm rows finish, so ``drop_cache``
+                alone (device+host invalidated, L3 untouched) places them.
+                Under ``write_back`` nothing leaves the device tier until an
+                eviction happens -- and the write-back ack chains the L3
+                backup then -- so kvpress squeezes like ``host`` first, waits
+                for the backups, and only then drops device+host.
 
 ``device`` (the default) leaves the run untouched.
 """
@@ -128,6 +135,8 @@ def _filler_rows(row_count: int, offset: int, num_requests: int,
 
 
 SETTLE_BACKUP_S = float(os.environ.get("KVPRESS_SETTLE_BACKUP_S", "4"))
+DROP_RETRY_S = float(os.environ.get("KVPRESS_DROP_RETRY_S", "5"))
+DROP_MAX_ATTEMPTS = int(os.environ.get("KVPRESS_DROP_MAX_ATTEMPTS", "3"))
 SETTLE_VERIFY_S = float(os.environ.get("KVPRESS_SETTLE_VERIFY_S", "3"))
 VERIFY_MAX_ATTEMPTS = 3
 
@@ -180,6 +189,7 @@ def apply_cache_layer(experiment: Dict[str, Any], detection: Any,
                  "prompt_tokens": int(dataset.get("prompt_tokens") or 0),
                  "device_tokens_est": warm_tokens},
         "method": None, "plan": None, "filler": None, "drop_cache": None,
+        "write_policy": None,
         "preflush": run_cfg.get("preflush_audit"),
         "preflush_skipped": (run_cfg.get("cache_preflush", True) is False),
         "verify": None, "state_before": None, "state_after": None,
@@ -207,9 +217,18 @@ def apply_cache_layer(experiment: Dict[str, Any], detection: Any,
                       num_requests, warm_tokens, stamp, base_label, warnings,
                       verbose)
     elif layer == "storage":
-        _drop_to_storage(experiment, detection, adaptor, doc, endpoint, tbase,
-                         api_key, insecure, stamp, base_label, warnings,
-                         verbose)
+        policy = adaptor.write_policy(
+            {"server_info": detection.server_info or {}})
+        doc["write_policy"] = policy
+        if policy == "write_back":
+            _squeeze_to_storage(experiment, detection, adaptor, doc,
+                                endpoint, tbase, api_key, insecure, row_count,
+                                row_len, offset, num_requests, warm_tokens,
+                                stamp, base_label, warnings, verbose)
+        else:
+            _drop_to_storage(experiment, detection, adaptor, doc, endpoint,
+                             tbase, api_key, insecure, stamp, base_label,
+                             warnings, verbose)
 
     if not run_cfg.get("cache_verify"):
         warnings.append(
@@ -483,6 +502,76 @@ def _drop_to_storage(experiment, detection, adaptor, doc, endpoint, tbase,
     doc["achieved"] = "dropped"
     warnings.append("device and host tiers were invalidated; the KV of the "
                     "run survives only in the L3 storage backend")
+
+
+def _squeeze_to_storage(experiment, detection, adaptor, doc, endpoint, tbase,
+                        api_key, insecure, row_count, row_len, offset,
+                        num_requests, warm_tokens, stamp, base_label,
+                        warnings, verbose) -> None:
+    """write_back storage placement: squeeze to host, then drop.
+
+    Under ``write_back`` the warm rows have no copy below the device tier
+    until an eviction happens; the eviction write-back ack is what chains
+    the async L3 backup (unified_radix_cache._finish_write_through_ack ->
+    write_backup_storage).  So: run the host squeeze, let the backups land,
+    and only then invalidate device+host.  A drop before the eviction would
+    destroy the only copy -- which is exactly what ``write_through`` mode
+    must NOT do and what the achieved labels (dropped-to-storage /
+    dropped-lost) prove either way.
+    """
+    from .control import run_control
+
+    _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
+                  api_key, insecure, row_count, row_len, offset,
+                  num_requests, warm_tokens, stamp, base_label, warnings,
+                  verbose)
+    doc["method"] = "eviction-fill+drop_cache"
+    achieved = doc.get("achieved")
+    if achieved in (None, "failed"):
+        warnings.append(
+            "write_back: the squeeze did not evict the warm rows, so no "
+            "host write-back (and no L3 backup) happened; drop_cache "
+            "skipped -- dropping now would destroy the only copy")
+        return
+    if achieved == "partial":
+        warnings.append(
+            "write_back: the squeeze was partial; any warm copy still in "
+            "the device tier will be destroyed by drop_cache without ever "
+            "reaching L3 (verify will report dropped-lost)")
+    _log("waiting %.0fs for eviction-triggered L3 backups to land"
+         % SETTLE_BACKUP_S, verbose)
+    time.sleep(SETTLE_BACKUP_S)
+    audit = None
+    attempt = 0
+    for attempt in range(1, DROP_MAX_ATTEMPTS + 1):
+        audit = run_control(endpoint, "drop_cache", api_key=api_key,
+                            insecure=insecure, refresh=False)
+        if audit.get("ok"):
+            break
+        if attempt < DROP_MAX_ATTEMPTS:
+            # the flush gate refuses while ongoing_backup > 0; give the
+            # still-writing L3 backups a moment and retry.
+            _log("drop_cache refused (attempt %d/%d): %s; retrying in %.0fs"
+                 % (attempt, DROP_MAX_ATTEMPTS, audit.get("error"),
+                    DROP_RETRY_S), verbose)
+            time.sleep(DROP_RETRY_S)
+    doc["drop_cache"] = {
+        "ok": bool(audit.get("ok")),
+        "route": audit.get("route"),
+        "audit_path": audit.get("audit_path"),
+        "error": audit.get("error"),
+        "attempts": attempt,
+    }
+    if not audit.get("ok"):
+        doc["achieved"] = "failed"
+        warnings.append("drop_cache failed after %d attempts: %s"
+                        % (attempt, audit.get("error")))
+        return
+    doc["achieved"] = "dropped"
+    warnings.append("write_back: the warm KV was evicted to host (the "
+                    "write-back ack chained the L3 backup), then device and "
+                    "host tiers were invalidated; the run survives only in "
+                    "the L3 storage backend")
 
 
 def _confirm_warm(experiment, detection, adaptor, endpoint, api_key,

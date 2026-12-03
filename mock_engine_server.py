@@ -78,12 +78,12 @@ class Tier:
                     break
         return best
 
-    def insert(self, ids: Tuple[int, ...]) -> Optional[Tuple[int, ...]]:
+    def insert(self, ids: Tuple[int, ...]) -> List[Tuple[int, ...]]:
         if self.capacity <= 0:
-            return ids
+            return [ids]
         if ids in self.items:
             self.items.move_to_end(ids)
-            return None
+            return []
         self.items[ids] = len(ids)
         self.used += len(ids)
         evicted = []
@@ -91,7 +91,7 @@ class Tier:
             old, size = self.items.popitem(last=False)
             self.used -= size
             evicted.append(old)
-        return evicted[0] if evicted else None
+        return evicted
 
     def clear(self) -> None:
         self.items.clear()
@@ -100,10 +100,12 @@ class Tier:
 
 class Cache:
     def __init__(self, device_cap: int, host_cap: int, storage_cap: int,
-                 device_ms: float, host_ms: float, storage_ms: float) -> None:
+                 device_ms: float, host_ms: float, storage_ms: float,
+                 write_policy: str = "write_through") -> None:
         self.device = Tier("device", device_cap, device_ms / 1000.0)
         self.host = Tier("host", host_cap, host_ms / 1000.0)
         self.storage = Tier("storage", storage_cap, storage_ms / 1000.0)
+        self.write_policy = write_policy
         self.lock = threading.Lock()
 
     def lookup(self, ids: Sequence[int]) -> Tuple[int, Optional[str]]:
@@ -124,10 +126,22 @@ class Cache:
             return best_n, best_tier
 
     def insert_chain(self, ids: Tuple[int, ...]) -> None:
-        # HiCache write_through emulation: a finished prompt is backed up to
-        # every lower tier immediately; each tier keeps its own LRU.  Device
-        # eviction therefore leaves the host (and storage) copies in place.
         with self.lock:
+            if self.write_policy == "write_back":
+                # write_back emulation: a finished prompt lives only in the
+                # device tier.  The write-back to host happens at eviction,
+                # and its ack chains the async L3 backup (sglang
+                # _finish_write_through_ack -> write_backup_storage), so every
+                # device eviction copies the entry to host AND storage.
+                for ev in self.device.insert(ids):
+                    for hv in self.host.insert(ev):
+                        self.storage.insert(hv)
+                    self.storage.insert(ev)
+                return
+            # write_through emulation: a finished prompt is backed up to
+            # every lower tier immediately; each tier keeps its own LRU.
+            # Device eviction therefore leaves the host (and storage) copies
+            # in place.
             self.device.insert(ids)
             self.host.insert(ids)
             self.storage.insert(ids)
@@ -319,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
                 "enable_hierarchical_cache": True,
                 "hicache_size": 1,
                 "hicache_ratio": 1.0,
-                "hicache_write_policy": "write_through",
+                "hicache_write_policy": CACHE.write_policy,
                 "hicache_storage_backend": "MockMooncake",
                 "enable_metrics": not CFG.get("no_metrics", False),
                 "enable_cache_report": not CFG.get("no_cache_report", False),
@@ -628,6 +642,9 @@ def main() -> None:
     ap.add_argument("--device-capacity", type=int, default=200000)
     ap.add_argument("--host-capacity", type=int, default=1000000)
     ap.add_argument("--storage-capacity", type=int, default=5000000)
+    ap.add_argument("--write-policy", choices=("write_through", "write_back"),
+                    default="write_through",
+                    help="emulated HiCache device->host write policy")
     ap.add_argument("--skip-tokenizer", action="store_true",
                     help="do not load a tokenizer (token-id prompts only)")
     ap.add_argument("--verbose", action="store_true")
@@ -673,7 +690,8 @@ def main() -> None:
         "prompt_offset": args.prompt_offset,
     })
     CACHE = Cache(args.device_capacity, args.host_capacity, args.storage_capacity,
-                  args.device_ms, args.host_ms, args.storage_ms)
+                  args.device_ms, args.host_ms, args.storage_ms,
+                  write_policy=args.write_policy)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
     print("mock server: http://%s:%d  engine=%s model=%s tokenizer=%s"

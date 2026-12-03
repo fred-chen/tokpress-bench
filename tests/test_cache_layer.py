@@ -243,10 +243,57 @@ def test_run_cache_layer_storage_uses_drop_cache(workdir, dataset,
     reports = sorted(workdir.glob("runs/kvpress-cache-layer-cl-store-*.json"))
     doc = json.loads(reports[-1].read_text())
     assert doc["method"] == "drop_cache"
+    assert doc["write_policy"] == "write_through"
+    assert doc["filler"] is None
     assert doc["drop_cache"]["ok"] is True
     assert doc["verify"]["samples"][0]["device"] == 0
     assert doc["verify"]["samples"][0]["host"] == 0
     assert doc["verify"]["samples"][0]["storage"] == 32
+
+
+def test_sglang_write_policy_probe():
+    from kvpress_pkg.adaptors.sglang import SGLangAdaptor
+    from kvpress_pkg.adaptors.vllm import VLLMAdaptor
+
+    assert SGLangAdaptor().write_policy(
+        {"server_info": {"hicache_write_policy": "write_back"}}) == "write_back"
+    assert SGLangAdaptor().write_policy({"server_info": {}}) is None
+    assert SGLangAdaptor().write_policy({}) is None
+    assert VLLMAdaptor().write_policy(
+        {"server_info": {"hicache_write_policy": "write_back"}}) is None
+
+
+def test_run_cache_layer_storage_write_back_squeezes(workdir, dataset):
+    # write_back: warm rows have no L3 copy until an eviction write-back
+    # ack chains the backup, so storage placement must squeeze first and
+    # only then drop device+host.
+    server = MockEngine("sglang", ["--device-capacity", "128",
+                                   "--host-capacity", "1000",
+                                   "--write-policy", "write_back"])
+    try:
+        config = _experiment(workdir / "wb.toml", dataset, server.endpoint,
+                             "cl-wb")
+        proc = _run(workdir, "run", "--config", str(config), "--refresh",
+                    "--cache-layer", "storage", "--cache-verify",
+                    "--dataset-offset", "5")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        reports = sorted(
+            workdir.glob("runs/kvpress-cache-layer-cl-wb-*.json"))
+        doc = json.loads(reports[-1].read_text())
+        assert doc["write_policy"] == "write_back"
+        assert doc["method"] == "eviction-fill+drop_cache"
+        assert doc["plan"] is not None and doc["plan"]["target_tokens"] > 0
+        assert doc["filler"]["requests"] >= 1
+        assert doc["filler"]["allocated_tokens"] > 0
+        assert doc["drop_cache"]["ok"] is True
+        assert doc["achieved"] == "dropped-to-storage"  # verify 复核后的终判
+        assert "#### Cache layer: storage" in proc.stdout
+        assert "dropped-to-storage" in proc.stdout
+        sample = doc["verify"]["samples"][0]
+        assert sample["device"] == 0 and sample["host"] == 0
+        assert sample["storage"] == 32
+    finally:
+        server.stop()
 
 
 def test_run_cache_layer_host_vllm(workdir, dataset, small_vllm):

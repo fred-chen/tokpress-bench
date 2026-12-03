@@ -205,6 +205,11 @@ class SGLangAdaptor(Adaptor):
             block_size=int(info.get("page_size") or 1),
         )
 
+    def write_policy(self, probe: Dict[str, Any]) -> Optional[str]:
+        info = probe.get("server_info") or {}
+        value = info.get("hicache_write_policy")
+        return str(value) if value else None
+
     def squeeze_plan(self, state: SqueezeState, warm_tokens: int,
                      chunk_tokens: int = 64000) -> Optional[SqueezePlan]:
         if state.free is None or state.evictable is None:

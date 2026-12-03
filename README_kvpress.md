@@ -219,6 +219,19 @@ server_info = true
   **读即搬运**，自证成功的同一时刻就毁掉了下一次运行要测的状态。落点的真正
   验证 = 紧接着用同一 prompt 再跑一次（见下），那一发既是证据也是收益本身。
 
+`--cache-layer storage` 的放置方式跟随推理引擎的写策略（探测自
+`/server_info` 的 `hicache_write_policy`，记录在 placement 报告的
+`write_policy` 字段）：
+
+- **write_through / write_through_selective**：warm 完成即回写 host 并异步
+  备份 L3，等 settle 后 `drop_cache` 作废 device+host 即可（不用挤）。
+- **write_back**：数据在逐出前只存在于 HBM；逐出的回写 ack 才触发异步 L3
+  备份。warm 后直接 drop 会丢掉唯一副本，所以 kvpress 自动改走组合路径：
+  先按 `--cache-layer host` 的方式挤（filler 触发逐出回写）→ 等 L3 备份落定
+  → 再 `drop_cache`（`ongoing_backup` 未清零时 flush 门会拒绝，最多重试 3
+  次）。挤不干净（`partial`）时残留在 device 的 warm 副本会被 drop 销毁，
+  回放报告以 `dropped-lost` 标警，不会静默假测。
+
 ### 两步评估某层的收益（推荐用法）
 
 ```bash
