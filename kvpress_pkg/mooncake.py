@@ -433,8 +433,21 @@ def import_store_class():
     return MooncakeDistributedStore
 
 
+def local_buffer_bytes(cfg: BenchConfig) -> int:
+    """put_batch/get_batch stage EVERY value of EVERY in-flight batch in
+    the client's registered local_buffer pool (real_client.cpp allocates
+    per item), so the factory 16MB fits single ops but shatters on
+    batch_size x value_bytes x concurrency.  Size it to the workload."""
+    need = cfg.value_bytes * max(1, cfg.batch_size) * max(1, cfg.concurrency)
+    floor = 16 * 1024 * 1024
+    if need <= floor:
+        return floor
+    return min(4 * 1024 ** 3, int(need * 1.25))
+
+
 def make_store(targets: MooncakeTargets, segment_bytes: int,
-               verbose: bool = False) -> Any:
+               verbose: bool = False,
+               local_buffer: Optional[int] = None) -> Any:
     """Connect one native client, mirroring SGLang's setup() call shape."""
     store_cls = import_store_class()
     store = store_cls()
@@ -442,11 +455,13 @@ def make_store(targets: MooncakeTargets, segment_bytes: int,
                 or os.environ.get("MOONCAKE_LOCAL_HOSTNAME")
                 or socket.gethostname() or "localhost")
     args = (hostname, targets.metadata_server, segment_bytes,
-            16 * 1024 * 1024, targets.protocol, "", targets.master_rpc,
-            None)
-    _log("connecting mooncake client %s -> %s (protocol %s, segment %s)"
+            local_buffer or 16 * 1024 * 1024, targets.protocol, "",
+            targets.master_rpc, None)
+    _log("connecting mooncake client %s -> %s (protocol %s, segment %s, "
+         "local buffer %s)"
          % (hostname, targets.master_rpc, targets.protocol,
-            format_bytes(segment_bytes)), verbose)
+            format_bytes(segment_bytes),
+            format_bytes(local_buffer or 16 * 1024 * 1024)), verbose)
     ret = store.setup(*args)
     if ret:
         raise BenchError("mooncake setup failed (rc=%s); check reachability "
@@ -544,7 +559,10 @@ def select_store(targets: MooncakeTargets, cfg: BenchConfig,
     native_err = None
     if want in ("auto", "native"):
         try:
-            store = make_store(targets, cfg.segment_bytes, verbose)
+            store = make_store(targets, cfg.segment_bytes, verbose,
+                               local_buffer=getattr(cfg,
+                                                    "local_buffer_bytes",
+                                                    None))
             return store, "native"
         except BenchError as exc:
             native_err = str(exc)
@@ -633,6 +651,7 @@ class BenchConfig:
     rest_url: Optional[str] = None
     rest_port: int = 8080
     batch_size: int = 32
+    local_buffer_bytes: int = 16 * 1024 * 1024   # sized by run_bench
 
 
 @dataclass
@@ -767,9 +786,9 @@ class BenchRunner:
                             len(got) == len(group)
                         if good:
                             for k, v in zip(group, got):
-                                if v is None:
+                                if v is None or len(v) == 0:
                                     good = False
-                                    errs.append("missing: %s" % k)
+                                    errs.append("missing/empty: %s" % k)
                                     break
                                 if hashlib.sha256(
                                         v if isinstance(v, bytes)
@@ -1194,6 +1213,7 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
     node_check(targets, "bench", allow_remote)
     admin = MasterAdmin(targets.master_metrics)
     warnings: List[str] = []
+    same_node = _host_is_local(targets.master_rpc.rpartition(":")[0])
     if not admin.alive():
         raise BenchError(
             "master admin API not reachable at http://%s "
@@ -1204,14 +1224,17 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
         warnings.append("master health: %s" % json.dumps(health)[:200])
 
     before = snapshot(admin)
-    _log("before snapshot: %s keys" % before["summary"].get("keys"), verbose)
-    warn = _loopback_segment_warning(before.get("segments_detail"),
-                                     endpoint_hint=urlparse(endpoint).hostname
-                                     or "")
-    if warn:
-        warnings.append(warn)
+    b_keys_before = before["summary"].get("keys")
+    _log("before snapshot: %s keys" % b_keys_before, verbose)
+    if same_node is not True:      # loopback names are fine on the node
+        warn = _loopback_segment_warning(
+            before.get("segments_detail"),
+            endpoint_hint=urlparse(endpoint).hostname or "")
+        if warn:
+            warnings.append(warn)
 
     endpoint_host = urlparse(endpoint).hostname or ""
+    cfg.local_buffer_bytes = local_buffer_bytes(cfg)
     store, transport = select_store(targets, cfg, endpoint_host, verbose)
     runner = BenchRunner(store, targets, cfg, stamp)
     phases = [normalize_phase(x) for x in cfg.phases]
@@ -1267,7 +1290,10 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
     if written and not cfg.keep_keys:
         for key in written:
             try:
-                if store.remove(key) == 0:
+                # remove()'s return spelling differs across wheel builds
+                # (0 = success code vs 1 = removed count); existence after
+                # the call is the ground truth either way.
+                if store.remove(key) == 0 or store.is_exist(key) == 0:
                     removed += 1
                 else:
                     cleanup_fail += 1
@@ -1278,6 +1304,15 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
                         "(prefix kvpress-bench/%s/%s)"
                         % (len(written), cfg.label, stamp))
 
+    if written and not cfg.keep_keys:
+        # master counters trail removals briefly; let them settle so the
+        # delta table reports reality, not a race
+        settle = time.time() + 5.0
+        while time.time() < settle:
+            keys_now = admin.summary().get("keys")
+            if keys_now is None or keys_now <= (b_keys_before or 0):
+                break
+            time.sleep(0.5)
     after = snapshot(admin)
     _log("after snapshot: %s keys" % after["summary"].get("keys"), verbose)
     b_sum = before["summary"]
@@ -1314,6 +1349,8 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
         "ssd paths": ", ".join(targets.ssd_paths) or "-",
         "version": admin.version() or "-",
         "bench client segment": format_bytes(cfg.segment_bytes),
+        "bench client buffer": format_bytes(
+            getattr(cfg, "local_buffer_bytes", 16 * 1024 * 1024)),
     }
     integrity: Dict[str, Any] = {}
     for res in results:

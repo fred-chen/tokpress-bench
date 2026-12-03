@@ -569,18 +569,51 @@ def test_loopback_segment_warning():
         endpoint_hint="pro") is None
 
 
-def test_bench_surfaces_loopback_warning(fake_env, monkeypatch, capsys):
+def test_bench_surfaces_loopback_warning_only_when_remote(
+        fake_env, monkeypatch, capsys):
     admin = fake_env[1]
-    admin_segments = REAL_SEGMENTS
     monkeypatch.setattr(
         mc, "snapshot",
         lambda a: {"taken_at": "", "summary": a.summary(),
-                   "health": a.health(), "segments_detail": admin_segments,
+                   "health": a.health(), "segments_detail": REAL_SEGMENTS,
                    "metrics_text": "# fake"})
     cfg = mc.BenchConfig(objects=4, value_bytes=64, concurrency=1,
                          phases=("put",), label="lb")
+    # same node (fixture pins _host_is_local True): warning suppressed
     mc.run_bench("http://engine-host:30000/v1", cfg)
+    assert "loopback names" not in capsys.readouterr().out
+    # remote + override: warning back
+    monkeypatch.setattr(mc, "_host_is_local", lambda host: False)
+    mc.run_bench("http://engine-host:30000/v1", cfg, allow_remote=True)
     assert "loopback names" in capsys.readouterr().out
+
+
+def test_local_buffer_sizes_to_batch_workload():
+    one = mc.BenchConfig(value_bytes=1024 * 1024, batch_size=4,
+                         concurrency=1)
+    assert mc.local_buffer_bytes(one) == 16 * 1024 * 1024   # floor
+    big = mc.BenchConfig(value_bytes=1024 * 1024, batch_size=32,
+                         concurrency=4)
+    assert mc.local_buffer_bytes(big) == int(128 * 1024 ** 2 * 1.25)
+
+
+def test_cleanup_confirms_removal_despite_oddball_rc(fake_env):
+    store, _ = fake_env
+    class RmReturnsOne(FakeStore):
+        def remove(self, key):
+            self.data.pop(key, None)
+            return 1                     # some builds: 1 = items removed
+    alt = RmReturnsOne()
+    import kvpress_pkg.mooncake as _m
+    _m.import_store_class_backup = _m.import_store_class
+    _m.import_store_class = lambda: (lambda *a, **k: alt)
+    try:
+        cfg = mc.BenchConfig(objects=8, value_bytes=64, concurrency=1,
+                             phases=("put",), label="rc1")
+        assert mc.run_bench("http://engine-host:30000/v1", cfg) == 0
+        assert alt.data == {}            # existence check confirmed them
+    finally:
+        _m.import_store_class = _m.import_store_class_backup
 
 
 def test_phase_aliases_accepted(fake_env, capsys):
