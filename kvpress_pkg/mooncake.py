@@ -99,12 +99,12 @@ def format_bytes(n: Optional[float]) -> str:
 # target resolution
 # --------------------------------------------------------------------------
 def resolve_targets(endpoint: str, api_key: str = "", insecure: bool = False,
-                    refresh: bool = False, master: Optional[str] = None,
+                    master: Optional[str] = None,
                     metrics_port: Optional[int] = None,
                     timeout: float = 5.0) -> Tuple[Detection, MooncakeTargets]:
     """detect -> adaptor parses -> explicit flags win -> defaults last."""
     detection = detect(endpoint, api_key=api_key, insecure=insecure,
-                       refresh=refresh, timeout=timeout)
+                       timeout=timeout)
     probe = {"server_info": detection.server_info,
              "metrics": detection.metrics,
              "version": detection.version,
@@ -1542,14 +1542,14 @@ def _log(msg: str, verbose: bool) -> None:
 
 
 def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
-              insecure: bool = False, refresh: bool = False,
+              insecure: bool = False,
               master: Optional[str] = None,
               metrics_port: Optional[int] = None,
               as_json: bool = False, verbose: bool = False,
               allow_remote: bool = False) -> int:
     tee = _GlogTee()
     try:
-        return _run_bench_inner(endpoint, cfg, api_key, insecure, refresh,
+        return _run_bench_inner(endpoint, cfg, api_key, insecure,
                                 master, metrics_port, as_json, verbose,
                                 allow_remote, tee)
     finally:
@@ -1557,7 +1557,7 @@ def run_bench(endpoint: str, cfg: BenchConfig, api_key: str = "",
 
 
 def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
-                     insecure: bool, refresh: bool,
+                     insecure: bool,
                      master: Optional[str],
                      metrics_port: Optional[int],
                      as_json: bool, verbose: bool, allow_remote: bool,
@@ -1565,7 +1565,7 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
     _quiet_glog()          # before the wheel's client initializes glog
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
     detection, targets = resolve_targets(endpoint, api_key=api_key,
-                                         insecure=insecure, refresh=refresh,
+                                         insecure=insecure,
                                          master=master,
                                          metrics_port=metrics_port)
     node_check(targets, "bench", allow_remote)
@@ -1861,14 +1861,14 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
 
 def run_purge(endpoint: str, yes: bool, dry_run: bool = False,
               tenant_id: Optional[str] = None, api_key: str = "",
-              insecure: bool = False, refresh: bool = False,
+              insecure: bool = False,
               master: Optional[str] = None,
               metrics_port: Optional[int] = None, timeout: float = 60.0,
               as_json: bool = False, verbose: bool = False,
               allow_remote: bool = False) -> int:
     _quiet_glog()          # purge touches no store, but keep stderr clean
     detection, targets = resolve_targets(endpoint, api_key=api_key,
-                                         insecure=insecure, refresh=refresh,
+                                         insecure=insecure,
                                          master=master,
                                          metrics_port=metrics_port)
     node_check(targets, "purge", allow_remote)

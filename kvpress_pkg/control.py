@@ -31,7 +31,7 @@ ACTION_HELP = {
 
 
 def run_control(endpoint: str, action: str, api_key: str = "",
-                insecure: bool = False, refresh: bool = False,
+                insecure: bool = False,
                 dry_run: bool = False, include_storage: bool = False,
                 timeout: float = 30.0) -> Dict[str, Any]:
     if action not in SUPPORTED_ACTIONS:
@@ -40,8 +40,7 @@ def run_control(endpoint: str, action: str, api_key: str = "",
     if include_storage and action != "drop_cache":
         raise SystemExit("--include-storage only applies to drop_cache")
 
-    detection = detect(endpoint, api_key=api_key, insecure=insecure,
-                       refresh=refresh)
+    detection = detect(endpoint, api_key=api_key, insecure=insecure)
     adaptor = adaptor_for(detection.engine)
     route = adaptor.control_routes().get(action)
     if route is None:

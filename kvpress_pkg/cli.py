@@ -53,8 +53,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("detect", help="identify the engine and capabilities")
     _add_endpoint_args(p)
-    p.add_argument("--refresh", action="store_true",
-                   help="ignore the 30-minute detection cache")
     p.add_argument("--json", action="store_true",
                    help="print the detection document as JSON")
     p.add_argument("--timeout", type=float, default=5.0,
@@ -70,8 +68,6 @@ def build_parser() -> argparse.ArgumentParser:
                         "keys are on the command line")
     p.add_argument("--dry-run", action="store_true",
                    help="detect and print the tokspress command; send nothing")
-    p.add_argument("--refresh", action="store_true",
-                   help="force a fresh engine probe")
     p.add_argument("--verbose", action="store_true",
                    help="show detection/telemetry progress on stderr")
 
@@ -138,8 +134,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("paths", nargs="+", help="tokpress result JSON file(s)")
     p.add_argument("--engine", choices=("sglang", "vllm"), default=None,
                    help="skip detection and analyse offline with this adaptor")
-    p.add_argument("--refresh", action="store_true",
-                   help="force a fresh engine probe when detecting")
     p.add_argument("--label", default="analyze",
                    help="label for the analysis output file")
 
@@ -199,8 +193,6 @@ def build_parser() -> argparse.ArgumentParser:
     mb.add_argument("--segment-size", default="1gb", metavar="SIZE",
                     help="segment the bench client mounts (default 1gb; "
                          "0 = pure client, no mounted segment)")
-    mb.add_argument("--refresh", action="store_true",
-                    help="force a fresh engine probe")
     mb.add_argument("--master", default=None, metavar="HOST[:PORT]",
                     help="override the parsed master rpc address")
     mb.add_argument("--metrics-port", type=int, default=None,
@@ -226,8 +218,6 @@ def build_parser() -> argparse.ArgumentParser:
                     help="restrict removal to one tenant (default: all)")
     mp.add_argument("--timeout", type=float, default=60.0,
                     help="seconds to wait for the key count to reach 0")
-    mp.add_argument("--refresh", action="store_true",
-                    help="force a fresh engine probe")
     mp.add_argument("--master", default=None, metavar="HOST[:PORT]",
                     help="override the parsed master rpc address")
     mp.add_argument("--metrics-port", type=int, default=None,
@@ -274,8 +264,6 @@ def build_parser() -> argparse.ArgumentParser:
                    help="drop_cache only: also clear an attached L3 storage "
                         "backend (SGLang HiCache); backend-wide, so use with "
                         "care on shared storage")
-    p.add_argument("--refresh", action="store_true",
-                   help="force a fresh engine probe")
     p.add_argument("--json", action="store_true",
                    help="print the audit document as JSON")
     return parser
@@ -283,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def detect_main(args: argparse.Namespace) -> int:
     detection = detect(args.endpoint, api_key=args.api_key,
-                       insecure=args.insecure, refresh=args.refresh,
+                       insecure=args.insecure,
                        timeout=args.timeout)
     if args.json:
         print(json.dumps(detection.to_json(), ensure_ascii=False, indent=2))
@@ -352,7 +340,7 @@ def run_main(args: argparse.Namespace) -> int:
                   else empty_experiment())
     _apply_overrides(experiment, args)
     validate_experiment(experiment, args.config or "--cli")
-    run_experiment(experiment, dry_run=args.dry_run, refresh=args.refresh,
+    run_experiment(experiment, dry_run=args.dry_run,
                    verbose=args.verbose)
     return 0
 
@@ -360,13 +348,13 @@ def run_main(args: argparse.Namespace) -> int:
 def analyze_main(args: argparse.Namespace) -> int:
     for path in args.paths:
         analyze_result(path, engine_override=args.engine,
-                       refresh=args.refresh, label=args.label)
+                       label=args.label)
     return 0
 
 
 def control_main(args: argparse.Namespace) -> int:
     audit = run_control(args.endpoint, args.action, api_key=args.api_key,
-                        insecure=args.insecure, refresh=args.refresh,
+                        insecure=args.insecure,
                         dry_run=args.dry_run,
                         include_storage=args.include_storage)
     if args.json:
@@ -424,7 +412,7 @@ def mooncake_bench_main(args: argparse.Namespace) -> int:
         batch_size=args.batch_size,
     )
     return run_bench(args.endpoint, cfg, api_key=args.api_key,
-                     insecure=args.insecure, refresh=args.refresh,
+                     insecure=args.insecure,
                      master=args.master, metrics_port=args.metrics_port,
                      as_json=args.json, verbose=args.verbose,
                      allow_remote=args.allow_remote)
@@ -434,7 +422,7 @@ def mooncake_purge_main(args: argparse.Namespace) -> int:
     from .mooncake import run_purge
     return run_purge(args.endpoint, yes=args.yes, dry_run=args.dry_run,
                      tenant_id=args.tenant_id, api_key=args.api_key,
-                     insecure=args.insecure, refresh=args.refresh,
+                     insecure=args.insecure,
                      master=args.master, metrics_port=args.metrics_port,
                      timeout=args.timeout, as_json=args.json,
                      verbose=args.verbose,

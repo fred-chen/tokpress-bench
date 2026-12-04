@@ -43,11 +43,15 @@ def test_detect_unknown_engine_refuses():
         probe_endpoint("http://127.0.0.1:%d" % port, timeout=0.5)
 
 
-def test_detection_cache_reuses_result(sglang_server):
-    first = detect(sglang_server.endpoint, refresh=True)
+def test_detection_never_caches(sglang_server, tmp_path, monkeypatch):
+    """Detection results are not cached any more (2026-12-04): every call
+    re-probes, and no runs/detect-*.json is written."""
+    monkeypatch.chdir(tmp_path)          # the old capture dir was ./runs
+    first = detect(sglang_server.endpoint)
     second = detect(sglang_server.endpoint)
     assert second.engine == first.engine
-    assert any("detection cache" in line for line in second.evidence)
+    assert not any("detection cache" in line for line in second.evidence)
+    assert not (tmp_path / "runs").exists() or         list((tmp_path / "runs").glob("detect-*.json")) == []
 
 
 class TestLoadProbe:

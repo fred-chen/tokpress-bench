@@ -37,8 +37,8 @@ storage` 三层命中；vLLM（本版本实测 0.31.0）只在响应里可能给
 | 两者同时成立（常见于混合后端网关） | 直接报错，拒绝猜测 | — |
 | 都不成立 | 报错并列出证据链 | — |
 
-结果按 `endpoint + api_key 指纹` 缓存 30 分钟（`runs/detect-*.json`），
-`--refresh` 强制重探。
+每次命令都实时探测（GET /v1/models、/server_info、/metrics），
+不使用任何检测缓存——引擎重启、换启动参数后下一条命令立即反映新状态。
 
 ```bash
 ./kvpress detect --endpoint http://192.0.2.10:19000

@@ -45,8 +45,8 @@ device 222ms（再 +94ms）——边际收益递减。
    `prompt_tokens_details.cached_tokens`，device-hit 轮会被判成 `miss`
    并触发归属门禁。ai4090:30000 于 2026-12-04 14:01 实测已带该 flag
    （device/hot 归属 `sglext.cached_tokens_details` 验证通过）。
-   注意 detect 有 30 分钟缓存：服务端中途重启换配置，跑前
-   `./kvpress detect --endpoint … --refresh` 刷一下。
+   kvpress 现在每条命令都实时探测引擎（检测缓存已移除，2026-12-04），
+   中途重启/换配置立即生效，无需 refresh 参数。
 2. **drop_cache 不能与进行中的请求并发**：引擎在忙时对 `/flush_cache`
    返回 HTTP 400 "Flush cache failed"。e2e 脚本是集群上唯一写入者时
    不要并发跑两个 e2e / bench；撞上就等前一个跑完。

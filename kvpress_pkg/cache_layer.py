@@ -465,7 +465,7 @@ def _drop_to_storage(experiment, detection, adaptor, doc, endpoint, tbase,
     _log("waiting %.0fs for HiCache storage backup" % SETTLE_BACKUP_S, verbose)
     time.sleep(SETTLE_BACKUP_S)
     audit = run_control(endpoint, "drop_cache", api_key=api_key,
-                        insecure=insecure, refresh=False)
+                        insecure=insecure)
     doc["drop_cache"] = {
         "ok": bool(audit.get("ok")),
         "route": audit.get("route"),
@@ -521,7 +521,7 @@ def _squeeze_to_storage(experiment, detection, adaptor, doc, endpoint, tbase,
     attempt = 0
     for attempt in range(1, DROP_MAX_ATTEMPTS + 1):
         audit = run_control(endpoint, "drop_cache", api_key=api_key,
-                            insecure=insecure, refresh=False)
+                            insecure=insecure)
         if audit.get("ok"):
             break
         if attempt < DROP_MAX_ATTEMPTS:

@@ -22,7 +22,6 @@ from .adaptors import adaptor_for
 from .adaptors.base import Adaptor, Capabilities
 
 DETECT_SCHEMA = "kvpress.detection/1"
-CACHE_TTL_S = 30 * 60
 PROBE_TIMEOUT_S = 5.0
 KNOWN_PREFIXES = ("sglang:", "vllm:", "trt_llm:", "tgi_", "llamacpp:")
 
@@ -82,55 +81,6 @@ def normalize_endpoint(endpoint: str) -> str:
     if not endpoint.startswith(("http://", "https://")):
         endpoint = "http://" + endpoint
     return endpoint.rstrip("/")
-
-
-def _cache_key(endpoint: str, api_key: str) -> str:
-    host = urlparse(endpoint).netloc.replace(":", "-")
-    digest = hashlib.sha256((endpoint + "\0" + api_key).encode()).hexdigest()
-    return "%s-%s" % (host, digest[:8])
-
-
-def cache_path(endpoint: str, api_key: str) -> Path:
-    return Path("runs") / ("detect-%s.json" % _cache_key(endpoint, api_key))
-
-
-def load_cached(endpoint: str, api_key: str,
-                ttl_s: int = CACHE_TTL_S) -> Optional[Detection]:
-    path = cache_path(endpoint, api_key)
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        probed = float(data.get("probed_epoch", 0))
-    except Exception:
-        return None
-    if time.time() - probed > ttl_s:
-        return None
-    detection = Detection(endpoint=data["endpoint"],
-                          engine=data["engine"],
-                          confidence=data["confidence"],
-                          evidence=data.get("evidence", []),
-                          version=data.get("version"),
-                          models=data.get("models", []),
-                          owned_by=data.get("owned_by", []),
-                          metric_prefixes=data.get("metric_prefixes", []),
-                          server_info=data.get("server_info", {}),
-                          metrics=data.get("metrics", {}),
-                          capabilities=data.get("capabilities", {}),
-                          probed_at=data.get("probed_at", ""),
-                          request_api=data.get("request_api", "completions"),
-                          metrics_base=data.get("metrics_base"),
-                          pd_disaggregated=bool(data.get("pd_disaggregated")))
-    return detection
-
-
-def store_cached(detection: Detection, api_key: str) -> None:
-    path = cache_path(detection.endpoint, api_key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = detection.to_json()
-    data["probed_epoch"] = time.time()
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8")
 
 
 def _get_json(client: httpx.Client, url: str) -> Any:
@@ -354,17 +304,10 @@ def has_vllm(probe_view: Dict[str, Any]) -> bool:
 
 
 def detect(endpoint: str, api_key: str = "", insecure: bool = False,
-           refresh: bool = False, timeout: float = PROBE_TIMEOUT_S,
-           use_cache: bool = True) -> Detection:
-    base = normalize_endpoint(endpoint)
-    if use_cache and not refresh:
-        cached = load_cached(base, api_key)
-        if cached is not None:
-            cached.evidence = list(cached.evidence) + [
-                "(served from the detection cache; pass --refresh to re-probe)"]
-            return cached
-    detection = probe_endpoint(base, api_key=api_key, insecure=insecure,
-                               timeout=timeout)
-    if use_cache:
-        store_cached(detection, api_key)
-    return detection
+           timeout: float = PROBE_TIMEOUT_S) -> Detection:
+    """Identify the engine behind an endpoint.  Always a fresh probe:
+    detection results are never cached, so a restarted or reconfigured
+    engine is reflected immediately (a 30-minute cache once poisoned an
+    e2e ladder with a stale enable_cache_report verdict)."""
+    return probe_endpoint(normalize_endpoint(endpoint), api_key=api_key,
+                          insecure=insecure, timeout=timeout)

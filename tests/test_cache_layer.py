@@ -115,7 +115,7 @@ def test_vllm_cache_layers_and_plan():
 def test_run_device_layer_is_noop(workdir, dataset, sglang_server):
     config = _experiment(workdir / "e.toml", dataset, sglang_server.endpoint,
                          "cl-device")
-    proc = _run(workdir, "run", "--config", str(config), "--refresh")
+    proc = _run(workdir, "run", "--config", str(config))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Cache layer" not in proc.stdout
     files = sorted(workdir.glob("runs/kvpress-cl-device-*.analysis.json"))
@@ -126,8 +126,7 @@ def test_run_device_layer_is_noop(workdir, dataset, sglang_server):
 def test_run_cache_layer_host_end_to_end(workdir, dataset, small_sglang):
     config = _experiment(workdir / "e.toml", dataset, small_sglang.endpoint,
                          "cl-host")
-    proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                "--cache-layer", "host", "--filler-chunk", "32")
+    proc = _run(workdir, "run", "--config", str(config), "--cache-layer", "host", "--filler-chunk", "32")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "#### Cache layer: host" in proc.stdout
     assert "eviction-fill" in proc.stdout
@@ -156,8 +155,7 @@ def test_cache_layer_defaults_leave_state(workdir, dataset, small_sglang):
     # KV in the requested tier for the follow-up same-prompt run to measure
     config = _experiment(workdir / "e.toml", dataset, small_sglang.endpoint,
                          "cl-def")
-    proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                "--cache-layer", "host", "--filler-chunk", "32",
+    proc = _run(workdir, "run", "--config", str(config), "--cache-layer", "host", "--filler-chunk", "32",
                 "--dataset-offset", "2")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     reports = sorted(workdir.glob("runs/kvpress-cache-layer-cl-def-*.json"))
@@ -169,8 +167,7 @@ def test_cache_layer_defaults_leave_state(workdir, dataset, small_sglang):
 def test_cache_layer_no_preflush_skips(workdir, dataset, small_sglang):
     config = _experiment(workdir / "e.toml", dataset, small_sglang.endpoint,
                          "cl-nopre")
-    proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                "--cache-layer", "host", "--no-cache-preflush",
+    proc = _run(workdir, "run", "--config", str(config), "--cache-layer", "host", "--no-cache-preflush",
                 "--filler-chunk", "32", "--dataset-offset", "2")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     reports = sorted(workdir.glob("runs/kvpress-cache-layer-cl-nopre-*.json"))
@@ -188,8 +185,7 @@ def test_cache_layer_host_budget_gate_refuses(workdir, dataset):
     try:
         config = _experiment(workdir / "e.toml", dataset, srv.endpoint,
                              "cl-tight")
-        proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                    "--cache-layer", "host", "--filler-chunk", "32")
+        proc = _run(workdir, "run", "--config", str(config), "--cache-layer", "host", "--filler-chunk", "32")
         assert proc.returncode != 0
         assert "cannot absorb the squeeze" in (proc.stdout + proc.stderr)
     finally:
@@ -202,8 +198,7 @@ def test_run_cache_layer_storage_uses_drop_cache(workdir, dataset,
                          "cl-store")
     # a fresh warm row is backed up to storage by write_through; drop_cache
     # then removes device+host so only L3 survives.
-    proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                "--cache-layer", "storage",
+    proc = _run(workdir, "run", "--config", str(config), "--cache-layer", "storage",
                 "--dataset-offset", "5")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "#### Cache layer: storage" in proc.stdout
@@ -239,8 +234,7 @@ def test_run_cache_layer_storage_write_back_squeezes(workdir, dataset):
     try:
         config = _experiment(workdir / "wb.toml", dataset, server.endpoint,
                              "cl-wb")
-        proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                    "--cache-layer", "storage",
+        proc = _run(workdir, "run", "--config", str(config), "--cache-layer", "storage",
                     "--dataset-offset", "5")
         assert proc.returncode == 0, proc.stdout + proc.stderr
         reports = sorted(
@@ -262,8 +256,7 @@ def test_run_cache_layer_storage_write_back_squeezes(workdir, dataset):
 def test_run_cache_layer_host_vllm(workdir, dataset, small_vllm):
     config = _experiment(workdir / "e.toml", dataset, small_vllm.endpoint,
                          "cl-vllm")
-    proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                "--cache-layer", "host", "--filler-chunk",
+    proc = _run(workdir, "run", "--config", str(config), "--cache-layer", "host", "--filler-chunk",
                 "32")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     reports = sorted(workdir.glob("runs/kvpress-cache-layer-cl-vllm-*.json"))
@@ -279,8 +272,7 @@ def test_run_cache_layer_host_requires_tier(workdir, dataset, sglang_server):
     # offloading off; instead assert the guard message exists via capability.
     config = _experiment(workdir / "e.toml", dataset, sglang_server.endpoint,
                          "cl-guard")
-    proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                "--cache-layer", "storage")
+    proc = _run(workdir, "run", "--config", str(config), "--cache-layer", "storage")
     # sglang_server mock advertises a storage backend, so storage is allowed
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
@@ -298,8 +290,7 @@ def test_pd_router_uses_generate_transport(workdir, dataset):
     try:
         config = _experiment(workdir / "e.toml", dataset, router.endpoint,
                              "cl-pd-dry")
-        proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                    "--dry-run")
+        proc = _run(workdir, "run", "--config", str(config), "--dry-run")
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert "--api generate" in proc.stdout  # completions rejects ids
         assert "PD prefill/decode" in proc.stdout
@@ -314,8 +305,7 @@ def test_pd_router_cache_layer_host_estimated(workdir, dataset):
     try:
         config = _experiment(workdir / "e.toml", dataset, router.endpoint,
                              "cl-pd-host")
-        proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                    "--cache-layer", "host",
+        proc = _run(workdir, "run", "--config", str(config), "--cache-layer", "host",
                     "--filler-chunk", "32")
         assert proc.returncode == 0, proc.stdout + proc.stderr
         reports = sorted(workdir.glob(
@@ -339,8 +329,7 @@ def test_pd_router_cache_layer_storage_drop(workdir, dataset):
     try:
         config = _experiment(workdir / "e.toml", dataset, router.endpoint,
                              "cl-pd-store")
-        proc = _run(workdir, "run", "--config", str(config), "--refresh",
-                    "--cache-layer", "storage",
+        proc = _run(workdir, "run", "--config", str(config), "--cache-layer", "storage",
                     "--dataset-offset", "5")
         assert proc.returncode == 0, proc.stdout + proc.stderr
         reports = sorted(workdir.glob(
@@ -360,7 +349,7 @@ def test_non_pd_router_is_supported(workdir, dataset):
     try:
         config = _experiment(workdir / "e.toml", dataset, router.endpoint,
                              "cl-pd-plain")
-        proc = _run(workdir, "run", "--config", str(config), "--refresh")
+        proc = _run(workdir, "run", "--config", str(config))
         assert proc.returncode == 0, proc.stdout + proc.stderr
         files = sorted(workdir.glob(
             "runs/kvpress-cl-pd-plain-*.analysis.json"))

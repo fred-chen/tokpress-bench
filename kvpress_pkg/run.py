@@ -159,7 +159,6 @@ def _existing(label: str) -> set:
 
 
 def run_experiment(experiment: Dict[str, Any], dry_run: bool = False,
-                   refresh: bool = False,
                    verbose: bool = False) -> Dict[str, Any]:
     run_cfg = experiment["run"]
     target = experiment["target"]
@@ -169,8 +168,7 @@ def run_experiment(experiment: Dict[str, Any], dry_run: bool = False,
     insecure = bool(target.get("insecure", False))
 
     log = _log if verbose else (lambda message: None)
-    detection = detect(endpoint, api_key=api_key, insecure=insecure,
-                       refresh=refresh)
+    detection = detect(endpoint, api_key=api_key, insecure=insecure)
     engine = resolve_engine(detection.engine)
     adaptor = adaptor_for(engine)
     detection.capabilities = adaptor.capabilities({
@@ -221,8 +219,7 @@ def run_experiment(experiment: Dict[str, Any], dry_run: bool = False,
                                 .get("control") or []):
                 from .control import run_control
                 audit = run_control(detection.endpoint, "drop_cache",
-                                    api_key=api_key, insecure=insecure,
-                                    refresh=False)
+                                    api_key=api_key, insecure=insecure)
                 run_cfg["preflush_audit"] = {
                     "ok": bool(audit.get("ok")),
                     "route": audit.get("route"),
@@ -355,7 +352,6 @@ def run_experiment(experiment: Dict[str, Any], dry_run: bool = False,
 
 
 def analyze_result(path: str, engine_override: Optional[str] = None,
-                   refresh: bool = False,
                    label: Optional[str] = None) -> Dict[str, Any]:
     """Re-analyse a stored tokspress result without re-running requests."""
     result_path = Path(path)
@@ -369,7 +365,7 @@ def analyze_result(path: str, engine_override: Optional[str] = None,
             raise SystemExit("%s has no run.endpoint; pass --engine "
                              "sglang|vllm to analyse offline" % result_path)
         try:
-            detection = detect(endpoint, refresh=refresh)
+            detection = detect(endpoint)
             engine = resolve_engine(detection.engine)
         except DetectionError as exc:
             raise SystemExit("%s\n(Pass --engine sglang|vllm to analyse this "

@@ -136,11 +136,8 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
                 step["args"] = step["args"] + list(args.passthrough)
             if args.verbose:
                 step["args"] = step["args"] + ["--verbose"]
-    # The detect cache (30 min) must not straddle a server restart that
-    # changed the flags we gate on (e.g. enable-cache-report): refresh once
-    # up front, every later step then reuses the fresh cached document.
-    if steps and steps[0]["kind"] == "control":
-        steps[0]["args"] = steps[0]["args"] + ["--refresh"]
+    # (kvpress detects fresh on every command since 2026-12-04; no
+    # --refresh dance needed for a restarted/reconfigured engine)
     return steps
 
 
