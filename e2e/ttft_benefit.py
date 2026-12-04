@@ -135,10 +135,21 @@ def latest_analysis(label: str, since: float) -> Optional[Path]:
 
 def measure_step(step: Dict[str, Any], args) -> Dict[str, Any]:
     argv = [str(KVPRESS)] + step["args"]
-    log("$ " + " ".join(os.path.basename(a) if a == str(KVPRESS) else a
+    log("$ " + " ".join("./kvpress" if a == str(KVPRESS) else a
                         for a in argv))
     started = time.time() - 0.001
     proc = subprocess.run(argv, capture_output=True, text=True)
+    if proc.returncode != 0 and step["kind"] == "control" \
+            and "Flush cache failed" in (proc.stdout + proc.stderr):
+        # the engine answers 400 while a request is still in flight; the
+        # previous round usually just finished.  Wait briefly and retry
+        # twice; a persistent refusal means a real concurrent user.
+        for attempt in (1, 2):
+            time.sleep(10 * attempt)
+            log("flush refused; retry %d/2" % attempt)
+            proc = subprocess.run(argv, capture_output=True, text=True)
+            if proc.returncode == 0:
+                break
     if proc.returncode != 0:
         _die("step %s failed (rc=%d)\n%s\n%s"
              % (step.get("label") or "drop_cache", proc.returncode,
