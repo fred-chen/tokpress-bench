@@ -30,9 +30,10 @@
 ./e2e/ttft_benefit.py --config ... -- --decode-tokens 8                  # 透传 run 参数
 ```
 
-报告示例（数字来自 2026-12-03 实测时代，rows 51201）：
-recompute 10.9s → storage 591ms（+94.5%）→ host 320ms（再 +272ms）→
-device 192ms（再 +128ms）——边际收益递减。
+首次正式报告（`runs/e2e-ttft-benefit-20261204-144912.md`，repeats=3，
+51201 tokens，offset 301/313/325，全部归属 ✅）：
+recompute 11061ms → storage 664ms（+94.0%）→ host 316ms（再 +348ms）→
+device 222ms（再 +94ms）——边际收益递减。
 
 注意：host/storage 安置默认 `drop_cache` 预清（`kvpress` 自带），
 整条阶梯约 4~7 个请求轮，跑动期间勿在本集群并发其它负载。
