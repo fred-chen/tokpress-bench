@@ -6,7 +6,7 @@ Built on top of the core tools only: every request round is one
 per cold baseline), exactly the flow documented in the training deck:
 
     recompute  drop_cache -> run (same rows, cold)         tier=miss
-    device hit (the cold round above is also the warm-up)  tier=device
+    device hit  warm round (same rows) -> run right after  tier=device
     host hit   run --cache-layer host  (place)  ->  run    tier=host
     storage hit run --cache-layer storage(place)  ->  run  tier=storage
 
@@ -78,7 +78,7 @@ def load_target(config_path: Path) -> Dict[str, Any]:
 
 
 def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
-    """One repeat = cold-drop, miss (doubles as device warm), device hit,
+    """One repeat = cold-drop, miss (recompute baseline), device warm+hit,
     then place+hit per lower layer.  Order is the KV's natural descent."""
     steps: List[Dict[str, Any]] = []
     for rep in range(1, args.repeats + 1):
@@ -88,11 +88,22 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
         steps.append({"kind": "control", "scenario": "drop", "repeat": rep,
                       "args": ["control", "drop_cache", "--endpoint",
                                args.endpoint]})
-        # miss round: cold => full recompute baseline; also warms device
+        # miss round: cold => full recompute baseline.  Do NOT rely on it to
+        # warm the device tier: right after a restart (low device-pool
+        # pressure) the KV sinks to host/storage faster than the ~1s gap
+        # between two CLI invocations — observed live on 2026-12-04: a
+        # back-to-back miss->device round measured a genuine recompute.
+        # The device hit therefore gets its own warm-up round, fired with
+        # zero wait before the measuring round.
         steps.append({"kind": "run", "scenario": "miss", "repeat": rep,
                       "label": lab("miss"),
                       "args": ["run", "--config", str(args.config),
                                "--label", lab("miss")]})
+        if "device" in args.layers:
+            steps.append({"kind": "run", "scenario": "warm-device",
+                          "repeat": rep, "label": lab("warm-device"),
+                          "args": ["run", "--config", str(args.config),
+                                   "--label", lab("warm-device")]})
         steps.append({"kind": "run", "scenario": "device", "repeat": rep,
                       "label": lab("device"),
                       "args": ["run", "--config", str(args.config),
@@ -273,8 +284,9 @@ def render_markdown(stamp: str, args, agg: Dict[str, Any],
              % (args.config, args.endpoint, args.repeats,
                 ",".join(args.layers)))
     L.append("- 方法：每层 = place 轮（`--cache-layer X` 挤层）→ 同 rows 测量轮"
-             "（无 flag）；miss 轮 = drop_cache 后首发；全部 TTFT 来自服务端"
-             "确认的 measurement 轮。")
+             "（无 flag）；miss 轮 = drop_cache 后首发；device 命中另有紧邻的"
+             "预热轮（重启后 KV 下沉快于 CLI 间隔，miss 轮不能兼任预热）；"
+             "全部 TTFT 来自服务端确认的 measurement 轮。")
     L.append("")
     L.append("| 层 | TTFT mean (ms) | 相对重算收益 (ms) | 相对重算 (%) "
              "| 相对上层增益 (ms) | 归属验证 |")
