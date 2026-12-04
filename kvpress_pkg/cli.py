@@ -193,6 +193,24 @@ def build_parser() -> argparse.ArgumentParser:
     mb.add_argument("--segment-size", default="1gb", metavar="SIZE",
                     help="segment the bench client mounts (default 1gb; "
                          "0 = pure client, no mounted segment)")
+    mb.add_argument("--replica-num", type=int, default=None,
+                    help="DRAM replicas per put (default: mirror the "
+                         "engine's hicache extra-config replica_num)")
+    mb.add_argument("--nof-replica-num", type=int, default=None,
+                    help="NVMe-oF replicas per put (default: mirror the "
+                         "engine's nof_replica_num; setting only this "
+                         "implies --replica-num 0 -- the engine's "
+                         "nof-only placement)")
+    mb.add_argument("--dfs-replica-num", type=int, default=None,
+                    help="DFS replicas per put (default: mirror the "
+                         "engine's dfs_replica_num; setting only this "
+                         "implies --replica-num 0)")
+    mb.add_argument("--protocol", default=None, metavar="tcp|rdma",
+                    help="override the transport protocol parsed from "
+                         "the engine config")
+    mb.add_argument("--rdma-device", default=None, metavar="NAME",
+                    help="override the RDMA device parsed from the "
+                         "engine config (e.g. mlx5_4)")
     mb.add_argument("--master", default=None, metavar="HOST[:PORT]",
                     help="override the parsed master rpc address")
     mb.add_argument("--metrics-port", type=int, default=None,
@@ -410,6 +428,11 @@ def mooncake_bench_main(args: argparse.Namespace) -> int:
         rest_url=args.rest_url,
         rest_port=args.rest_port,
         batch_size=args.batch_size,
+        replica_num=args.replica_num,
+        nof_replica_num=args.nof_replica_num,
+        dfs_replica_num=args.dfs_replica_num,
+        protocol=args.protocol,
+        rdma_device=args.rdma_device,
     )
     return run_bench(args.endpoint, cfg, api_key=args.api_key,
                      insecure=args.insecure,

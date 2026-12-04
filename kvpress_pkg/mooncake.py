@@ -45,8 +45,14 @@ from .report import _table
 PURGE_SCHEMA = "kvpress.mooncake-purge/1"
 BENCH_SCHEMA = "kvpress.mooncake-bench/1"
 
-_SIZE_RE = re.compile(r"^([0-9.]+)\s*([bkmg]?b?)$", re.IGNORECASE)
-_SIZE_MULT = {"b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+_SIZE_RE = re.compile(r"^([0-9.]+)\s*([bkmgtp]?b?)$", re.IGNORECASE)
+# b/k/m/g/t/p cover every unit _BYTES_RE and _SIZE_RE capture.  TB and
+# PB were missing: a TB figure raised KeyError inside parse_summary,
+# which the outer except swallowed -- silently truncating everything
+# after the TB segment (keys/clients/eviction lost on TB-reporting
+# masters such as a100's NVMe-oF and DFS tiers).
+_SIZE_MULT = {"b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3,
+              "t": 1024 ** 4, "p": 1024 ** 5}
 
 
 # batch phases: API name -> underlying single-op name
@@ -216,6 +222,26 @@ def parse_summary(text: str) -> Dict[str, Any]:
                         "%s %s" % parts[0])
                     out["ssd_total_bytes"] = _bytes_from_text(
                         "%s %s" % parts[1])
+            elif name == "NVMe-oF SSD":
+                # nof-tier masters (e.g. a100's 12TB NVMe-oF cluster)
+                # report their real storage here -- the SSD Storage
+                # segment stays 0 and used to be the only one parsed
+                parts = _BYTES_RE.findall(value)
+                if len(parts) >= 2:
+                    out["nof_used_bytes"] = _bytes_from_text(
+                        "%s %s" % parts[0])
+                    out["nof_total_bytes"] = _bytes_from_text(
+                        "%s %s" % parts[1])
+            elif name == "DFS":
+                parts = _BYTES_RE.findall(value)
+                if len(parts) >= 2:
+                    out["dfs_used_bytes"] = _bytes_from_text(
+                        "%s %s" % parts[0])
+                    out["dfs_total_bytes"] = _bytes_from_text(
+                        "%s %s" % parts[1])
+                m = re.search(r"files=(\d+)", value)
+                if m:
+                    out["dfs_files"] = int(m.group(1))
             elif name == "Clients":
                 m = re.match(r"\s*(\d+)", value)
                 if m:
@@ -226,6 +252,38 @@ def parse_summary(text: str) -> Dict[str, Any]:
                     out["eviction_keys"] = int(m.group(1))
     except Exception:            # summary is best-effort, never fatal
         pass
+    return out
+
+
+_TIER_METRIC_RE = re.compile(
+    r"^(master_[a-z_]+|nof_segment_[a-z_]+bytes)"
+    r"(?:\{segment=\"([^\"]*)\"\})?\s+([0-9.eE+-]+)$", re.M)
+
+
+def _parse_tier_metrics(text: str) -> Dict[str, Any]:
+    """Authoritative tier gauges from the master's Prometheus /metrics.
+
+    The /metrics/summary line is best-effort prose; this reads the typed
+    gauges instead: master_allocated_bytes / master_total_capacity_bytes
+    (DRAM), master_nof_allocated_bytes / master_total_nof_capacity_bytes
+    (NVMe-oF), master_dfs_* (DFS), plus a per-segment NVMe-oF breakdown
+    (nof_segment_*_bytes{segment=...}).  Returns {} on anything absent.
+    """
+    out: Dict[str, Any] = {}
+    segments: Dict[str, Dict[str, int]] = {}
+    for m in _TIER_METRIC_RE.finditer(text or ""):
+        name, segment, value = m.group(1), m.group(2), m.group(3)
+        try:
+            num = int(float(value))
+        except ValueError:
+            continue
+        if segment:
+            seg = segments.setdefault(segment, {})
+            seg["allocated" if "allocated" in name else "total"] = num
+        else:
+            out[name] = num
+    if segments:
+        out["nof_segments"] = segments
     return out
 
 
@@ -586,21 +644,118 @@ def local_buffer_bytes(cfg: BenchConfig) -> int:
     return min(4 * 1024 ** 3, int(need * 1.25))
 
 
+def resolve_placement(cfg: "BenchConfig",
+                      targets: Optional[MooncakeTargets]) -> Dict[str, Any]:
+    """Decide put placement: CLI flags win, then the engine's hicache
+    extra-config (replica_num / nof_replica_num), then the wheel default.
+
+    Mirroring the engine is what makes a bench against a nof-only master
+    (global_segment_size=0, replica_num=0, nof_replica_num=1) actually
+    land data on the NVMe-oF tier: with the wheel default (DRAM replica)
+    the master can only hold the bench client's own mounted segment and
+    evicts the rest -- measured 2026-12-04 on a100 (7292/8192 evicted).
+    """
+    extra = dict(getattr(targets, "extra", None) or {})
+    replica, nof = cfg.replica_num, cfg.nof_replica_num
+    dfs = cfg.dfs_replica_num
+    sources: List[str] = []
+    if replica is None and "replica_num" in extra:
+        try:
+            replica = int(extra["replica_num"])
+            sources.append("engine config replica_num")
+        except (TypeError, ValueError):
+            pass
+    if nof is None and "nof_replica_num" in extra:
+        try:
+            nof = int(extra["nof_replica_num"])
+            sources.append("engine config nof_replica_num")
+        except (TypeError, ValueError):
+            pass
+    if dfs is None and "dfs_replica_num" in extra:
+        try:
+            dfs = int(extra["dfs_replica_num"])
+            sources.append("engine config dfs_replica_num")
+        except (TypeError, ValueError):
+            pass
+    if cfg.replica_num is not None:
+        sources.insert(0, "CLI replica_num")
+    if cfg.nof_replica_num is not None:
+        sources.insert(0, "CLI nof_replica_num")
+    if cfg.dfs_replica_num is not None:
+        sources.insert(0, "CLI dfs_replica_num")
+    implied = False
+    if ((nof or 0) > 0 or (dfs or 0) > 0) and replica is None:
+        # backend-tier-only placement mirrors the engine's shape
+        # (replica_num=0); an explicit --replica-num always wins
+        replica = 0
+        implied = True
+        sources.append("implied replica_num=0 (backend-tier only)")
+    if replica is None and nof is None and dfs is None:
+        sources = ["wheel default"]
+    return {"replica_num": replica, "nof_replica_num": nof,
+            "dfs_replica_num": dfs,
+            "source": "; ".join(sources), "implied_zero_mem": implied}
+
+
+def make_replicate_config(replica_num: Optional[int],
+                          nof_replica_num: Optional[int],
+                          dfs_replica_num: Optional[int] = None) -> Any:
+    """Placement config for puts; None when unset (wheel default applies).
+    Raises BenchError when placement is requested but the wheel cannot
+    express it (older wheel without ReplicateConfig fields)."""
+    if replica_num is None and nof_replica_num is None \
+            and dfs_replica_num is None:
+        return None
+    try:
+        from mooncake.store import ReplicateConfig
+    except ImportError as exc:
+        raise BenchError(
+            "placement requested (replica_num=%s nof_replica_num=%s) but "
+            "this wheel exposes no mooncake.store.ReplicateConfig"
+            % (replica_num, nof_replica_num)) from exc
+    config = ReplicateConfig()
+    for name, value in (("replica_num", replica_num),
+                        ("nof_replica_num", nof_replica_num),
+                        ("dfs_replica_num", dfs_replica_num)):
+        if value is None:
+            continue
+        if not hasattr(config, name):
+            raise BenchError(
+                "this wheel's ReplicateConfig lacks %s; placement cannot "
+                "be expressed (need replica_num/nof_replica_num/"
+                "dfs_replica_num support)" % name)
+        setattr(config, name, int(value))
+    return config
+
+
 def make_store(targets: MooncakeTargets, segment_bytes: int,
                verbose: bool = False,
-               local_buffer: Optional[int] = None) -> Any:
-    """Connect one native client, mirroring SGLang's setup() call shape."""
+               local_buffer: Optional[int] = None,
+               protocol_override: Optional[str] = None,
+               rdma_device: Optional[str] = None) -> Any:
+    """Connect one native client, mirroring SGLang's setup() call shape.
+
+    Protocol and RDMA device default to the engine's exposed config: a
+    nof engine mounts with protocol=rdma + device_name=mlx5_x, and
+    setup()'s 6th positional argument is rdma_devices (it used to be
+    hardcoded "" -- fine for tcp, fatal for rdma).
+    """
     store_cls = import_store_class()
     store = store_cls()
     hostname = (os.environ.get("LOCAL_HOSTNAME")
                 or os.environ.get("MOONCAKE_LOCAL_HOSTNAME")
                 or socket.gethostname() or "localhost")
+    protocol = protocol_override or targets.protocol
+    device = rdma_device or ""
+    if not device and str(protocol).lower() == "rdma":
+        device = str((targets.extra or {}).get("device_name") or "")
     args = (hostname, targets.metadata_server, segment_bytes,
-            local_buffer or 16 * 1024 * 1024, targets.protocol, "",
+            local_buffer or 16 * 1024 * 1024, protocol, device,
             targets.master_rpc, None)
-    _log("connecting mooncake client %s -> %s (protocol %s, segment %s, "
+    _log("connecting mooncake client %s -> %s (protocol %s%s, segment %s, "
          "local buffer %s)"
-         % (hostname, targets.master_rpc, targets.protocol,
+         % (hostname, targets.master_rpc, protocol,
+            (" device %s" % device) if device else "",
             format_bytes(segment_bytes),
             format_bytes(local_buffer or 16 * 1024 * 1024)), verbose)
     ret = store.setup(*args)
@@ -703,7 +858,11 @@ def select_store(targets: MooncakeTargets, cfg: BenchConfig,
             store = make_store(targets, cfg.segment_bytes, verbose,
                                local_buffer=getattr(cfg,
                                                     "local_buffer_bytes",
-                                                    None))
+                                                    None),
+                               protocol_override=getattr(cfg, "protocol",
+                                                         None),
+                               rdma_device=getattr(cfg, "rdma_device",
+                                                   None))
             return store, "native"
         except BenchError as exc:
             native_err = str(exc)
@@ -793,6 +952,13 @@ class BenchConfig:
     rest_port: int = 8080
     batch_size: int = 32
     local_buffer_bytes: int = 16 * 1024 * 1024   # sized by run_bench
+    # put placement (None = mirror the engine's hicache extra-config;
+    # both None = wheel default, typically DRAM-only replica_num=1)
+    replica_num: Optional[int] = None
+    nof_replica_num: Optional[int] = None
+    dfs_replica_num: Optional[int] = None
+    protocol: Optional[str] = None        # None = parsed from engine
+    rdma_device: Optional[str] = None     # None = parsed from engine
 
 
 @dataclass
@@ -818,6 +984,9 @@ class PhaseResult:
     misses: int = 0
     offload_items: Optional[int] = None
     offload_fetch_ms: int = 0
+    offload_rpc_restores: Optional[int] = None   # get_offload_rpc_read_count delta
+    absent: int = 0          # failed-get keys proven absent (evicted)
+    corrupt: int = 0         # failed-get keys present but hash-failed
     ok_latency_sum_ms: float = 0.0
 
     def to_json(self) -> Dict[str, Any]:
@@ -830,6 +999,9 @@ class PhaseResult:
                 "ok_latency_sum_ms": round(self.ok_latency_sum_ms, 1),
                 "offload_items": self.offload_items,
                 "offload_fetch_ms": self.offload_fetch_ms or None,
+                "offload_rpc_restores": self.offload_rpc_restores,
+                "absent": self.absent or None,
+                "corrupt": self.corrupt or None,
                 "external": self.external or None,
                 "found": self.found if self.external else None,
                 "misses": self.misses if self.external else None,
@@ -876,6 +1048,12 @@ class BenchRunner:
         self.value_sha = hashlib.sha256(self.value).digest()
         self._seq_lock = threading.Lock()
         self._seq = 0
+        self.replicate = make_replicate_config(
+            getattr(cfg, "replica_num", None),
+            getattr(cfg, "nof_replica_num", None),
+            getattr(cfg, "dfs_replica_num", None))
+        self._placement_warned = False
+        self.placement_warnings: List[str] = []
 
     def key(self, phase: str, worker: int, seq: int) -> str:
         return "kvpress-bench/%s/%s/%s/%d/%d" % (self.cfg.label, self.stamp,
@@ -885,6 +1063,50 @@ class BenchRunner:
         with self._seq_lock:
             self._seq += 1
             return self._seq
+
+    def _placement_fallback_warn(self) -> None:
+        if not self._placement_warned:
+            self._placement_warned = True
+            self.placement_warnings.append(
+                "this wheel's put API rejected the ReplicateConfig "
+                "argument; placement falls back to the wheel default "
+                "(DRAM replica) -- on a backend-tier master the reads "
+                "will then measure eviction, not the tier")
+
+    def _put_call(self, api: Any, group: List[str], vals: List[bytes]):
+        """batch put with the resolved replica placement when the wheel's
+        API accepts a ReplicateConfig; warn once and fall back otherwise.
+        Puts are idempotent per key (same value), so a deep TypeError
+        retried without config cannot corrupt the dataset."""
+        if self.replicate is not None:
+            try:
+                return api(keys=group, values=vals, config=self.replicate)
+            except TypeError:
+                pass
+            try:
+                return api(group, vals, self.replicate)
+            except TypeError:
+                self._placement_fallback_warn()
+        try:
+            return api(keys=group, values=vals)
+        except TypeError:
+            return api(group, vals)
+
+    def _single_put(self, key: str) -> int:
+        """single put with placement when expressible (put's binding may
+        name the config argument differently across wheel builds)."""
+        if self.replicate is None:
+            return self.store.put(key, self.value)
+        for call in (lambda: self.store.put(key, self.value,
+                                            config=self.replicate),
+                     lambda: self.store.put(key, self.value,
+                                            self.replicate)):
+            try:
+                return call()
+            except TypeError:
+                continue
+        self._placement_fallback_warn()
+        return self.store.put(key, self.value)
 
     # candidate wheel spellings per batch op -- shipped wheels mix styles:
     # 0.3.14 non-cuda has put_batch + batch_is_exist + get_batch_buffer,
@@ -923,15 +1145,13 @@ class BenchRunner:
             errs: List[str] = []
             ok = fail = found = nbytes = 0
             written: List[str] = []
+            failed_keys: List[str] = []
             for group in chunks(keys_by_worker[worker_id]):
                 t0 = time.perf_counter()
                 try:
                     if single == "put":
                         vals = [self.value] * len(group)
-                        try:
-                            rc = api(keys=group, values=vals)
-                        except TypeError:
-                            rc = api(group, vals)
+                        rc = self._put_call(api, group, vals)
                         good = rc == 0
                         if good:
                             written.extend(group)
@@ -949,18 +1169,23 @@ class BenchRunner:
                                               else bytes(v))
                                           for v in vals)
                         elif good:
+                            bad = None
                             for k, v in zip(group, got):
                                 if v is None or len(v) == 0:
-                                    good = False
-                                    errs.append("missing/empty: %s" % k)
+                                    bad = k
                                     break
                                 if hashlib.sha256(
                                         v if isinstance(v, bytes)
                                         else bytes(v)).digest() \
                                         != self.value_sha:
-                                    good = False
-                                    errs.append("sha256 mismatch: %s" % k)
+                                    bad = k
                                     break
+                            if bad is not None:
+                                good = False
+                                # one bad key fails the batch; the whole
+                                # group is suspect and gets classified
+                                # against the master after timing
+                                failed_keys.extend(group)
                     else:    # exist
                         try:
                             flags = api(keys=group)
@@ -976,6 +1201,13 @@ class BenchRunner:
                         else:
                             good = shape and all(int(f) == 1
                                                  for f in flags)
+                            if shape and not good and len(errs) < 5:
+                                for k, f in zip(group, flags):
+                                    fv = int(f)
+                                    if fv == 0 and len(errs) < 5:
+                                        errs.append("not exist: %s" % k)
+                                    elif fv < 0 and len(errs) < 5:
+                                        errs.append("exist error: %s" % k)
                 except Exception as exc:            # noqa: BLE001
                     good = False
                     errs.append("%s: %s" % (type(exc).__name__, exc))
@@ -985,7 +1217,8 @@ class BenchRunner:
                 else:
                     fail += len(group)
                 lat.append((ms, len(group)))
-            return lat, errs[:5], ok, fail, written, found, nbytes
+            return (lat, errs[:5], ok, fail, written, found, nbytes,
+                    failed_keys[:1024])
 
         with ThreadPoolExecutor(max_workers=self.cfg.concurrency) as pool:
             results = [f.result() for f in
@@ -1003,6 +1236,49 @@ class BenchRunner:
         res.ok = sum(r[2] for r in results)
         res.fail = sum(r[3] for r in results)
         res.errors = [e for r in results for e in r[1]][:10]
+        # classify failed-get keys against the master: absent (evicted /
+        # never placed) vs corrupt (present but hash-failed).  Exist probes
+        # run AFTER latency capture, so diagnostics never pollute timing.
+        if single == "get" and not external:
+            suspect = [k for r in results for k in r[7]]
+            if suspect:
+                try:
+                    exist_api = self._batch_api(self.store, "is_exist")
+                except BenchError:
+                    exist_api = None
+                if exist_api is None:
+                    res.errors = ("unclassified get failures: %d keys (no "
+                                  "batch exist API)" % len(suspect),) \
+                        + tuple(res.errors)
+                else:
+                    absent = corrupt = 0
+                    cls_errs: List[str] = []
+                    for i in range(0, len(suspect), 256):
+                        chunk = suspect[i:i + 256]
+                        try:
+                            try:
+                                flags = exist_api(keys=chunk)
+                            except TypeError:
+                                flags = exist_api(chunk)
+                        except Exception:               # noqa: BLE001
+                            continue
+                        if not (isinstance(flags, (list, tuple))
+                                and len(flags) == len(chunk)):
+                            continue
+                        for k, f in zip(chunk, flags):
+                            fv = int(f)
+                            if fv == 0:
+                                absent += 1
+                                if len(cls_errs) < 5:
+                                    cls_errs.append(
+                                        "evicted/missing: %s" % k)
+                            elif fv == 1:
+                                corrupt += 1
+                                if len(cls_errs) < 5:
+                                    cls_errs.append(
+                                        "sha256 mismatch: %s" % k)
+                    res.absent, res.corrupt = absent, corrupt
+                    res.errors = (cls_errs + list(res.errors))[:10]
         res.ok_latency_sum_ms = sum(ms for r in results
                                     for ms, _n in r[0])
         res.found = sum(r[5] for r in results)
@@ -1027,8 +1303,7 @@ class BenchRunner:
                 t0 = time.perf_counter()
                 try:
                     if phase == "put":
-                        rc = self.store.put(key, self.value)
-                        good = rc == 0
+                        good = self._single_put(key) == 0
                     elif phase == "get":
                         data = self.store.get(key)
                         if external:      # foreign values: presence, not sha
@@ -1040,10 +1315,16 @@ class BenchRunner:
                                 miss += 1
                         else:
                             good = data is not None
-                            if good and (hashlib.sha256(data).digest()
-                                         != self.value_sha):
+                            if not good:
+                                if len(errs) < 5:
+                                    errs.append(
+                                        "evicted/missing: %s" % key)
+                            elif hashlib.sha256(data).digest() \
+                                    != self.value_sha:
                                 good = False
-                                errs.append("sha256 mismatch: %s" % key)
+                                if len(errs) < 5:
+                                    errs.append(
+                                        "sha256 mismatch: %s" % key)
                     elif phase == "exist":
                         r = self.store.is_exist(key)
                         if external:
@@ -1159,7 +1440,7 @@ class BenchRunner:
                     key = self.key(phase, worker_id, self.next_seq())
                     t0 = time.perf_counter()
                     try:
-                        good = self.store.put(key, self.value) == 0
+                        good = self._single_put(key) == 0
                     except Exception as exc:        # noqa: BLE001
                         good = False
                         errs.append("%s: %s" % (type(exc).__name__, exc))
@@ -1228,11 +1509,8 @@ class BenchRunner:
     def _call_batch(self, api, single, group):
         """kwargs-first, positional-fallback; returns the raw result."""
         if single == "put":
-            vals = [self.value] * len(group)
-            try:
-                return api(keys=group, values=vals)
-            except TypeError:
-                return api(group, vals)
+            return self._put_call(api, group,
+                                  [self.value] * len(group))
         try:
             return api(keys=group)
         except TypeError:
@@ -1394,6 +1672,35 @@ def render_bench_markdown(doc: Dict[str, Any]) -> str:
     lines.append(_table(("item", "value"), rows or [["-", "-"]]))
     lines.append("")
 
+    tiers = doc.get("tiers") or {}
+    tier_sum_rows = []
+    for tname, alloc_key, total_key in (
+            ("DRAM (mounted segments)", "master_allocated_bytes",
+             "master_total_capacity_bytes"),
+            ("NVMe-oF SSD", "master_nof_allocated_bytes",
+             "master_total_nof_capacity_bytes"),
+            ("DFS", "master_dfs_allocated_bytes",
+             "master_dfs_total_capacity_bytes")):
+        if tiers.get(total_key):
+            used = tiers.get(alloc_key)
+            tier_sum_rows.append([
+                tname, format_bytes(used), format_bytes(tiers[total_key]),
+                ("%.1f%%" % (100.0 * used / tiers[total_key]))
+                if used is not None else "-"])
+    if tier_sum_rows:
+        lines.append("#### Storage tiers (master /metrics)")
+        lines.append(_table(("tier", "used", "total", "util"),
+                            tier_sum_rows))
+        segs = tiers.get("nof_segments") or {}
+        if segs:
+            lines.append("")
+            lines.append(_table(
+                ("NVMe-oF segment", "allocated", "total"),
+                [[seg, format_bytes(v.get("allocated")),
+                  format_bytes(v.get("total"))]
+                 for seg, v in sorted(segs.items())]))
+        lines.append("")
+
     lines.append("#### Phase results")
     lines.append("(batch phases report per-item derived latency; batch "
                  "latency below)")
@@ -1436,8 +1743,13 @@ def render_bench_markdown(doc: Dict[str, Any]) -> str:
                             batch_rows))
         lines.append("")
 
+    placement = (doc.get("config") or {}).get("placement") or {}
+    nof_only = ((placement.get("nof_replica_num") or 0) > 0
+                and not (placement.get("replica_num") or 0))
     tier = [ph for ph in doc.get("phases", [])
-            if ph.get("offload_items") is not None and ph.get("ok")]
+            if ph.get("ok") and (ph.get("offload_items") is not None
+                                 or ph.get("offload_rpc_restores")
+                                 is not None or nof_only)]
     if tier:
         lines.append("#### Read tier split")
         tier_rows = []
@@ -1445,20 +1757,35 @@ def render_bench_markdown(doc: Dict[str, Any]) -> str:
         for ph in tier:
             reads = ph["found"] if ph.get("external") else ph["ok"]
             off = ph["offload_items"]
-            dram = max(reads - off, 0)
+            restores = ph.get("offload_rpc_restores")
             lat_sum = ph.get("ok_latency_sum_ms", 0.0)
             fetch = ph.get("offload_fetch_ms", 0) or 0
-            base = max(lat_sum - fetch, 0.0) / reads if reads else 0.0
-            item_bytes = (ph.get("bytes_moved") or 0) / reads \
-                if ph.get("external") and reads \
-                else cfgd.get("value_bytes", 0)
-            label = ph["phase"] + ("(bs=%d)" % ph["batch_size"]
+            avg_all = lat_sum / reads if reads else 0.0
+            item_bytes = (ph.get("bytes_moved") or 0) / reads                 if ph.get("external") and reads                 else cfgd.get("value_bytes", 0)
+            label = ph["phase"] + ("(bs=%d)" % ph.get("batch_size")
                                    if ph.get("batch_size") else "")
-            for tier_name, ops, avg, restore in (
-                    ("DRAM", dram, base, None),
-                    ("SSD offload", off,
-                     base + (fetch / off if off else 0.0),
-                     fetch / off if off else None)):
+            splits = []
+            if not ph.get("external") and nof_only:
+                # placement says every replica lives on NVMe-oF, so every
+                # successful read came from the backend tier
+                splits.append(("NVMe-oF (placement)", reads, avg_all,
+                               None))
+            elif (not ph.get("external") and restores is not None
+                  and restores > 0):
+                disk = min(restores, reads)
+                splits.append(("backend restore (rpc)", disk, avg_all,
+                               None))
+                if reads - disk > 0:
+                    splits.append(("DRAM", reads - disk, avg_all, None))
+            else:
+                dram = max(reads - (off or 0), 0)
+                base = max(lat_sum - fetch, 0.0) / reads if reads else 0.0
+                splits.append(("DRAM", dram, base, None))
+                if off:
+                    splits.append(("SSD offload", off,
+                                   base + (fetch / off if off else 0.0),
+                                   fetch / off if off else None))
+            for tier_name, ops, avg, restore in splits:
                 if ops <= 0:
                     continue        # tier untouched: no row, no fiction
                 ops_s = 1000.0 * (doc.get("config", {}).get(
@@ -1513,6 +1840,8 @@ def _delta_rows(before: Dict[str, Any], after: Dict[str, Any]
     for key, label, fmt in (("keys", "keys", "d"),
                             ("mem_used_bytes", "mem used", "b"),
                             ("ssd_used_bytes", "ssd used", "b"),
+                            ("nof_used_bytes", "nof used", "b"),
+                            ("dfs_used_bytes", "dfs used", "b"),
                             ("clients", "clients", "d"),
                             ("eviction_keys", "eviction keys", "d")):
         b, a = before.get(key), after.get(key)
@@ -1568,6 +1897,10 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
                                          insecure=insecure,
                                          master=master,
                                          metrics_port=metrics_port)
+    placement = resolve_placement(cfg, targets)
+    cfg.replica_num = placement["replica_num"]
+    cfg.nof_replica_num = placement["nof_replica_num"]
+    cfg.dfs_replica_num = placement["dfs_replica_num"]
     node_check(targets, "bench", allow_remote)
     admin = MasterAdmin(targets.master_metrics)
     warnings: List[str] = []
@@ -1584,6 +1917,33 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
     before = snapshot(admin)
     b_keys_before = before["summary"].get("keys")
     _log("before snapshot: %s keys" % b_keys_before, verbose)
+    tiers = _parse_tier_metrics(before.get("metrics_text") or "")
+    b_sum0 = before["summary"]
+    if (placement["nof_replica_num"] or 0) > 0:
+        cap_tier = "NVMe-oF"
+        cap_total = tiers.get("master_total_nof_capacity_bytes")
+        cap_used = tiers.get("master_nof_allocated_bytes")
+        if cap_total is None:
+            cap_total = b_sum0.get("nof_total_bytes")
+            cap_used = b_sum0.get("nof_used_bytes")
+    else:
+        cap_tier = "DRAM"
+        cap_total = (b_sum0.get("mem_total_bytes") or 0) \
+            + cfg.segment_bytes
+        cap_used = b_sum0.get("mem_used_bytes") or 0
+    cap_free = cap_total - cap_used if cap_total is not None else None
+    need = cfg.objects * cfg.value_bytes
+    if cap_free is not None and need > cap_free:
+        warnings.append(
+            "capacity: workload (%d objects x %s = %s) exceeds the %s "
+            "tier's free capacity (%s). Puts beyond it get evicted by the "
+            "master's LRU as newer puts arrive -- measured 2026-12-04 on "
+            "a100: 7292/8192 evicted and every read then failed. Reduce "
+            "--objects/--value-size, or place on a backend tier the "
+            "master can keep (--nof-replica-num 1 when the master "
+            "exposes NVMe-oF capacity)."
+            % (cfg.objects, format_bytes(cfg.value_bytes),
+               format_bytes(need), cap_tier, format_bytes(cap_free)))
     if same_node is not True:      # loopback names are fine on the node
         warn = _loopback_segment_warning(
             before.get("segments_detail"),
@@ -1604,6 +1964,61 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
     tee.on_line = tally.feed
     store, transport = select_store(targets, cfg, endpoint_host, verbose)
     runner = BenchRunner(store, targets, cfg, stamp)
+    if transport == "rest" and (cfg.replica_num is not None
+                                or cfg.nof_replica_num is not None):
+        warnings.append(
+            "REST transport cannot express replica placement (its API "
+            "carries no ReplicateConfig); puts use the store service "
+            "default")
+    # backend-tier placement preflight: one probe put before any real
+    # workload.  The standard PyPI wheel is compiled WITHOUT USE_NOF and
+    # cannot write the NVMe-oF tier ("no initiator in this process",
+    # put rc=-800); DFS masters may reject synchronous writes from a
+    # plain client (DFS_SERVICE_UNAVAILABLE, rc=-1601).  Both used to
+    # surface as thousands of opaque per-key failures -- fail once,
+    # loudly, with the fix.
+    if transport == "native" and (("nof_replica_num" in placement
+                                   and (placement["nof_replica_num"] or 0) > 0)
+                                  or (placement.get("dfs_replica_num") or 0) > 0):
+        probe_key = "kvpress-bench/%s/%s/placement-preflight" % (
+            cfg.label, stamp)
+        probe_rc = None
+        probe_err = None
+        try:
+            probe_rc = runner._put_call(
+                runner._batch_api(store, "put"), [probe_key], [b"\x00" * 4096])
+        except Exception as exc:                # noqa: BLE001
+            probe_err = "%s: %s" % (type(exc).__name__, str(exc)[:160])
+        if probe_rc != 0 or probe_err:
+            try:
+                store.remove(probe_key)
+            except Exception:                   # noqa: BLE001
+                pass
+            raise BenchError(
+                "backend-tier placement preflight FAILED "
+                "(replica_num=%s nof_replica_num=%s dfs_replica_num=%s; "
+                "probe put rc=%r%s): this wheel cannot place data on the "
+                "requested tier.\n"
+                "  - NVMe-oF: the standard PyPI mooncake wheel is compiled "
+                "without USE_NOF (no NVMe-oF initiator in this process). "
+                "Benching that tier needs the engine's custom build "
+                "(USE_NOF + MC_STORE_REGISTER_SPDK=1 + hugepages) -- e.g. "
+                "run the bench inside the engine's container.\n"
+                "  - DFS: the master rejected the synchronous DFS write "
+                "(check the DFS service behind the master, and that the "
+                "engine-style client setup is what this tier expects).\n"
+                "  - Workaround: bench a tier this wheel can reach "
+                "(a DRAM master, or --replica-num 1 against a master with "
+                "mounted segments) and treat backend-tier numbers as "
+                "out of scope."
+                % (cfg.replica_num, cfg.nof_replica_num,
+                   cfg.dfs_replica_num, probe_rc,
+                   (" err=%s" % probe_err) if probe_err else ""))
+        try:
+            store.remove(probe_key)
+        except Exception:                       # noqa: BLE001
+            warnings.append("placement preflight key %s could not be "
+                            "removed (4KB; harmless)" % probe_key)
     phases = [normalize_phase(x) for x in cfg.phases]
 
     # preflight every phase's API now, before any write touches the store
@@ -1663,6 +2078,13 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
              verbose)
         if transport == "native":
             tally.begin(phase)
+        pre_offload = None
+        if transport == "native" \
+                and BATCH_PHASES.get(phase, phase) == "get":
+            try:
+                pre_offload = int(store.get_offload_rpc_read_count())
+            except Exception:
+                pre_offload = None
         timed_keys: List[str] = []
         if timed:
             res, timed_keys = runner.timed_phase(phase)
@@ -1684,6 +2106,13 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
             else:
                 res = runner._run_phase(phase, plans[phase], external=ext)
         if transport == "native" and BATCH_PHASES.get(phase, phase) == "get":
+            if pre_offload is not None:
+                try:
+                    res.offload_rpc_restores = max(
+                        0, int(store.get_offload_rpc_read_count())
+                        - pre_offload)
+                except Exception:
+                    pass
             # the wheel logs each offload fetch synchronously inside the
             # get call; a brief settle covers pump-thread delivery lag
             prev = -1
@@ -1748,6 +2177,22 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
             warnings.append("master key count did not return to the "
                             "pre-bench value (Δ=%d); cleanup may still be "
                             "settling or other clients are active" % restored)
+    evict_delta = None
+    if (a_sum.get("eviction_keys") is not None
+            and b_sum.get("eviction_keys") is not None):
+        evict_delta = a_sum["eviction_keys"] - b_sum["eviction_keys"]
+    read_fail = sum(r.fail for r in results
+                    if BATCH_PHASES.get(r.phase, r.phase)
+                    in ("get", "exist") and not r.external)
+    if read_fail and evict_delta and evict_delta * 2 >= read_fail:
+        warnings.append(
+            "%d read-phase failures coincide with %d keys evicted by the "
+            "master during the run (placement replica_num=%s "
+            "nof_replica_num=%s dfs_replica_num=%s): reads failed on "
+            "evicted keys -- a capacity wall, not corruption"
+            % (read_fail, evict_delta, cfg.replica_num,
+               cfg.nof_replica_num, cfg.dfs_replica_num))
+    warnings.extend(runner.placement_warnings)
 
     detected = {
         "engine": "%s (%s)" % (detection.engine, detection.confidence),
@@ -1770,12 +2215,24 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
         "mem before": "%s / %s" % (format_bytes(b_sum.get("mem_used_bytes")),
                                    format_bytes(b_sum.get("mem_total_bytes"))),
         "ssd before": format_bytes(b_sum.get("ssd_used_bytes")),
+        "placement": "replica_num=%s nof_replica_num=%s dfs_replica_num=%s (%s)"
+                     % (cfg.replica_num, cfg.nof_replica_num,
+                        cfg.dfs_replica_num, placement["source"]),
         "ssd paths": ", ".join(targets.ssd_paths) or "-",
         "version": admin.version() or "-",
         "bench client segment": format_bytes(cfg.segment_bytes),
         "bench client buffer": format_bytes(
             getattr(cfg, "local_buffer_bytes", 16 * 1024 * 1024)),
     }
+    if tiers.get("master_total_nof_capacity_bytes"):
+        detected["nof before"] = "%s / %s" % (
+            format_bytes(tiers.get("master_nof_allocated_bytes")),
+            format_bytes(tiers["master_total_nof_capacity_bytes"]))
+    if tiers.get("master_dfs_total_capacity_bytes"):
+        detected["dfs before"] = "%s / %s (files=%s)" % (
+            format_bytes(tiers.get("master_dfs_allocated_bytes")),
+            format_bytes(tiers["master_dfs_total_capacity_bytes"]),
+            tiers.get("master_dfs_file_count"))
     if ext_total:
         detected["read source"] = ("existing cluster keyspace (%d keys, %d "
                                    "sampled; values foreign, sha skipped)"
@@ -1790,6 +2247,9 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
         if res.phase == "get":
             integrity["get sha256 verified"] = res.verified
             integrity["get mismatch/fail"] = res.fail
+            if res.absent or res.corrupt:
+                integrity["get evicted/missing (exist probe)"] = res.absent
+                integrity["get present-but-hash-failed"] = res.corrupt
         if res.phase == "exist":
             integrity["exist expected"] = res.ok
             integrity["exist unexpected/fail"] = res.fail
@@ -1823,8 +2283,10 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
                    "segment_bytes": cfg.segment_bytes,
                    "transport": transport, "requested_transport":
                    cfg.transport,
-                   "rest_url": cfg.rest_url},
+                   "rest_url": cfg.rest_url,
+                   "placement": placement},
         "detected": detected,
+        "tiers": tiers,
         "phases": [r.to_json() for r in results],
         "integrity": integrity,
         "master_delta": _delta_rows(b_sum, a_sum),

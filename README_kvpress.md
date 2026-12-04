@@ -388,6 +388,56 @@ write_back 两种策略下都全量重算、tier 列从不出现 `host` 或 `sto
   同步打印于调用内，经 fd 级捕获按阶段汇总，零额外 RPC），`DRAM = reads - offload`。
   注意：计数是精确的，分层延迟/吞吐是可加模型分解（DRAM 行吸收了 wheel 未记录的 offload
   额外开销，属上界；offload 行相应为下界；REST 通道无信号，表自动缺席）。
+- **后端层放置镜像（NoF / DFS / DRAM）**：put 的副本放置默认**镜像引擎自己的
+  `hicache_storage_backend_extra_config`**（`replica_num` / `nof_replica_num` /
+  `dfs_replica_num`，经 `ReplicateConfig` 传给 `put_batch`），CLI 可用
+  `--replica-num / --nof-replica-num / --dfs-replica-num` 覆盖；只指定后端层副本数时
+  隐含 `replica_num=0`（与引擎的 nof/dfs-only 形态一致）。背景（2026-12-05 a100 实测）：
+  引擎 `global_segment_size=0` 的 master 上 DRAM 总量为 0，wheel 默认放置（DRAM 副本）
+  只能落进 bench 客户端自己挂的 segment，填满即被 master LRU 驱逐——8192×1MB 的压测
+  实测 7292 个被驱逐、读取全部失败且被误标为 sha256 mismatch。镜像放置 + 下述三道
+  防线让这类失败要么不发生、要么一眼可读。
+- **容量预检**：开跑前用 master `/metrics` 的层级 gauge（DRAM / NVMe-oF / DFS 的
+  allocated 与 total）核对 `objects × value_size` 是否放得下，放不下直接给出带数字的
+  warning（含"减 objects 或改用后端层放置"的建议），不再让压测在驱逐泥潭里跑完。
+- **放置预检（backend-tier preflight）**：请求了 NoF/DFS 副本时，正式压测前先用
+  1 个 4KB probe put 验证数据面真能落到该层；失败立即抛出可操作的 BenchError——
+  标准 PyPI wheel **编译时无 USE_NOF**（NoF 写返回 -800 "no initiator in this
+  process"），DFS master 可能对普通客户端拒绝同步写（-1601 DFS_SERVICE_UNAVAILABLE）。
+  这两种失败过去会表现为几千条逐 key 报错。
+- **驱逐感知的完整性归因**：get/exist 失败不再一律标 "sha256 mismatch"——失败 key
+  会用 `batch_is_exist` 复核（计时窗口之外，不污染延迟），absent → `evicted/missing`、
+  存在但哈希不符 → `sha256 mismatch`；Integrity 表新增两行分类计数，且当 master
+  eviction 计数增量与失败数吻合时，Warnings 直接给出"容量墙而非数据损坏"的结论。
+- **层级可见性**：报告的 `Detected mooncake configuration` / `Master counters` /
+  新增 `Storage tiers` 表会解析并展示 master 的 **NVMe-oF SSD 与 DFS 层**（此前只认
+  Mem/SSD Storage 两段，TB 级数字还会触发解析 bug 截断后续字段——已修，`_SIZE_MULT`
+  补全 t/p）；`/metrics` 的 `nof_segment_*{segment=...}` 逐命名空间明细一并入表。
+  `Read tier split` 在放置为后端层专属时输出 `NVMe-oF (placement)` 行，否则沿用
+  offload 日志归因，并在可用时采样 `get_offload_rpc_read_count()` 作为后端读计数佐证。
+- **传输协议/设备镜像**：`setup()` 的 protocol 与 rdma_devices 默认取引擎暴露配置
+  （nof 引擎常见 `protocol=rdma` + `device_name=mlx5_x`；此前设备位恒为空串，
+  rdma master 下必然连不上），`--protocol / --rdma-device` 可覆盖。
+
+### 案例：a100（10.128.58.20）的 NoF/DFS 后端 —— 宿主机能力边界（2026-12-05 实测）
+
+该端点（sglang :19000，`sglang-nof-portable` 容器）当前挂 **NoF master
+19771/19772**：`Mem Storage 0/0`（引擎 `global_segment_size=0`）+ `NVMe-oF SSD
+1.4TB/10.9TB`（4 个 RDMA 命名空间，192.168.10.100/20.100:4420）+ 5600 万 keys；
+更早（12-04 16:59 用户压测时）引擎挂的是 **DFS master 19781/19782**
+（`DFS 26GB/12TB files=192`，`/datapool/mooncake_dfs_meta`，`dfs_replica_num=1`）。
+在**宿主机**上用标准 PyPI wheel（`mooncake-transfer-engine-non-cuda 0.3.14`）实测：
+
+| 目标层 | 结果 | 原因 |
+|---|---|---|
+| NVMe-oF | ✗ put rc=-800 | wheel 编译无 USE_NOF，"no initiator in this process"；引擎用的是自构建 `mooncake_transfer_engine-0.3.12.post1-cp312`（容器内，`MC_STORE_REGISTER_SPDK=1` + 大页） |
+| DFS | ✗ put rc=-1601 | master 拒绝普通客户端同步写（DFS_SERVICE_UNAVAILABLE）；客户端本地挂载该路径亦被拒（UNABLE_OFFLOAD） |
+| DRAM | △ | 只有 bench 客户端自己挂的 segment 可写（master DRAM 总量 0），测不到后端 |
+
+宿主机 glibc < 2.38，自构建 cp312 wheel（需 GLIBC_2.38/GLIBCXX_3.4.32）在宿主机
+无法 import；大页（~99GB free）与 NoF fabric 路由（enp141s0/enp186s0）宿主机都具备，
+缺的只是兼容的 wheel 运行环境。**要压后端层：进引擎容器跑 bench，或在具备
+USE_NOF 构建的节点上跑**；工具侧的放置镜像/预检/归因已就位，换对 wheel 即测得。
 - **数据面双通道，自动降级**（`--transport auto|native|rest`）：
 
   | 通道 | 条件 | 说明 |

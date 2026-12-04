@@ -937,3 +937,207 @@ def test_tier_split_appears_in_report(fake_env):
     assert "Read tier split" in md and "SSD offload" in md
     assert "| DRAM" in md
     getp["ok_latency_sum_ms"] > 0
+
+
+# ------------------------------------------------- nof/dfs tier awareness ----
+NOF_SUMMARY = (
+    "role=leader, state=serving, service_ready=true, "
+    "master={Mem Storage: 0 B / 0 B | NVMe-oF SSD: 1.40 TB / 10.91 TB "
+    "(12.9%) | SSD Storage: 0 B / 0 B | Keys: 56156460 (soft-pinned: 0) "
+    "| Clients: 0 | Requests (Success/Total per sec): Get=0.00/0.00 "
+    "| Eviction: Success/Attempts=0/1, keys=0, size=0 B}, ha={...}")
+
+DFS_SUMMARY = (
+    "role=leader, state=serving, service_ready=true, "
+    "master={Mem Storage: 0 B / 0 B | NVMe-oF SSD: 0 B / 0 B "
+    "| SSD Storage: 0 B / 0 B | DFS: 26.05 GB / 12.00 TB (0.2%) "
+    "files=192 | Keys: 2040783 (soft-pinned: 0) | Clients: 0}, ha={...}")
+
+NOF_METRICS = """# HELP master_nof_allocated_bytes Total nof ssd bytes currently allocated
+master_allocated_bytes 0
+master_total_capacity_bytes 0
+master_nof_allocated_bytes 1542184042496
+master_total_nof_capacity_bytes 12000000000000
+master_dfs_allocated_bytes 0
+master_dfs_total_capacity_bytes 0
+master_dfs_file_count 0
+master_key_count 56418668
+master_value_size_bytes_bucket{le="4096.000000"} 1
+master_value_size_bytes_sum 1546794631168
+nof_segment_allocated_bytes{segment="traddr:192.168.10.100 trsvcid:4420 subnqn:nqn.2026-09.ForinnBase7000.bf3.lsjs:nvme.0 trtype:RDMA adrfam:IPv4 ns:1"} 390140682240
+nof_segment_total_capacity_bytes{segment="traddr:192.168.10.100 trsvcid:4420 subnqn:nqn.2026-09.ForinnBase7000.bf3.lsjs:nvme.0 trtype:RDMA adrfam:IPv4 ns:1"} 3000000000000
+"""
+
+
+def test_parse_summary_nof_tier():
+    out = mc.parse_summary(NOF_SUMMARY)
+    assert out["nof_used_bytes"] == 1.40 * 1024 ** 4
+    assert out["nof_total_bytes"] == 10.91 * 1024 ** 4
+    assert out.get("ssd_used_bytes") == 0
+
+
+def test_parse_summary_dfs_tier():
+    out = mc.parse_summary(DFS_SUMMARY)
+    assert out["dfs_files"] == 192
+    assert out["dfs_total_bytes"] == int(12 * 1024 ** 4)
+    assert out.get("nof_total_bytes") == 0
+
+
+def test_parse_tier_metrics_gauges_and_segments():
+    out = mc._parse_tier_metrics(NOF_METRICS)
+    assert out["master_nof_allocated_bytes"] == 1542184042496
+    assert out["master_total_nof_capacity_bytes"] == 12000000000000
+    assert out["master_dfs_file_count"] == 0
+    segs = out["nof_segments"]
+    assert len(segs) == 1
+    seg = next(iter(segs.values()))
+    assert seg["allocated"] == 390140682240
+    assert seg["total"] == 3000000000000
+    # bucket/le lines must not leak into the gauges
+    assert "master_value_size_bytes_bucket" not in out
+
+
+def test_parse_tier_metrics_empty_never_raises():
+    assert mc._parse_tier_metrics("") == {}
+    assert mc._parse_tier_metrics(None) == {}
+
+
+def _targets(extra=None):
+    return MooncakeTargets(master_rpc="m:1", master_metrics="m:2",
+                           extra=extra or {})
+
+
+def test_resolve_placement_mirrors_engine_config():
+    r = mc.resolve_placement(mc.BenchConfig(),
+                             _targets({"replica_num": 0,
+                                       "nof_replica_num": 1}))
+    assert (r["replica_num"], r["nof_replica_num"]) == (0, 1)
+    assert "engine config" in r["source"]
+
+
+def test_resolve_placement_mirrors_dfs_config():
+    # the engine's DFS deployment uses replica_num=0 / dfs_replica_num=1
+    r = mc.resolve_placement(mc.BenchConfig(),
+                             _targets({"replica_num": 0, "nof_replica_num": 0,
+                                       "dfs_replica_num": 1}))
+    assert (r["replica_num"], r["nof_replica_num"],
+            r["dfs_replica_num"]) == (0, 0, 1)
+    assert r["implied_zero_mem"] is False   # explicit replica_num=0 wins
+
+
+def test_resolve_placement_dfs_only_implies_zero_mem():
+    r = mc.resolve_placement(mc.BenchConfig(dfs_replica_num=1), _targets())
+    assert (r["replica_num"], r["dfs_replica_num"]) == (0, 1)
+    assert r["implied_zero_mem"] is True
+
+
+def test_resolve_placement_cli_wins():
+    r = mc.resolve_placement(mc.BenchConfig(replica_num=2,
+                                            nof_replica_num=1),
+                             _targets({"replica_num": 0,
+                                       "nof_replica_num": 1}))
+    assert (r["replica_num"], r["nof_replica_num"]) == (2, 1)
+    assert r["source"].startswith("CLI")
+
+
+def test_resolve_placement_nof_only_implies_zero_mem():
+    r = mc.resolve_placement(mc.BenchConfig(nof_replica_num=1), _targets())
+    assert (r["replica_num"], r["nof_replica_num"]) == (0, 1)
+    assert r["implied_zero_mem"] is True
+
+
+def test_resolve_placement_wheel_default():
+    r = mc.resolve_placement(mc.BenchConfig(), None)
+    assert (r["replica_num"], r["nof_replica_num"]) == (None, None)
+    assert r["source"] == "wheel default"
+
+
+def test_make_replicate_config_none_without_placement():
+    assert mc.make_replicate_config(None, None) is None
+
+
+def test_make_replicate_config_needs_wheel():
+    # the offline test host has no mooncake wheel: requesting placement
+    # must fail loudly, not silently bench the wrong tier
+    with pytest.raises(mc.BenchError):
+        mc.make_replicate_config(0, 1)
+
+
+def _runner(replicate=None):
+    runner = mc.BenchRunner(object(), _targets(), mc.BenchConfig(
+        value_bytes=64), "t")
+    runner.replicate = replicate
+    return runner
+
+
+def test_put_call_passes_config_when_accepted():
+    sentinel = object()
+    runner = _runner(sentinel)
+    seen = {}
+
+    class NewApi:
+        def __call__(self, keys=None, values=None, config=None):
+            seen["config"] = config
+            return 0
+
+    assert runner._put_call(NewApi(), ["k"], [b"v"]) == 0
+    assert seen["config"] is sentinel
+    assert runner.placement_warnings == []
+
+
+def test_put_call_falls_back_on_old_wheel():
+    runner = _runner(object())
+
+    class OldApi:
+        def __init__(self):
+            self.last = None
+
+        def __call__(self, *a, **kw):
+            self.last = (a, kw)
+            if "config" in kw or len(a) == 3:
+                raise TypeError("no config parameter")
+            return 0
+
+    api = OldApi()
+    assert runner._put_call(api, ["k"], [b"v"]) == 0
+    assert api.last == ((), {"keys": ["k"], "values": [b"v"]})
+    assert len(runner.placement_warnings) == 1
+
+
+def test_single_put_fallback_warns_once():
+    runner = _runner(object())
+
+    class OldStore:
+        def put(self, key, value):        # no config param at all
+            return 0
+
+    runner.store = OldStore()
+    assert runner._single_put("k") == 0
+    assert runner._single_put("k") == 0
+    assert len(runner.placement_warnings) == 1
+
+
+def test_size_mult_covers_tb_and_pb():
+    # the table used to stop at GB: any TB figure raised KeyError, which
+    # parse_summary's blanket except swallowed -- truncating every segment
+    # after the TB one (measured on a100's NVMe-oF/DFS masters)
+    assert mc.parse_size("2tb") == 2 * 1024 ** 4
+    assert mc.parse_size("1pb") == 1024 ** 5
+    assert mc._bytes_from_text("1.5 TB") == 1.5 * 1024 ** 4
+    assert mc._bytes_from_text("2 PB") == 2 * 1024 ** 5
+
+
+def test_parse_summary_tb_segment_does_not_truncate_rest():
+    out = mc.parse_summary(
+        "role=leader, master={Mem Storage: 0 B / 0 B "
+        "| NVMe-oF SSD: 1.40 TB / 10.91 TB (12.9%) "
+        "| SSD Storage: 0 B / 0 B "
+        "| DFS: 26.05 GB / 12.00 TB (0.2%) files=192 "
+        "| Keys: 56156460 (soft-pinned: 0) | Clients: 0 "
+        "| Eviction: Success/Attempts=0/1, keys=7292, size=0 B}, ha={...}")
+    # everything AFTER a TB segment must survive
+    assert out["nof_used_bytes"] == 1.40 * 1024 ** 4
+    assert out["dfs_files"] == 192
+    assert out["keys"] == 56156460
+    assert out["clients"] == 0
+    assert out["eviction_keys"] == 7292
