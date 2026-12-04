@@ -2,7 +2,7 @@
 
 系列脚本：每个都是**黑盒**——只通过 `./kvpress` / `./tokpress` CLI 驱动真实
 推理引擎端点（不 import kvpress 内部模块，内部重构不影响它们），
-产出控制台摘要 + `runs/e2e-<name>-<stamp>.md/.json` 双报告。
+产出控制台摘要 + `runs/e2e-<name>-<stamp>.md/.json/.html` 三件套报告。
 
 ## #1 `cache_benefit.py` — 缓存层收益阶梯（TTFT + 端到端吞吐）
 
@@ -43,6 +43,15 @@ L3（Mooncake）全部 KV 键清空，因此重算轮是**真冷**，同一批 d
 ./e2e/cache_benefit.py --config ... --dry-plan                              # 只打印计划
 ./e2e/cache_benefit.py --config ... --layers host,storage                   # 子集
 ```
+
+**HTML 汇报与内置服务器**：跑完后自动生成同名 `.html`（总览矩阵、收益表、
+吞吐表、证据链的深色/自适应页面），并以 `python3 -m http.server --bind
+0.0.0.0`（默认端口 8388，`--serve-port` 可改，`--no-serve` 关闭）在 `runs/`
+上起一个**脱离脚本存活**的报告服务器：控制台打印 127.0.0.1 与全部局域网
+IP 的直达 URL；HTML 顶部按钮可下载本次 `.md` 报告与 `.json` 数据，目录
+索引可浏览全部历史产物。端口上已有本服务器时直接复用；被其它程序占用
+则顺延端口。**注意**：监听所有 IP 意味着 `runs/` 全部实验产物对局域网
+可读，共享网络请自行评估（防火墙/改端口/`--no-serve`）。
 
 代表结果（`runs/e2e-ttft-benefit-20261204-144912.md`，51201×1，repeats=3，
 全部归属 ✅）：recompute 11061ms → storage 664ms（+94.0%）→ host 316ms

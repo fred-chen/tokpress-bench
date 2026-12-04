@@ -46,7 +46,10 @@ an e2e script must survive internal refactors).
 from __future__ import annotations
 
 import argparse
+import html as html_mod
 import json
+import re
+import socket
 import statistics
 import subprocess
 import sys
@@ -529,6 +532,205 @@ def _f0(v: Optional[float]) -> str:
     return "-" if v is None else ("%.0f" % v)
 
 
+REPORT_SERVER_PORT = 8388
+
+
+def out_html_name(out_md: Path) -> str:
+    return out_md.name
+
+
+def md_to_html(md: str) -> str:
+    """Tiny deterministic Markdown subset -> HTML.  Covers exactly what
+    render_markdown emits: h1/h2, bullet lists, pipe tables, bold, inline
+    code.  No third-party deps (e2e stays stdlib-only)."""
+    out: List[str] = []
+    in_ul = False
+    in_table = False
+
+    def close_ul():
+        nonlocal in_ul
+        if in_ul:
+            out.append("</ul>")
+            in_ul = False
+
+    def close_table():
+        nonlocal in_table
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
+
+    def inline(text: str) -> str:
+        esc = html_mod.escape(text, quote=False)
+        esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
+        esc = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", esc)
+        return esc
+
+    for line in md.splitlines():
+        t = line.strip()
+        if not t:
+            close_ul(); close_table()
+            continue
+        if t.startswith("# "):
+            close_ul(); close_table()
+            out.append("<h1>%s</h1>" % inline(t[2:]))
+        elif t.startswith("## "):
+            close_ul(); close_table()
+            out.append("<h2>%s</h2>" % inline(t[3:]))
+        elif t.startswith("- "):
+            close_table()
+            if not in_ul:
+                out.append("<ul>"); in_ul = True
+            out.append("<li>%s</li>" % inline(t[2:]))
+        elif t.startswith("|"):
+            close_ul()
+            cells = [c.strip() for c in t.strip("|").split("|")]
+            if all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
+                continue                      # separator row
+            if not in_table:
+                out.append("<table><thead><tr>"
+                           + "".join("<th>%s</th>" % inline(c)
+                                     for c in cells)
+                           + "</tr></thead><tbody>")
+                in_table = True
+            else:
+                out.append("<tr>" + "".join("<td>%s</td>" % inline(c)
+                                            for c in cells) + "</tr>")
+        else:
+            close_ul(); close_table()
+            out.append("<p>%s</p>" % inline(t))
+    close_ul(); close_table()
+    return "\n".join(out)
+
+
+HTML_CSS = """
+:root { color-scheme: light dark; }
+body { font: 15px/1.65 -apple-system, 'PingFang SC', 'Microsoft YaHei',
+       system-ui, sans-serif; max-width: 1100px; margin: 24px auto;
+       padding: 0 18px; color: #1c1e21; background: #fafbfc; }
+h1 { border-bottom: 3px solid #2f6feb; padding-bottom: 8px; }
+h2 { margin-top: 34px; border-left: 4px solid #2f6feb; padding-left: 10px; }
+table { border-collapse: collapse; margin: 12px 0; width: 100%;
+        font-variant-numeric: tabular-nums; }
+th, td { border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; }
+th { background: #eef2f8; }
+tbody tr:nth-child(even) { background: #f3f5f8; }
+code { background: #eef1f4; border-radius: 4px; padding: 1px 5px;
+       font: 0.85em ui-monospace, 'SF Mono', Menlo, monospace;
+       word-break: break-all; }
+ul { padding-left: 22px; }
+.banner { display: flex; gap: 12px; flex-wrap: wrap; margin: 18px 0 6px; }
+.banner a { text-decoration: none; background: #2f6feb; color: #fff;
+            padding: 9px 16px; border-radius: 8px; font-weight: 600; }
+.banner a:hover { background: #1f57d0; }
+.meta { color: #57606a; font-size: 13px; }
+@media (prefers-color-scheme: dark) {
+  body { background: #0d1117; color: #e6edf3; }
+  th { background: #1d2733; } th, td { border-color: #30363d; }
+  tbody tr:nth-child(even) { background: #151b23; }
+  code { background: #21262d; } .meta { color: #8b949e; }
+}
+"""
+
+
+def emit_html(stamp: str, args, md: str, out_md: Path, out_json: Path,
+              served_name: str) -> Path:
+    banner = (
+        '<div class="banner">'
+        '<a href="%s" download>下载 Markdown 报告</a>'
+        '<a href="%s" download>下载 JSON 数据</a>'
+        '<a href="./">浏览 runs/ 全部产物（目录索引）</a>'
+        '</div>'
+        '<div class="meta">本页面与下载链接由 <code>http.server</code> 从 '
+        '<code>runs/</code> 目录提供服务；直接以文件打开时相对链接同样有效。'
+        '· 生成于 %s</div>' % (html_mod.escape(out_md.name),
+                               html_mod.escape(out_json.name),
+                               time.strftime("%Y-%m-%d %H:%M:%S")))
+    body = md_to_html(md)
+    doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
+           "<meta name=viewport content='width=device-width,initial-scale=1'>"
+           "<title>e2e cache benefit — %s</title><style>%s</style></head>"
+           "<body>%s\n%s\n</body></html>"
+           % (stamp, HTML_CSS, banner, body))
+    path = out_md.with_suffix(".html")
+    path.write_text(doc, encoding="utf-8")
+    return path
+
+
+def _port_open(port: int, host: str = "127.0.0.1") -> bool:
+    try:
+        with socket.create_connection((host, port), 0.3):
+            return True
+    except OSError:
+        return False
+
+
+def lan_ips() -> List[str]:
+    ips = set()
+    try:                                    # default-route interface IP
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sk.connect(("8.8.8.8", 80))
+        ips.add(sk.getsockname()[0])
+        sk.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None,
+                                       socket.AF_INET):
+            if not info[4][0].startswith("127."):
+                ips.add(info[4][0])
+    except OSError:
+        pass
+    return sorted(ips)
+
+
+def serve_report(runs_dir: Path, page_name: str, want_port: int,
+                 enabled: bool) -> Optional[int]:
+    """Detached `python3 -m http.server 0.0.0.0` over runs/.  Reuses an
+    existing report server (probes our page); otherwise binds want_port,
+    walking a few ports up on collision.  Returns the serving port."""
+    if not enabled:
+        return None
+    port = want_port
+    if _port_open(port):
+        try:                                # ours already running? reuse
+            from urllib.request import urlopen
+            with urlopen("http://127.0.0.1:%d/%s" % (port, page_name),
+                         timeout=1.5) as resp:
+                if resp.status == 200:
+                    log("reusing report server on port %d" % port)
+                    return port
+        except Exception:
+            pass                            # port busy with something else
+    for candidate in range(want_port, want_port + 10):
+        if _port_open(candidate):
+            continue
+        port = candidate
+        break
+    else:
+        log("no free port in %d..%d; skipping server"
+            % (want_port, want_port + 9))
+        return None
+    log_file = open(runs_dir / "report-server.log", "ab")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "http.server", str(port),
+         "--bind", "0.0.0.0", "--directory", str(runs_dir)],
+        stdout=log_file, stderr=log_file, start_new_session=True)
+    (runs_dir / "report-server.pid").write_text(str(proc.pid))
+    for _ in range(20):
+        if _port_open(port):
+            break
+        time.sleep(0.25)
+    else:
+        log("server did not come up on %d (see runs/report-server.log)"
+            % port)
+        return None
+    log("report server pid %d on 0.0.0.0:%d (runs/report-server.log)"
+        % (proc.pid, port))
+    for host in ["127.0.0.1"] + lan_ips():
+        log("  view: http://%s:%d/%s" % (host, port, page_name))
+    return port
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     argv, passthrough = split_passthrough(argv)
     ap = argparse.ArgumentParser(
@@ -555,6 +757,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--strict", action="store_true",
                     help="exit non-zero if any measured round attributes to "
                          "a tier other than its scenario")
+    ap.add_argument("--serve-port", type=int, default=REPORT_SERVER_PORT,
+                    metavar="PORT",
+                    help="http.server port over runs/ (default %d; "
+                         "reuses an alive report server)"
+                         % REPORT_SERVER_PORT)
+    ap.add_argument("--no-serve", action="store_true",
+                    help="generate the HTML report but do not start/reuse "
+                         "the HTTP server")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--dry-plan", action="store_true",
                     help="print the ordered command plan and exit "
@@ -682,9 +892,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                   for c in cells},
     }, ensure_ascii=False, indent=2, default=str))
 
+    out_html = emit_html(stamp, args, md, out_md, out_json,
+                         out_html_name(out_md))
+    port = serve_report(RUNS, out_html.name, args.serve_port,
+                        enabled=not args.no_serve)
+
     print(md)
     log("report: %s" % out_md)
     log("data:   %s" % out_json)
+    log("html:   %s" % out_html)
+    if port:
+        log("open:   http://%s:%d/%s" % (lan_ips()[0] if lan_ips()
+                                         else "127.0.0.1", port,
+                                         out_html.name))
 
     failed = [m for cell in cells for m in cells[cell]["measurements"]
               if m["expected_tier"] and not m["tier_ok"]]
