@@ -1,0 +1,24 @@
+# e2e ttft_benefit ladder workload @ ai4090:30000 (write_back era).
+# prompt_tokens MUST stay well above chunked_prefill_size: a page-aligned
+# prefix of 8128 (< 8192) matched nothing on host/L3 and measured a full
+# recompute after a proven placement (2026-12-04); 51201 hits every tier
+# (device 178ms / host 241ms / storage ~2.9s cold-load, all attributed).
+[run]
+label = "ttft-benefit"
+dataset = "datasets/dataset-Qwen3.8-27B-INT4-rows512-len1000000-77567833.ids"
+prompt_tokens = 51201
+num_requests = 1
+dataset_offset = 301   # untouched row: drop_cache does NOT clear L3,
+                       # a previously-warmed offset turns the miss round
+                       # into a storage hit (caught by the tier gate)
+decode_tokens = 8
+capture_raw = "first"
+verify_dataset = false
+
+[target]
+endpoint = "http://ai4090:30000"
+model = "Qwen3.8-27B-INT4-SGL"
+
+[telemetry]
+metrics = true
+server_info = true

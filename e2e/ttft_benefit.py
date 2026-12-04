@@ -78,6 +78,14 @@ def load_target(config_path: Path) -> Dict[str, Any]:
 
 
 def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
+    # L3 is not cleared by drop_cache, so each repeat may need its own
+    # untouched dataset row: --offset-stride shifts the whole repeat.
+    rep_extra: Dict[int, List[str]] = {}
+    if args.offset_stride:
+        base = int(args.base_offset)
+        for rep in range(1, args.repeats + 1):
+            rep_extra[rep] = ["--dataset-offset",
+                              str(base + (rep - 1) * args.offset_stride)]
     """One repeat = cold-drop, miss (recompute baseline), device warm+hit,
     then place+hit per lower layer.  Order is the KV's natural descent."""
     steps: List[Dict[str, Any]] = []
@@ -123,6 +131,7 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
     for step in steps:
         if step["kind"] == "run":
             # passthrough + --verbose are `run`-only; `control` has neither
+            step["args"] = step["args"] + rep_extra.get(step["repeat"], [])
             if args.passthrough:
                 step["args"] = step["args"] + list(args.passthrough)
             if args.verbose:
@@ -286,8 +295,11 @@ def render_markdown(stamp: str, args, agg: Dict[str, Any],
     L.append("# e2e TTFT benefit ladder — %s" % stamp)
     L.append("")
     L.append("- config: `%s` · endpoint `%s` · repeats %d · layers %s"
+             " · offset %s%s"
              % (args.config, args.endpoint, args.repeats,
-                ",".join(args.layers)))
+                ",".join(args.layers), args.base_offset,
+                (" stride %d" % args.offset_stride)
+                if args.offset_stride else ""))
     L.append("- 方法：每层 = place 轮（`--cache-layer X` 挤层）→ 同 rows 测量轮"
              "（无 flag）；miss 轮 = drop_cache 后首发；device 命中另有紧邻的"
              "预热轮（重启后 KV 下沉快于 CLI 间隔，miss 轮不能兼任预热）；"
@@ -367,6 +379,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="full ladder repetitions (median over repeats)")
     ap.add_argument("--layers", default="device,host,storage",
                     help="comma list subset of device,host,storage")
+    ap.add_argument("--offset-stride", type=int, default=0, metavar="N",
+                    help="repeat r uses dataset_offset = base + (r-1)*N. "
+                         "drop_cache does NOT clear L3: with stride 0 every "
+                         "repeat after the first recomputes a prefix the "
+                         "previous repeat parked in storage, so its 'miss' "
+                         "is really a storage hit (tier gate flags it). "
+                         "Use >= 12 (filler walk spans 11 rows).")
     ap.add_argument("--strict", action="store_true",
                     help="exit non-zero if any measured round attributes to "
                          "a tier other than its scenario")
@@ -389,6 +408,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         _die("config not found: %s" % args.config)
     target = load_target(args.config)
     args.endpoint = str(target["endpoint"])
+    try:
+        import tomllib
+    except ImportError:  # pragma: no cover
+        import tomli as tomllib
+    with open(args.config, "rb") as fh:
+        args.base_offset = int((tomllib.load(fh).get("run") or {})
+                               .get("dataset_offset", 0))
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     steps = build_steps(args, stamp)
