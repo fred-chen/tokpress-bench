@@ -1194,3 +1194,80 @@ def test_single_get_classifies_present_wrong_hash_as_corrupt():
     assert (res.ok, res.fail) == (1, 1)
     assert (res.absent, res.corrupt) == (0, 1)
     assert any("sha256 mismatch: k1" in e for e in res.errors)
+
+
+# ------------------------------------------------------- NoF data path ----
+def test_hugetlb_alloc_fails_loudly_without_support():
+    # offline test host: no libc.so.6 / no hugepages -- must raise
+    # BenchError with admin guidance, never crash or silently continue
+    with pytest.raises(mc.BenchError):
+        mc._hugetlb_alloc(1024 * 1024)
+
+
+def test_rc_norm():
+    assert mc._rc_norm(0) == 0
+    assert mc._rc_norm([0, 0, 0]) == 0
+    assert mc._rc_norm([0, -800, 0]) == -800
+    assert mc._rc_norm([]) == -1
+    assert mc._rc_norm("x") == -1
+
+
+def test_remove_key_force_fallback():
+    class LeaseGuarded:
+        # a100 NoF keys: plain remove -> -706, force=True -> removed
+        def __init__(self):
+            self.calls = []
+
+        def remove(self, key, force=False):
+            self.calls.append((key, force))
+            return 1 if force else -706
+
+    store = LeaseGuarded()
+    assert mc._remove_key(store, "k") is True
+    assert store.calls == [("k", False), ("k", True)]
+
+    class NoForceParam:
+        def remove(self, key):          # older wheel: TypeError on force
+            return -706
+
+    assert mc._remove_key(NoForceParam(), "k") is False
+
+
+def test_nof_placement_without_wheel_fails_at_init():
+    # no mooncake wheel on the offline host: requesting NoF placement
+    # must fail fast with the actionable BenchError, not half-configure
+    with pytest.raises(mc.BenchError):
+        mc.BenchRunner(object(), _targets(), mc.BenchConfig(
+            value_bytes=64, nof_replica_num=1), "t")
+
+
+def test_nof_path_not_built_without_placement():
+    runner = mc.BenchRunner(object(), _targets(), mc.BenchConfig(
+        value_bytes=64), "t")
+    assert runner.nof is None and runner._nof_missing == []
+
+
+def test_nof_get_reads_bytes_not_rc():
+    """batch_get_into returns BYTES READ per key on success (measured
+    [1048576] for 1MB), not a zero rc.  Full length -> data returned;
+    negative/short -> None."""
+    import ctypes
+
+    class FakeStore:
+        def batch_get_into(self, keys, ptrs, sizes):
+            return [sizes[0], -800]
+
+    path = mc.NofDataPath.__new__(mc.NofDataPath)  # skip hugepage init
+    path.vb = 4
+    path.recvs = [(0x1000, 8)]
+    path.store = FakeStore()
+    # string_at on a raw pointer would segfault; verify only the
+    # interpretation branch by monkeypatching string_at
+    orig = ctypes.string_at
+    ctypes.string_at = lambda ptr, size: b"xxxx"
+    try:
+        out = path.get(["a", "b"], 0)
+    finally:
+        ctypes.string_at = orig
+    assert out[0] == b"xxxx"     # 4 == vb -> success, data returned
+    assert out[1] is None        # -800 -> failure

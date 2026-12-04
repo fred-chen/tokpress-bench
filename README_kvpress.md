@@ -438,6 +438,40 @@ write_back 两种策略下都全量重算、tier 列从不出现 `host` 或 `sto
 无法 import；大页（~99GB free）与 NoF fabric 路由（enp141s0/enp186s0）宿主机都具备，
 缺的只是兼容的 wheel 运行环境。**要压后端层：进引擎容器跑 bench，或在具备
 USE_NOF 构建的节点上跑**；工具侧的放置镜像/预检/归因已就位，换对 wheel 即测得。
+
+### NoF 压测配方（已在 a100 引擎容器内实测跑通，2026-12-05）
+
+NoF 数据面对客户端有硬性要求（全部实测坐实）：**USE_NOF 构建的 wheel** +
+SPDK 环境（`MC_STORE_REGISTER_SPDK=1` 等）+ **大页-backed 的注册缓冲**——
+wheel 的 put_batch 暂存内存没进 SPDK 翻译表（rc=-800 "No translation for
+ptr"），普通 malloc 页注册大页域会被 `ibv_reg_mr` 拒绝；且 NoF 副本的
+`remove` 被租约/复制任务守卫拒绝（-706），清理必须 `force=True`。
+工具已内置整条 **NoF 零拷贝路径**（`NofDataPath`）：MAP_HUGETLB 缓冲 →
+`register_buffer` → `batch_put_from/batch_get_into` + ReplicateConfig，
+与引擎集成层（`mooncake_nof_store.py`）同款调用形态；`batch_get_into`
+按"读回字节数"判成功（实测成功返回 `[1048576]` 而非 0）。
+
+```bash
+# 在 a100 宿主机上（代码已在容器 /tmp/kvpress-bench）：
+docker exec -w /tmp/kvpress-bench sglang-nof-portable \
+  /opt/sglang/bin/python ./kvpress mooncake bench \
+  --endpoint http://127.0.0.1:19000 \
+  --objects 64 --value-size 1mb --segment-size 0 \
+  --phases put_batch,get_batch,batch_is_exist
+```
+
+放置自动镜像引擎（`replica_num=0 nof_replica_num=1`，报告 placement 行
+标注来源）；预检先投 1 个 probe key 验证 NoF 写路径；`--segment-size 0`
+（纯客户端）可少一次 master segment 挂载 RPC。实测（2026-12-05）：
+4 对象单发 put/get/exist 全 4/4（get sha256 全验通过，NoF 读 ~3ms/MB）；
+64 对象批处理三相全 64/64（put 3.08ms/项、get 2.12ms/项），清理 64/64
+（force remove），Read tier split 全部归因 `NVMe-oF (placement)`。
+
+已知边界：① `--seconds` 计时模式暂不支持 NoF 放置（注册缓冲回收未实现，
+显式拒绝）；② master 高负载下偶发 RPC 超时（task_poll_failed，实测为
+瞬时现象，重跑即可）；③ 大页是消耗品——bench 客户端按
+`并发×(value+batch×value)` 占用空闲大页，耗尽时预检前即报带指引的
+BenchError（预留大页是管理员动作，工具只消费不配置）。
 - **数据面双通道，自动降级**（`--transport auto|native|rest`）：
 
   | 通道 | 条件 | 说明 |

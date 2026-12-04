@@ -728,6 +728,158 @@ def make_replicate_config(replica_num: Optional[int],
     return config
 
 
+_HUGETLB_MMAP_FLAGS = 0x02 | 0x20 | 0x40000   # PRIVATE|ANONYMOUS|HUGETLB
+
+
+def _hugetlb_alloc(size: int) -> Tuple[int, int]:
+    """Allocate a hugepage-backed, 2MB-aligned buffer for NoF/SPDK
+    registration.  SPDK registers the whole containing 2MB pages and they
+    must be hugepage-backed -- plain malloc memory fails ibv_reg_mr
+    (measured 2026-12-05 on a100).  This only CONSUMES free hugepages;
+    reserving them is an admin-level machine action (vm.nr_hugepages)."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        hp = 2 * 1024 * 1024
+        size = max(hp, (int(size) + hp - 1) // hp * hp)
+        addr = libc.mmap(None, size, 3, _HUGETLB_MMAP_FLAGS, -1, 0)
+        if addr is None or addr == ctypes.c_void_p(-1).value:
+            errno = ctypes.get_errno()
+            raise BenchError(
+                "MAP_HUGETLB mmap failed (errno %d): NoF placement needs "
+                "hugepage-backed buffers and this host has no free "
+                "hugepages. Reserving them is an admin action "
+                "(vm.nr_hugepages; check HugePages_Free in /proc/meminfo). "
+                "Needed here: %s." % (errno, format_bytes(size)))
+        return int(addr), size
+    except BenchError:
+        raise
+    except Exception as exc:                     # noqa: BLE001
+        raise BenchError(
+            "NoF hugepage allocation failed (%s: %s). NoF placement needs "
+            "hugepage-backed buffers; see vm.nr_hugepages."
+            % (type(exc).__name__, exc))
+
+
+def _rc_norm(rc: Any) -> int:
+    """Normalize a wheel rc (int or per-key list) to one overall code."""
+    if isinstance(rc, (list, tuple)):
+        vals = []
+        for x in rc:
+            try:
+                vals.append(int(x))
+            except (TypeError, ValueError):
+                vals.append(-1)
+        if not vals:
+            return -1
+        for v in vals:
+            if v != 0:
+                return v          # first failing rc, not vals[0]
+        return 0
+    try:
+        return int(rc)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _remove_key(store: Any, key: str) -> bool:
+    """Remove one key, tolerating both remove() return spellings and the
+    NoF lease guard: NoF-replica keys are rejected by plain remove (-706)
+    and need force=True (skips lease/replication checks; measured
+    2026-12-05 on a100 -- without it bench cleanup silently leaves keys
+    behind).  Wheels without the force parameter fall back."""
+    try:
+        rc = store.remove(key)
+    except TypeError:
+        rc = None
+    except Exception:                            # noqa: BLE001
+        return False
+    if rc in (0, 1):
+        return True
+    try:
+        rc = store.remove(key, force=True)
+    except TypeError:
+        return False
+    except Exception:                            # noqa: BLE001
+        return False
+    return rc in (0, 1)
+
+
+class NofDataPath:
+    """Zero-copy data path for NVMe-oF placement (a100-style nof masters).
+
+    The wheel's staged put_batch memory is NOT registered with SPDK, so
+    NoF replicas fail at transfer submit (rc=-800, "No translation for
+    ptr"); registering plain malloc pages fails ibv_reg_mr because SPDK
+    requires hugepage-backed pages.  This path mirrors the engine's own
+    integration exactly: MAP_HUGETLB buffers -> store.register_buffer()
+    -> batch_put_from/batch_get_into with ReplicateConfig(nof_replica_num
+    =1).  All bench keys share one value, so every put reads from the
+    single registered send buffer; each worker thread gets its own
+    registered receive buffer.
+    """
+
+    def __init__(self, store: Any, value: bytes, recv_slots: int,
+                 recv_each: int, config: Any):
+        import ctypes
+        self.store = store
+        self.vb = len(value)
+        self.recv_each = max(self.vb, int(recv_each))
+        self.config = config
+        self.send_ptr, self.send_size = _hugetlb_alloc(self.vb)
+        ctypes.memmove(self.send_ptr, value, self.vb)
+        rc = _rc_norm(store.register_buffer(self.send_ptr, self.send_size))
+        if rc != 0:
+            raise BenchError("NoF register_buffer(send) failed rc=%s" % rc)
+        self.recvs: List[Tuple[int, int]] = []
+        for _ in range(max(1, recv_slots)):
+            ptr, size = _hugetlb_alloc(self.recv_each)
+            rc = _rc_norm(store.register_buffer(ptr, size))
+            if rc != 0:
+                raise BenchError(
+                    "NoF register_buffer(recv slot) failed rc=%s" % rc)
+            self.recvs.append((ptr, size))
+
+    def put(self, keys: Sequence[str]) -> Any:
+        return self.store.batch_put_from(
+            list(keys), [self.send_ptr] * len(keys),
+            [self.vb] * len(keys), self.config)
+
+    def get(self, keys: Sequence[str],
+            slot: int = 0) -> List[Optional[bytes]]:
+        import ctypes
+        base, _size = self.recvs[slot % len(self.recvs)]
+        keys = list(keys)
+        rcs = self.store.batch_get_into(
+            keys, [base + i * self.vb for i in range(len(keys))],
+            [self.vb] * len(keys))
+        per_key = isinstance(rcs, (list, tuple)) and len(rcs) == len(keys)
+        out: List[Optional[bytes]] = []
+        for i in range(len(keys)):
+            v = rcs[i] if per_key else rcs
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                n = -1
+            # batch_get_into returns BYTES READ per key on success
+            # (measured 2026-12-05: [1048576] for a 1MB object), not a
+            # zero rc -- reading it as an rc mislabels every successful
+            # NoF read as a hash failure.  Full length = success; a
+            # scalar 0 is accepted for wheels that spell it that way.
+            ok = (n == self.vb) or (not per_key and n == 0)
+            out.append(ctypes.string_at(base + i * self.vb, self.vb)
+                       if ok else None)
+        return out
+
+    def close(self) -> None:
+        for ptr, size in [(self.send_ptr, self.send_size)] + self.recvs:
+            try:
+                self.store.unregister_buffer(ptr, size)
+            except Exception:                    # noqa: BLE001
+                pass
+
+
 def make_store(targets: MooncakeTargets, segment_bytes: int,
                verbose: bool = False,
                local_buffer: Optional[int] = None,
@@ -741,6 +893,11 @@ def make_store(targets: MooncakeTargets, segment_bytes: int,
     hardcoded "" -- fine for tcp, fatal for rdma).
     """
     store_cls = import_store_class()
+    # 1 Hz client-metric dumps flood stderr on deployments that set
+    # MC_STORE_CLIENT_METRIC_INTERVAL=1 (a100's container does): the bench
+    # does not need periodic reports -- the wheel still prints its
+    # teardown summary.  Keep the env for the parent, quiet the child.
+    os.environ.pop("MC_STORE_CLIENT_METRIC_INTERVAL", None)
     store = store_cls()
     hostname = (os.environ.get("LOCAL_HOSTNAME")
                 or os.environ.get("MOONCAKE_LOCAL_HOSTNAME")
@@ -1054,6 +1211,10 @@ class BenchRunner:
             getattr(cfg, "dfs_replica_num", None))
         self._placement_warned = False
         self.placement_warnings: List[str] = []
+        self.nof = None
+        self._nof_missing: List[str] = []
+        if (getattr(cfg, "nof_replica_num", None) or 0) > 0:
+            self.nof, self._nof_missing = self._build_nof_path(store)
 
     def key(self, phase: str, worker: int, seq: int) -> str:
         return "kvpress-bench/%s/%s/%s/%d/%d" % (self.cfg.label, self.stamp,
@@ -1108,6 +1269,35 @@ class BenchRunner:
         self._placement_fallback_warn()
         return self.store.put(key, self.value)
 
+    def _build_nof_path(self, store: Any) -> Tuple[Optional[Any], List[str]]:
+        """NoF zero-copy data path, or (None, missing-capability list).
+        Hugepage/registration failures raise BenchError with admin
+        guidance -- before any write, not mid-bench."""
+        missing = [m for m in ("register_buffer", "batch_put_from",
+                               "batch_get_into")
+                   if not hasattr(store, m)]
+        try:
+            from mooncake.store import ReplicateConfig
+            if not hasattr(ReplicateConfig(), "nof_replica_num"):
+                missing.append("ReplicateConfig.nof_replica_num")
+        except ImportError:
+            missing.append("mooncake.store.ReplicateConfig")
+        if missing:
+            return None, missing
+        config = make_replicate_config(
+            self.cfg.replica_num, self.cfg.nof_replica_num,
+            getattr(self.cfg, "dfs_replica_num", None))
+        recv_each = max(1, self.cfg.value_bytes) \
+            * max(1, self.cfg.batch_size)
+        try:
+            return NofDataPath(store, self.value,
+                               max(1, self.cfg.concurrency), recv_each,
+                               config), []
+        except BenchError as exc:
+            raise BenchError(
+                "NoF data-path setup failed (nof_replica_num=%s): %s"
+                % (self.cfg.nof_replica_num, exc))
+
     # candidate wheel spellings per batch op -- shipped wheels mix styles:
     # 0.3.14 non-cuda has put_batch + batch_is_exist + get_batch_buffer,
     # older source builds exposed get_batch.  Probed, not guessed; see
@@ -1150,19 +1340,26 @@ class BenchRunner:
                 t0 = time.perf_counter()
                 try:
                     if single == "put":
-                        vals = [self.value] * len(group)
-                        rc = self._put_call(api, group, vals)
-                        good = rc == 0
+                        if self.nof is not None:
+                            rc = self.nof.put(group)
+                            good = _rc_norm(rc) == 0
+                        else:
+                            vals = [self.value] * len(group)
+                            rc = self._put_call(api, group, vals)
+                            good = rc == 0
                         if good:
                             written.extend(group)
                         elif len(errs) < 5:
                             errs.append("put_batch rc=%s: %d keys"
                                         % (rc, len(group)))
                     elif single == "get":
-                        try:
-                            got = api(keys=group)
-                        except TypeError:
-                            got = api(group)
+                        if self.nof is not None:
+                            got = self.nof.get(group, worker_id)
+                        else:
+                            try:
+                                got = api(keys=group)
+                            except TypeError:
+                                got = api(group)
                         good = isinstance(got, (list, tuple)) and \
                             len(got) == len(group)
                         if good and external:
@@ -1307,12 +1504,18 @@ class BenchRunner:
                 t0 = time.perf_counter()
                 try:
                     if phase == "put":
-                        rc = self._single_put(key)
+                        if self.nof is not None:
+                            rc = _rc_norm(self.nof.put([key]))
+                        else:
+                            rc = self._single_put(key)
                         good = rc == 0
                         if not good and len(errs) < 5:
                             errs.append("put rc=%s: %s" % (rc, key))
                     elif phase == "get":
-                        data = self.store.get(key)
+                        if self.nof is not None:
+                            data = self.nof.get([key], worker_id)[0]
+                        else:
+                            data = self.store.get(key)
                         if external:      # foreign values: presence, not sha
                             good = True
                             if data:
@@ -1461,6 +1664,11 @@ class BenchRunner:
         cluster capacity wall; readers cycle a pre-seeded pool.  Repeated
         failures trip a circuit breaker instead of spamming for the full
         duration."""
+        if self.nof is not None:
+            raise BenchError(
+                "--seconds timed mode does not support NoF placement yet "
+                "(registered-buffer recycling is unimplemented); use "
+                "fixed --objects counts")
         if phase in BATCH_PHASES:
             return self._timed_batch_phase(phase)
         res = PhaseResult(phase=phase)
@@ -2041,15 +2249,19 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
         probe_rc = None
         probe_err = None
         try:
-            probe_rc = runner._put_call(
-                runner._batch_api(store, "put"), [probe_key], [b"\x00" * 4096])
+            if runner.nof is not None:
+                probe_rc = _rc_norm(runner.nof.put([probe_key]))
+            else:
+                probe_rc = runner._put_call(
+                    runner._batch_api(store, "put"), [probe_key],
+                    [b"\x00" * 4096])
         except Exception as exc:                # noqa: BLE001
             probe_err = "%s: %s" % (type(exc).__name__, str(exc)[:160])
         if probe_rc != 0 or probe_err:
-            try:
-                store.remove(probe_key)
-            except Exception:                   # noqa: BLE001
-                pass
+            _remove_key(store, probe_key)
+            if runner._nof_missing:
+                probe_err = ((probe_err or "") + " | wheel lacks: %s"
+                             % ", ".join(runner._nof_missing))
             raise BenchError(
                 "backend-tier placement preflight FAILED "
                 "(replica_num=%s nof_replica_num=%s dfs_replica_num=%s; "
@@ -2070,11 +2282,9 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
                 % (cfg.replica_num, cfg.nof_replica_num,
                    cfg.dfs_replica_num, probe_rc,
                    (" err=%s" % probe_err) if probe_err else ""))
-        try:
-            store.remove(probe_key)
-        except Exception:                       # noqa: BLE001
+        if not _remove_key(store, probe_key):
             warnings.append("placement preflight key %s could not be "
-                            "removed (4KB; harmless)" % probe_key)
+                            "removed (single key; harmless)" % probe_key)
     phases = [normalize_phase(x) for x in cfg.phases]
 
     # preflight every phase's API now, before any write touches the store
@@ -2192,6 +2402,8 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
             written_keys.extend(timed_keys)     # incl. recycle leftovers
                                                 # and reader seed keys
 
+    if runner.nof is not None:
+        runner.nof.close()
     written = (written_keys if timed
                else runner.all_written_keys(plans))
     removed = 0
@@ -2201,8 +2413,10 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
             try:
                 # remove()'s return spelling differs across wheel builds
                 # (0 = success code vs 1 = removed count); existence after
-                # the call is the ground truth either way.
-                if store.remove(key) == 0 or store.is_exist(key) == 0:
+                # the call is the ground truth either way.  NoF-replica
+                # keys are lease-guarded (-706 without force=True --
+                # _remove_key handles both spellings and the guard).
+                if _remove_key(store, key) or store.is_exist(key) == 0:
                     removed += 1
                 else:
                     cleanup_fail += 1
@@ -2289,6 +2503,12 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
             format_bytes(tiers.get("master_dfs_allocated_bytes")),
             format_bytes(tiers["master_dfs_total_capacity_bytes"]),
             tiers.get("master_dfs_file_count"))
+    if runner.nof is not None:
+        detected["nof data path"] = (
+            "zero-copy, registered hugepage buffers (send %s + %d recv "
+            "slots x %s)" % (format_bytes(runner.nof.send_size),
+                             len(runner.nof.recvs),
+                             format_bytes(runner.nof.recv_each)))
     if ext_total:
         detected["read source"] = ("existing cluster keyspace (%d keys, %d "
                                    "sampled; values foreign, sha skipped)"
