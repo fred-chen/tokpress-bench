@@ -4,10 +4,14 @@
 推理引擎端点（不 import kvpress 内部模块，内部重构不影响它们），
 产出控制台摘要 + `runs/e2e-<name>-<stamp>.md/.json` 双报告。
 
-## #1 `ttft_benefit.py` — 纯 TTFT 收益阶梯
+## #1 `cache_benefit.py` — 缓存层收益阶梯（TTFT + 端到端吞吐）
 
-测 storage / host / HBM(device) 命中相对**重算**的 TTFT 收益，以及每层相对
-**上一层**的边际收益（收益递减验证）。一个脚本跑完整条阶梯。
+测 storage / host / HBM(device) 命中相对**重算**的 TTFT 收益，每层相对
+**上一层**的边际收益（收益递减验证），以及报告末尾跨全部扫描点的
+**端到端 prefill tok/s 与 decode tok/s 收益**（服务端 wall 口径，相对重算
+的 ×倍数）。一个脚本跑完三维扫描：`--prompt-tokens` × `--concurrency` ×
+`--decode-tokens`，均为逗号列表（默认 51201 / 1 / 8）。
+（原名 ttft_benefit.py，2026-12-04 更名，因已不止 TTFT。）
 
 每个 repeat 以 `control drop_cache --include-storage` 起步——device + host +
 L3（Mooncake）全部 KV 键清空，因此重算轮是**真冷**，同一批 dataset rows
@@ -26,18 +30,18 @@ L3（Mooncake）全部 KV 键清空，因此重算轮是**真冷**，同一批 d
 每轮用 analysis JSON 的 `attributions[].tier` 做归属门禁，错位即 ⚠
 （`--strict` 直接非零退出）。
 
-扫描：`--prompt-tokens` 逗号分隔的前缀长度列表（默认 51201）、
-`--concurrency` 逗号分隔的并发请求数列表（默认 1）。每个 (长度 × 并发)
-组合跑完整阶梯，各自出收益汇总，报告含跨组合总览矩阵。
+每个 (长度 × 并发 × decode) 组合跑完整阶梯，各自出收益汇总；报告含
+跨组合 TTFT 总览矩阵与吞吐收益总表。透传区不能再放 `--prompt-tokens /
+--num-requests / --decode-tokens`（与扫描维冲突，脚本直接拒收）。
 
 ```bash
-./e2e/ttft_benefit.py --config experiments/ttft-benefit-ai4090.toml       # 51201×1
-./e2e/ttft_benefit.py --config ... --prompt-tokens 16384,51201,200000     # 长度扫描
-./e2e/ttft_benefit.py --config ... --concurrency 1,4                      # 并发扫描
-./e2e/ttft_benefit.py --config ... --repeats 3 --strict                   # 3 轮取中位
-./e2e/ttft_benefit.py --config ... --dry-plan                             # 只打印计划
-./e2e/ttft_benefit.py --config ... --layers host,storage                  # 子集
-./e2e/ttft_benefit.py --config ... -- --decode-tokens 8                   # 透传 run 参数
+./e2e/cache_benefit.py --config experiments/ttft-benefit-ai4090.toml        # 51201×1×8
+./e2e/cache_benefit.py --config ... --prompt-tokens 16384,51201,200000      # 长度扫描
+./e2e/cache_benefit.py --config ... --concurrency 1,4                       # 并发扫描
+./e2e/cache_benefit.py --config ... --decode-tokens 1,64,256                # decode 扫描
+./e2e/cache_benefit.py --config ... --repeats 3 --strict                    # 3 轮取中位
+./e2e/cache_benefit.py --config ... --dry-plan                              # 只打印计划
+./e2e/cache_benefit.py --config ... --layers host,storage                   # 子集
 ```
 
 代表结果（`runs/e2e-ttft-benefit-20261204-144912.md`，51201×1，repeats=3，
@@ -64,3 +68,9 @@ L3（Mooncake）全部 KV 键清空，因此重算轮是**真冷**，同一批 d
    教训）。脚本对 <256 直接拒收，建议扫描值 ≥ 16384。
 4. **`--include-storage` 是全局清理**：清空 Mooncake 里所有 KV 键
    （不只本次 rows），跑前确认集群没有别人依赖 L3 数据。
+5. **L3 purge 是异步的且有竞态**：`drop_cache --include-storage` 返回
+   200 后 master 侧 remove_all 仍可能数十秒不生效；上一 cell 存储轮的
+   异步备份/SSD 迁移还可能复活键（12-04 实测：purge 后 2s、20s 的 miss
+   轮都仍 storage 命中，≥30s 空闲后才是真冷）。阶梯因此内置自愈：
+   miss 轮归属异常 → 加等 30s → 重 purge → 重跑（上限 2 次），归属
+   门禁与 `--strict` 兜底；被取代的污染尝试只进证据链（不参与聚合）。

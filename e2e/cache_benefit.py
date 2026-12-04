@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""e2e #1 — pure TTFT benefit ladder: recompute vs device/host/storage hit.
+"""e2e #1 — cache-tier benefit ladder: recompute vs device/host/storage hits.
+
+Renamed from ttft_benefit.py (2026-12-04): beyond TTFT it now reports the
+end-to-end PREFILL and DECODE token/s benefit of every hit tier against
+recompute, and sweeps three dimensions, each a comma-separated list:
+
+    --prompt-tokens   prefix lengths        (default 51201)
+    --concurrency     concurrent requests   (default 1)
+    --decode-tokens   decode lengths        (default 8)
 
 Built on top of the core tools only: every request round is one
 ``kvpress run`` subprocess call and every cold reset is one
@@ -7,30 +15,29 @@ Built on top of the core tools only: every request round is one
 all cleared, so each repeat measures a genuine recompute on the SAME
 dataset rows — no offset juggling needed).
 
-Round protocol per (prompt-tokens, concurrency) cell, per repeat:
+Round protocol per (length, concurrency, decode) cell, per repeat:
 
     recompute   drop_cache --include-storage -> run        tier=miss
     device hit  warm round (same window) -> run            tier=device
     host hit    run --cache-layer host (place) -> run      tier=host
     storage hit run --cache-layer storage(place) -> run    tier=storage
 
-Sweeps: --prompt-tokens 51201[,…] and --concurrency 1[,…] — every
-combination runs its own full ladder and gets its own benefit summary,
-so the tier gains can be compared across prefix sizes and batch widths.
-
 Per cell the report shows:
-  * benefit vs recompute          TTFT_miss   - TTFT_layer
-  * gain vs the layer above it    TTFT_above  - TTFT_layer
-and the overall diminishing-return verdict.
+  * TTFT benefit vs recompute       TTFT_miss  - TTFT_layer
+  * marginal gain vs the layer above it, with the diminishing-return verdict
+and at the end, across all cells:
+  * end-to-end prefill tok/s and decode tok/s per tier, each as an
+    x-multiple over the recompute baseline (server-measured summary:
+    prefill_tokens_per_s / completion_tokens_per_s from the analysis JSON).
 
-Output: console + runs/e2e-ttft-benefit-<stamp>.md + .json.
+Output: console + runs/e2e-cache-benefit-<stamp>.md + .json.
 
 Usage:
-    ./e2e/ttft_benefit.py --config experiments/ttft-benefit-ai4090.toml
-    ./e2e/ttft_benefit.py --config ... --prompt-tokens 8192,51201,200000
-    ./e2e/ttft_benefit.py --config ... --concurrency 1,4 --repeats 2 --strict
-    ./e2e/ttft_benefit.py --config ... --dry-plan          # no network
-    ./e2e/ttft_benefit.py --config ... -- --decode-tokens 8   # passthrough
+    ./e2e/cache_benefit.py --config experiments/ttft-benefit-ai4090.toml
+    ./e2e/cache_benefit.py --config ... --prompt-tokens 8192,51201,200000
+    ./e2e/cache_benefit.py --config ... --concurrency 1,4 --decode-tokens 1,64
+    ./e2e/cache_benefit.py --config ... --dry-plan          # no network
+    ./e2e/cache_benefit.py --config ... -- --decode-tokens 8   # passthrough
 
 Python stdlib only; no imports from kvpress itself (black-box by design —
 an e2e script must survive internal refactors).
@@ -53,14 +60,30 @@ RUNS = ROOT / "runs"
 
 LAYERS = ("device", "host", "storage")
 SCENARIOS = ("miss",) + LAYERS
+# measured rounds reported in the tier tables (warm/place are informational)
+MEASURED = SCENARIOS
+# L3 clear is ASYNC and can LOSE races: the master may still serve a
+# remove_all'd prefix for tens of seconds, and the previous cell's storage
+# round re-backs KV while its own async SSD-offload migration can resurrect
+# keys after the removal (2026-12-04: miss 2s and 20s after 200-OK purges
+# both storage-hit; 30s+ idle purge then measured a genuine 10.9s recompute).
+# Fixed sleeps are guesses, so the ladder SELF-HEALS: a miss round that
+# attributes to anything but `miss` triggers settle -> re-purge -> longer
+# grace -> re-run, up to MISS_RETRIES times (contaminated attempts cost
+# <1s each; a clean cold round costs the full recompute).  The tier gate
+# and --strict remain the backstop if contamination somehow persists.
+PRE_SETTLE_S = 5
+PURGE_GRACE_S = 15
+MISS_RETRIES = 2
+RETRY_EXTRA_WAIT_S = 30
 
 
 def log(msg: str) -> None:
-    print("[e2e.ttft] %s" % msg, file=sys.stderr, flush=True)
+    print("[e2e.cache] %s" % msg, file=sys.stderr, flush=True)
 
 
 def _die(msg: str, code: int = 2) -> None:
-    print("[e2e.ttft] FATAL: %s" % msg, file=sys.stderr)
+    print("[e2e.cache] FATAL: %s" % msg, file=sys.stderr)
     sys.exit(code)
 
 
@@ -97,58 +120,66 @@ def parse_int_list(name: str, raw: str) -> List[int]:
         _die("--%s expects comma-separated integers, got %r" % (name, raw))
     if not values:
         _die("--%s is empty" % name)
+    if any(v < 1 for v in values):
+        _die("--%s values must be >= 1" % name)
     if name == "prompt-tokens" and any(v < 256 for v in values):
         _die("--prompt-tokens values must be >= 256 (page-aligned tiers "
              "and the L3 match threshold need real prefixes; short prompts "
              "measure recomputes, see the 8192 lesson of 2026-12-04)")
-    if any(v < 1 for v in values):
-        _die("--%s values must be >= 1" % name)
     return values
 
 
-def cell_name(length: int, conc: int) -> str:
-    return "len%dxc%d" % (length, conc)
+def cell_name(length: int, conc: int, decode: int) -> str:
+    return "len%dxc%dxd%d" % (length, conc, decode)
 
 
 def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
-    """For every (length, conc) cell, every repeat: full cold ladder.
-    drop_cache --include-storage resets device+host+L3, so the same dataset
-    window may be reused by every cell and repeat."""
+    """For every (length, concurrency, decode) cell, every repeat: the full
+    cold ladder.  drop_cache --include-storage resets device+host+L3, so the
+    same dataset window may be reused by every cell and repeat."""
     steps: List[Dict[str, Any]] = []
     for length in args.prompt_list:
         for conc in args.concurrency_list:
-            cell = cell_name(length, conc)
-            for rep in range(1, args.repeats + 1):
-                def lab(scenario: str) -> str:
-                    return "e2e-ttftb-%s-%s-r%d-%s" % (stamp, cell, rep,
-                                                       scenario)
+            for decode in args.decode_list:
+                cell = cell_name(length, conc, decode)
+                for rep in range(1, args.repeats + 1):
+                    def lab(scenario: str) -> str:
+                        return "e2e-cb-%s-%s-r%d-%s" % (stamp, cell, rep,
+                                                        scenario)
 
-                def run(scenario: str, extra: Optional[List[str]] = None
-                        ) -> Dict[str, Any]:
-                    return {"kind": "run", "scenario": scenario,
-                            "repeat": rep, "cell": cell,
-                            "label": lab(scenario),
-                            "args": ["run", "--config", str(args.config),
-                                     "--label", lab(scenario),
-                                     "--prompt-tokens", str(length),
-                                     "--num-requests", str(conc)]
-                                    + (extra or [])}
+                    def run(scenario: str, extra: Optional[List[str]] = None
+                            ) -> Dict[str, Any]:
+                        return {"kind": "run", "scenario": scenario,
+                                "repeat": rep, "cell": cell,
+                                "label": lab(scenario),
+                                "args": ["run", "--config", str(args.config),
+                                         "--label", lab(scenario),
+                                         "--prompt-tokens", str(length),
+                                         "--num-requests", str(conc),
+                                         "--decode-tokens", str(decode)]
+                                        + (extra or [])}
 
-                steps.append({"kind": "control", "scenario": "drop",
-                              "repeat": rep, "cell": cell,
-                              "args": ["control", "drop_cache",
-                                       "--include-storage",
-                                       "--endpoint", args.endpoint]})
-                steps.append(run("miss"))
-                if "device" in args.layers:
-                    steps.append(run("warm-device"))
-                    steps.append(run("device"))
-                for layer in LAYERS:
-                    if layer == "device" or layer not in args.layers:
-                        continue
-                    steps.append(run("place-" + layer,
-                                     ["--cache-layer", layer]))
-                    steps.append(run(layer))
+                    steps.append({"kind": "wait", "seconds": PRE_SETTLE_S,
+                                  "repeat": rep, "cell": cell,
+                                  "reason": "settle before purge"})
+                    steps.append({"kind": "control", "scenario": "drop",
+                                  "repeat": rep, "cell": cell,
+                                  "args": ["control", "drop_cache",
+                                           "--include-storage",
+                                           "--endpoint", args.endpoint]})
+                    steps.append({"kind": "wait", "seconds": PURGE_GRACE_S,
+                                  "repeat": rep, "cell": cell,
+                                  "reason": "L3 remove_all propagation"})
+                    steps.append(run("miss"))
+                    if "device" in args.layers:
+                        steps.append(run("warm-device"))
+                        steps.append(run("device"))
+                    for layer in LAYERS:
+                        if layer == "device" or layer not in args.layers:
+                            continue
+                        steps.append(run("place-" + layer,
+                                         ["--cache-layer", layer]))
+                        steps.append(run(layer))
     for step in steps:
         if step["kind"] == "run":
             if args.passthrough:
@@ -197,17 +228,27 @@ def measure_step(step: Dict[str, Any]) -> Dict[str, Any]:
     if path is None:
         _die("no analysis JSON produced for label %s" % step["label"])
     doc = json.loads(path.read_text())
-    ttft = (doc.get("run") or {}).get("summary", {}).get("ttft_ms") or {}
+    summary = (doc.get("run") or {}).get("summary") or {}
+    ttft = summary.get("ttft_ms") or {}
     attribs = doc.get("attributions") or []
     tiers = [a.get("tier") for a in attribs]
     cfg = (doc.get("run") or {}).get("config") or {}
-    measured = step["scenario"] in SCENARIOS
+    measured = step["scenario"] in MEASURED
+    # end-to-end throughput, server-measured (wall-clock definitions:
+    # prefill = prompt tokens / wall, decode = completion tokens / wall).
+    # Fall back across the two equivalent prefill keys older/newer builds
+    # may emit.
+    prefill_tps = summary.get("prefill_tokens_per_s")
+    if prefill_tps is None:
+        prefill_tps = summary.get("prompt_tokens_per_s")
     return {
         "scenario": step["scenario"], "repeat": step["repeat"],
         "cell": step["cell"],
         "label": step["label"], "analysis_path": str(path),
         "ttft_mean_ms": ttft.get("mean"), "ttft_p50_ms": ttft.get("p50"),
         "ttft_p95_ms": ttft.get("p95"),
+        "prefill_tokens_per_s": prefill_tps,
+        "decode_tokens_per_s": summary.get("completion_tokens_per_s"),
         "tiers": tiers,
         # warm/place rounds are not hit measurements: their own TTFT/tier
         # is informational (a warm round recomputing by design is normal)
@@ -229,11 +270,19 @@ def aggregate(measurements: List[Dict[str, Any]]) -> Dict[str, Any]:
         if not runs:
             continue
         means = [m["ttft_mean_ms"] for m in runs if m["ttft_mean_ms"]]
+        pre = [m["prefill_tokens_per_s"] for m in runs
+               if m["prefill_tokens_per_s"]]
+        dec = [m["decode_tokens_per_s"] for m in runs
+               if m["decode_tokens_per_s"]]
         out[scenario] = {
             "repeats": len(runs),
             "ttft_mean_ms": statistics.median(means) if means else None,
             "per_repeat_ms": [round(m["ttft_mean_ms"] or 0, 1)
                               for m in runs],
+            "prefill_tokens_per_s": (statistics.median(pre)
+                                     if pre else None),
+            "decode_tokens_per_s": (statistics.median(dec)
+                                    if dec else None),
             "tier_ok": all(m["tier_ok"] for m in runs),
             "tiers": sorted({t for m in runs for t in m["tiers"]}),
             "cached_total": max(m["cached_total"] for m in runs),
@@ -245,6 +294,8 @@ def aggregate(measurements: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 def benefits(agg: Dict[str, Any]) -> Dict[str, Any]:
     miss = (agg.get("miss") or {}).get("ttft_mean_ms")
+    miss_pre = (agg.get("miss") or {}).get("prefill_tokens_per_s")
+    miss_dec = (agg.get("miss") or {}).get("decode_tokens_per_s")
     rows: Dict[str, Any] = {}
     prev = miss
     prev_name = "recompute"
@@ -253,6 +304,8 @@ def benefits(agg: Dict[str, Any]) -> Dict[str, Any]:
         tt = agg[layer]["ttft_mean_ms"]
         if tt is None or prev is None:
             continue
+        pre = agg[layer].get("prefill_tokens_per_s")
+        dec = agg[layer].get("decode_tokens_per_s")
         rows[layer] = {
             "ttft_mean_ms": tt,
             "gain_vs_recompute_ms": round(miss - tt, 1) if miss else None,
@@ -260,9 +313,18 @@ def benefits(agg: Dict[str, Any]) -> Dict[str, Any]:
                 round(100.0 * (miss - tt) / miss, 1) if miss else None,
             "gain_vs_above_ms": round(prev - tt, 1),
             "above": prev_name,   # the layer above AMONG THOSE MEASURED
+            "prefill_tokens_per_s": pre,
+            "prefill_x_vs_recompute":
+                round(pre / miss_pre, 1) if pre and miss_pre else None,
+            "decode_tokens_per_s": dec,
+            "decode_x_vs_recompute":
+                round(dec / miss_dec, 2) if dec and miss_dec else None,
         }
         prev, prev_name = tt, layer
-    return {"miss_ms": miss, "layers": rows}
+    return {"miss_ms": miss,
+            "miss_prefill_tokens_per_s": miss_pre,
+            "miss_decode_tokens_per_s": miss_dec,
+            "layers": rows}
 
 
 def diminishing(ben: Dict[str, Any]) -> List[str]:
@@ -296,53 +358,64 @@ def _f(v: Optional[float]) -> str:
     return "-" if v is None else ("%s" % round(v, 1))
 
 
+def _x(v: Optional[float]) -> str:
+    return "-" if v is None else ("%.1f×" % v if v >= 10 else "%.2f×" % v)
+
+
 def _gate(a: Dict[str, Any]) -> str:
     if not a:
         return "—"
     return "✅" if a.get("tier_ok") else "❌ %s" % a.get("tiers")
 
 
+def parse_cell(cell: str) -> Tuple[int, int, int]:
+    parts = cell.split("x")
+    return (int(parts[0][3:]), int(parts[1][1:]), int(parts[2][1:]))
+
+
 def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
-                    order: List[Tuple[str, int, int]]) -> str:
+                    order: List[Tuple[str, int, int, int]]) -> str:
     L = []
-    L.append("# e2e TTFT benefit ladder — %s" % stamp)
+    L.append("# e2e cache-tier benefit ladder — %s" % stamp)
     L.append("")
     L.append("- config: `%s` · endpoint `%s`" % (args.config, args.endpoint))
-    L.append("- 扫描：prompt tokens %s · 并发 %s · repeats %d · layers %s"
+    L.append("- 扫描：prompt tokens %s · 并发 %s · decode %s · repeats %d · "
+             "layers %s"
              % (",".join(str(x) for x in args.prompt_list),
                 ",".join(str(x) for x in args.concurrency_list),
+                ",".join(str(x) for x in args.decode_list),
                 args.repeats, ",".join(args.layers)))
     L.append("- 方法：每个 repeat 以 `control drop_cache --include-storage` 清空"
              " device+host+L3 起步（真冷重算基线，同 rows 可复用）；每层 = "
              "place 轮（`--cache-layer X` 挤层）→ 同窗口零 flag 测量轮；"
-             "device 命中另有紧邻预热轮；全部 TTFT 来自服务端确认的 measurement 轮。")
+             "device 命中另有紧邻预热轮；全部数据来自服务端确认的 measurement 轮。")
     L.append("")
 
     # overview matrix
     L.append("## 总览（各 cell 的 TTFT mean，ms）")
     L.append("")
     shown = [l for l in ("device", "host", "storage") if l in args.layers]
-    L.append("| 长度 | 并发 | recompute | " + " | ".join(
+    L.append("| 长度 | 并发 | decode | recompute | " + " | ".join(
         "%s hit" % l for l in shown) + " | 归属 |")
-    L.append("|---" * (len(shown) + 4) + "|")
-    for cell, length, conc in order:
+    L.append("|---" * (len(shown) + 5) + "|")
+    for cell, length, conc, decode in order:
         agg = cells[cell]["aggregate"]
         gates = [_gate(agg.get(s)) for s in ("miss",) + tuple(shown)]
         gates = [g for g in gates if g != "—"]
         ok = all(g == "✅" for g in gates)
-        L.append("| %d | %d | %s | %s | %s |"
-                 % (length, conc, _f((agg.get("miss") or {}).get(
-                        "ttft_mean_ms")),
+        L.append("| %d | %d | %d | %s | %s | %s |"
+                 % (length, conc, decode, _f((agg.get("miss") or {}).get(
+                         "ttft_mean_ms")),
                     " | ".join(_f((agg.get(l) or {}).get("ttft_mean_ms"))
                                for l in shown),
                     "✅" if ok else "⚠ 见明细"))
     L.append("")
 
     # per-cell detail
-    for cell, length, conc in order:
+    for cell, length, conc, decode in order:
         agg = cells[cell]["aggregate"]
         ben = cells[cell]["benefits"]
-        L.append("## 长度 %d · 并发 %d" % (length, conc))
+        L.append("## 长度 %d · 并发 %d · decode %d" % (length, conc, decode))
         L.append("")
         L.append("| 层 | TTFT mean (ms) | 相对重算收益 (ms) | 相对重算 (%) "
                  "| 相对上层增益 (ms) | 归属验证 |")
@@ -375,13 +448,50 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
                                  if s in spread))
             L.append("")
 
+    # end-to-end throughput benefit across all cells
+    L.append("## 端到端吞吐收益（相对重算，服务端实测口径）")
+    L.append("")
+    L.append("prefill tok/s = prompt tokens ÷ wall（含首 token 前的全部等待），"
+             "decode tok/s = completion tokens ÷ wall；均为 analysis JSON "
+             "`run.summary` 的服务端计时，×为相对同 cell 重算轮的倍数。")
+    L.append("")
+    L.append("| 长度 | 并发 | decode | 层 | prefill tok/s | 相对重算 "
+             "| decode tok/s | 相对重算 |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    for cell, length, conc, decode in order:
+        agg = cells[cell]["aggregate"]
+        ben = cells[cell]["benefits"]
+        miss = agg.get("miss") or {}
+        if miss:
+            L.append("| %d | %d | %d | recompute (基准) | %s | 1× | %s | 1× |"
+                     % (length, conc, decode,
+                        _f0(miss.get("prefill_tokens_per_s")),
+                        _f0(miss.get("decode_tokens_per_s"))))
+        for layer in ("device", "host", "storage"):
+            if layer not in args.layers or layer not in ben["layers"]:
+                continue
+            r = ben["layers"][layer]
+            L.append("| %d | %d | %d | %s hit | %s | %s | %s | %s |"
+                     % (length, conc, decode, layer,
+                        _f0(r.get("prefill_tokens_per_s")),
+                        _x(r.get("prefill_x_vs_recompute")),
+                        _f0(r.get("decode_tokens_per_s")),
+                        _x(r.get("decode_x_vs_recompute"))))
+    L.append("")
+    L.append("口径说明：两个 tok/s 都是 completion/prompt ÷ wall 的端到端"
+             "值。命中轮的 wall 少了整段重算，所以 prefill × 和 decode × 同"
+             "时被放大；纯逐 token 解码速度各层同速（TPOT≈恒定，见各轮 "
+             "analysis 的 tpot_ms）。decode 越长，首段节省在 wall 中占比越小，"
+             "两个 × 都向 1 收敛——这是端到端口径的诚实体现。")
+    L.append("")
+
     # evidence appendix
     L.append("## 证据链")
     L.append("")
     L.append("| cell | scenario | repeat | tier(s) | cached/窗口 | TTFT mean "
              "| analysis |")
     L.append("|---|---|---|---|---|---|---|")
-    for cell, _l, _c in order:
+    for cell, _l, _c, _d in order:
         for m in cells[cell]["measurements"]:
             if m["scenario"] == "drop":
                 continue
@@ -394,7 +504,8 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
                         _f(m["ttft_mean_ms"]),
                         Path(m["analysis_path"]).name))
     L.append("")
-    gates = [m for cell, _l, _c in order for m in cells[cell]["measurements"]
+    gates = [m for cell, _l, _c, _d in order
+             for m in cells[cell]["measurements"]
              if m["expected_tier"] and not m["tier_ok"]]
     if gates:
         L.append("⚠ **归属门禁未过**：%s——相应 TTFT 不应对应标称层，"
@@ -407,12 +518,17 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     return "\n".join(L)
 
 
+def _f0(v: Optional[float]) -> str:
+    return "-" if v is None else ("%.0f" % v)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     argv, passthrough = split_passthrough(argv)
     ap = argparse.ArgumentParser(
-        prog="ttft_benefit.py",
-        description="e2e TTFT benefit ladder on tokpress+kvpress (see "
-                    "module docstring for the round protocol)")
+        prog="cache_benefit.py",
+        description="e2e cache-tier benefit ladder on tokpress+kvpress "
+                    "(TTFT + end-to-end prefill/decode token/s; see module "
+                    "docstring for the round protocol)")
     ap.add_argument("--config", required=True, type=Path,
                     help="experiment TOML (same file `kvpress run` takes; "
                          "dataset/endpoint base — swept points override it)")
@@ -422,6 +538,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--concurrency", default="1", metavar="LIST",
                     help="comma-separated num_requests (concurrent rows) "
                          "to sweep (default 1)")
+    ap.add_argument("--decode-tokens", default="8", metavar="LIST",
+                    help="comma-separated decode lengths to sweep "
+                         "(default 8)")
     ap.add_argument("--repeats", type=int, default=1,
                     help="full ladder repetitions per cell (median)")
     ap.add_argument("--layers", default="device,host,storage",
@@ -436,7 +555,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
     args.passthrough = passthrough
     if passthrough:
-        print("[e2e.ttft] passthrough to every run step: %s"
+        print("[e2e.cache] passthrough to every run step: %s"
               % " ".join(passthrough), file=sys.stderr)
 
     args.layers = [l.strip() for l in args.layers.split(",") if l.strip()]
@@ -450,6 +569,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     args.endpoint = str((cfg.get("target") or {})["endpoint"])
     args.prompt_list = parse_int_list("prompt-tokens", args.prompt_tokens)
     args.concurrency_list = parse_int_list("concurrency", args.concurrency)
+    args.decode_list = parse_int_list("decode-tokens", args.decode_tokens)
+    # explicit passthrough --decode-tokens would collide with the swept
+    # value (last flag wins in kvpress): refuse instead of silent surprise.
+    for i, flag in enumerate(args.passthrough):
+        if flag == "--decode-tokens":
+            _die("decode length is swept by --decode-tokens LIST; "
+                 "remove it from the passthrough section")
+        if flag in ("--prompt-tokens", "--num-requests"):
+            _die("%s is swept by --prompt-tokens/--concurrency; remove it "
+                 "from the passthrough section" % flag)
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     steps = build_steps(args, stamp)
@@ -457,31 +586,71 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.dry_plan:
         print("# dry-plan: %d steps (cells: %s)"
               % (len(steps), ", ".join(
-                  cell_name(l, c) for l in args.prompt_list
-                  for c in args.concurrency_list)))
+                  cell_name(l, c, d) for l in args.prompt_list
+                  for c in args.concurrency_list
+                  for d in args.decode_list)))
         for i, s in enumerate(steps, 1):
-            print("%3d. %s" % (i, " ".join(["./kvpress"] + s["args"])))
+            if s["kind"] == "wait":
+                print("%3d. # wait %ds (%s)" % (i, s["seconds"], s["reason"]))
+            else:
+                print("%3d. %s"
+                      % (i, " ".join(["./kvpress"] + s["args"])))
         return 0
 
     cells: Dict[str, Dict[str, Any]] = {}
-    order: List[Tuple[str, int, int]] = []
+    order: List[Tuple[str, int, int, int]] = []
     for length in args.prompt_list:
         for conc in args.concurrency_list:
-            cell = cell_name(length, conc)
-            if cell not in cells:
-                cells[cell] = {"measurements": []}
-                order.append((cell, length, conc))
+            for decode in args.decode_list:
+                cell = cell_name(length, conc, decode)
+                if cell not in cells:
+                    cells[cell] = {"measurements": []}
+                    order.append((cell, length, conc, decode))
 
     for step in steps:
+        if step["kind"] == "wait":
+            log("%s: wait %ds (%s)"
+                % (step["cell"], step["seconds"], step["reason"]))
+            time.sleep(step["seconds"])
+            continue
         m = measure_step(step)
+        # self-heal a contaminated cold baseline (see PURGE_GRACE_S comment)
+        if step["kind"] == "run" and step["scenario"] == "miss" \
+                and not m["tier_ok"]:
+            for attempt in range(1, MISS_RETRIES + 1):
+                m["expected_tier"] = None    # superseded, evidence-only
+                cells[step["cell"]]["measurements"].append(m)
+                log("%s miss contaminated (tier=%s); re-purge, wait %ds "
+                    "(retry %d/%d)" % (step["cell"],
+                                       ",".join(m["tiers"]) or "-",
+                                       RETRY_EXTRA_WAIT_S, attempt,
+                                       MISS_RETRIES))
+                time.sleep(RETRY_EXTRA_WAIT_S)
+                measure_step({"kind": "control", "scenario": "drop",
+                              "repeat": step["repeat"],
+                              "cell": step["cell"],
+                              "args": ["control", "drop_cache",
+                                       "--include-storage",
+                                       "--endpoint", args.endpoint]})
+                time.sleep(PURGE_GRACE_S)
+                retry = dict(step)
+                retry["label"] = step["label"] + "-retry%d" % attempt
+                retry["args"] = [a.replace(step["label"], retry["label"])
+                                 for a in step["args"]]
+                m = measure_step(retry)
+                if m["tier_ok"]:
+                    break
         cells[step["cell"]]["measurements"].append(m)
         if step["kind"] == "run" and step["scenario"].startswith("place-"):
             log("placed %s; measuring the hit round next"
                 % step["scenario"][len("place-"):])
-        elif step["kind"] == "run" and m["scenario"] in SCENARIOS:
-            log("%s r%d %-7s ttft=%sms tier=%s%s"
+        elif step["kind"] == "run" and m["scenario"] in MEASURED:
+            log("%s r%d %-7s ttft=%sms pre=%s/s dec=%s/s tier=%s%s"
                 % (m["cell"], m["repeat"], m["scenario"],
-                   _f(m["ttft_mean_ms"]), ",".join(m["tiers"]) or "-",
+                   _f(m["ttft_mean_ms"]),
+                   _f0(m["prefill_tokens_per_s"]),
+                   _f0(m["decode_tokens_per_s"]),
+                   ",".join(m["tiers"]) or "-",
                    "" if m["tier_ok"] else " ⚠"))
 
     for cell in cells:
@@ -489,14 +658,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         cells[cell]["benefits"] = benefits(cells[cell]["aggregate"])
 
     md = render_markdown(stamp, args, cells, order)
-    out_md = RUNS / ("e2e-ttft-benefit-%s.md" % stamp)
-    out_json = RUNS / ("e2e-ttft-benefit-%s.json" % stamp)
+    out_md = RUNS / ("e2e-cache-benefit-%s.md" % stamp)
+    out_json = RUNS / ("e2e-cache-benefit-%s.json" % stamp)
     out_md.write_text(md)
     out_json.write_text(json.dumps({
-        "schema": "kvpress.e2e.ttft-benefit/2", "stamp": stamp,
+        "schema": "kvpress.e2e.cache-benefit/3", "stamp": stamp,
         "config": str(args.config), "endpoint": args.endpoint,
         "prompt_tokens": args.prompt_list,
         "concurrency": args.concurrency_list,
+        "decode_tokens": args.decode_list,
         "repeats": args.repeats, "layers": args.layers,
         "cells": {c: {"aggregate": cells[c]["aggregate"],
                       "benefits": cells[c]["benefits"],
