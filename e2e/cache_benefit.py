@@ -122,10 +122,17 @@ def parse_int_list(name: str, raw: str) -> List[int]:
         _die("--%s is empty" % name)
     if any(v < 1 for v in values):
         _die("--%s values must be >= 1" % name)
-    if name == "prompt-tokens" and any(v < 256 for v in values):
-        _die("--prompt-tokens values must be >= 256 (page-aligned tiers "
-             "and the L3 match threshold need real prefixes; short prompts "
-             "measure recomputes, see the 8192 lesson of 2026-12-04)")
+    if name == "prompt-tokens" and any(v < 16384 for v in values):
+        # hard floor is the *page-aligned* prefix vs chunked_prefill_size,
+        # which is per-deployment; 8192 is the smallest defensible default
+        # (2026-12-04: prompt 8192 -> aligned 8128 < chunked 8192 -> host
+        # and L3 placement silently measured full recomputes)
+        _die("--prompt-tokens values must be >= 16384 (2x this engine's "
+             "chunked_prefill_size, leaving page-alignment headroom). "
+             "Page-aligned prefixes below chunked_prefill_size never match "
+             "host/L3 and the ladder would silently measure recomputes "
+             "(prompt 8192 -> aligned 8128 < 8192 lesson, 2026-12-04). "
+             "Proven sweep values here: 16384, 51201, 200000.")
     return values
 
 
