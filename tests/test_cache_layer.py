@@ -70,15 +70,19 @@ def test_sglang_squeeze_plan_is_minimal():
         "sglang:kv_evictable_tokens": 600,
     })
     state = adaptor.squeeze_state(probe, telemetry)
-    # warm is the newest device content; only the 600-256 older tokens plus
-    # the 400 free slots must be refilled, +1 page, to start evicting warm.
+    # Eviction is LRU: to push the WHOLE warm set out (not just start at
+    # it), fillers must absorb free + older + warm + 1 page — i.e. the
+    # device's entire content (12070e3; a plan that only reached older
+    # left warm in HBM and the "host hit" was a device hit).  Here that
+    # exceeds capacity, so the plan saturates at the cap.
     plan = adaptor.squeeze_plan(state, warm_tokens=256)
-    assert plan.target_tokens == 400 + (600 - 256) + 1
+    assert plan.target_tokens == 1000          # min(400+344+256+1, cap)
+    assert "fill 400 free + 344 older + 256 warm" in plan.reason
     empty = adaptor.squeeze_plan(
         adaptor.squeeze_state(probe, Telemetry(metrics={
             "sglang:kv_available_tokens": 900,
             "sglang:kv_evictable_tokens": 100})), warm_tokens=100)
-    assert empty.target_tokens == 900 + 0 + 1
+    assert empty.target_tokens == 1000         # min(900+0+100+1, cap)
 
 
 def test_vllm_cache_layers_and_plan():
@@ -135,8 +139,9 @@ def test_run_cache_layer_host_end_to_end(workdir, dataset, small_sglang):
     # only the warm copy occupies it before the squeeze
     assert doc["preflush"]["ok"] is True
     assert doc["state_before"]["host_used"] == 32
-    # warm used 32 tokens on a 128-token device: free(96) + 0 older + 1 page
-    assert doc["plan"]["target_tokens"] == 96 + 16
+    # warm used 32 tokens on a 128-token device: LRU demands filling
+    # free(96) + warm(32) (+page), so the plan saturates at capacity
+    assert doc["plan"]["target_tokens"] == 128
     assert doc["filler"]["allocated_tokens"] >= doc["plan"]["target_tokens"]
     assert 0 not in doc["filler"]["rows_used"]  # fillers never reuse warm row
     # descending walk: freshest rows (below-high end) come first
