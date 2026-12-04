@@ -182,8 +182,13 @@ def measure_step(step: Dict[str, Any], args) -> Dict[str, Any]:
         "ttft_mean_ms": ttft.get("mean"), "ttft_p50_ms": ttft.get("p50"),
         "ttft_p95_ms": ttft.get("p95"),
         "tiers": tiers,
-        "expected_tier": step["scenario"],
-        "tier_ok": bool(tiers) and all(t == step["scenario"] for t in tiers),
+        # warm/place rounds are not hit measurements: their own TTFT/tier
+        # is informational (a warm round recomputing by design is normal)
+        "expected_tier": step["scenario"] if step["scenario"] in
+                         SCENARIOS else None,
+        "tier_ok": True if step["scenario"] not in SCENARIOS
+                   else bool(tiers) and all(t == step["scenario"]
+                                            for t in tiers),
         "cached_total": sum(int(a.get("cached_tokens") or 0)
                             for a in attribs),
         "prompt_tokens": cfg.get("prompt_tokens"),
