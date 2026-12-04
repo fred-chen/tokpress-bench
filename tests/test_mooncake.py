@@ -1141,3 +1141,56 @@ def test_parse_summary_tb_segment_does_not_truncate_rest():
     assert out["keys"] == 56156460
     assert out["clients"] == 0
     assert out["eviction_keys"] == 7292
+
+
+class _FakeStore:
+    """Mimics the a100 wheel's absent-key semantics: get() returns b''
+    (not None) for keys the master does not have (measured 2026-12-05)."""
+
+    def __init__(self):
+        self.present = set()
+        self.value = b""
+        self.corrupt = set()
+
+    def put(self, key, value, *a, **kw):
+        self.present.add(key)
+        return 0
+
+    def get(self, key):
+        if key not in self.present:
+            return b""
+        if key in self.corrupt:
+            return bytes(64)          # wrong payload, right length
+        return self.value
+
+    def is_exist(self, key):
+        return 1 if key in self.present else 0
+
+    def batch_is_exist(self, keys):
+        return [1 if k in self.present else 0 for k in keys]
+
+
+def test_single_get_classifies_empty_as_evicted_not_mismatch():
+    store = _FakeStore()
+    runner = mc.BenchRunner(store, _targets(), mc.BenchConfig(
+        value_bytes=64, objects=4, concurrency=2), "t")
+    store.value = runner.value        # the two present keys verify clean
+    store.present = {"k0", "k2"}      # k1/k3 absent -> get returns b''
+    res = runner._run_phase("get", [["k0", "k1"], ["k2", "k3"]])
+    assert (res.ok, res.fail) == (2, 2)
+    assert (res.absent, res.corrupt) == (2, 0)
+    assert any("evicted/missing: k1" in e for e in res.errors)
+    assert not any("sha256 mismatch" in e for e in res.errors)
+
+
+def test_single_get_classifies_present_wrong_hash_as_corrupt():
+    store = _FakeStore()
+    runner = mc.BenchRunner(store, _targets(), mc.BenchConfig(
+        value_bytes=64, objects=2, concurrency=1), "t")
+    store.value = runner.value
+    store.present = {"k0", "k1"}
+    store.corrupt = {"k1"}            # exists, but payload is wrong
+    res = runner._run_phase("get", [["k0", "k1"]])
+    assert (res.ok, res.fail) == (1, 1)
+    assert (res.absent, res.corrupt) == (0, 1)
+    assert any("sha256 mismatch: k1" in e for e in res.errors)

@@ -1155,6 +1155,9 @@ class BenchRunner:
                         good = rc == 0
                         if good:
                             written.extend(group)
+                        elif len(errs) < 5:
+                            errs.append("put_batch rc=%s: %d keys"
+                                        % (rc, len(group)))
                     elif single == "get":
                         try:
                             got = api(keys=group)
@@ -1299,11 +1302,15 @@ class BenchRunner:
             errs: List[str] = []
             keys = keys_by_worker[worker_id]
             ok = fail = found = miss = nbytes = 0
+            suspect_keys: List[str] = []
             for seq, key in enumerate(keys):
                 t0 = time.perf_counter()
                 try:
                     if phase == "put":
-                        good = self._single_put(key) == 0
+                        rc = self._single_put(key)
+                        good = rc == 0
+                        if not good and len(errs) < 5:
+                            errs.append("put rc=%s: %s" % (rc, key))
                     elif phase == "get":
                         data = self.store.get(key)
                         if external:      # foreign values: presence, not sha
@@ -1314,17 +1321,17 @@ class BenchRunner:
                             else:
                                 miss += 1
                         else:
-                            good = data is not None
+                            # this wheel returns b'' (not None) for absent
+                            # keys -- empty counts as missing, otherwise
+                            # every evicted key is mislabelled a hash
+                            # mismatch (the 2026-12-04 a100 pattern)
+                            good = bool(data)
                             if not good:
-                                if len(errs) < 5:
-                                    errs.append(
-                                        "evicted/missing: %s" % key)
+                                suspect_keys.append(key)
                             elif hashlib.sha256(data).digest() \
                                     != self.value_sha:
                                 good = False
-                                if len(errs) < 5:
-                                    errs.append(
-                                        "sha256 mismatch: %s" % key)
+                                suspect_keys.append(key)
                     elif phase == "exist":
                         r = self.store.is_exist(key)
                         if external:
@@ -1333,6 +1340,9 @@ class BenchRunner:
                             miss += 1 if r == 0 else 0
                         else:
                             good = r == 1
+                            if not good and len(errs) < 5:
+                                errs.append("not exist(-1=%s): %s"
+                                            % (r, key))
                     else:
                         raise BenchError("unknown phase %r" % phase)
                 except Exception as exc:            # noqa: BLE001
@@ -1344,7 +1354,8 @@ class BenchRunner:
                     lat.append(ms)
                 else:
                     fail += 1
-            return lat, errs[:5], ok, fail, keys, found, miss, nbytes
+            return (lat, errs[:5], ok, fail, keys, found, miss, nbytes,
+                    suspect_keys[:1024])
 
         total = sum(len(k) for k in keys_by_worker)
         warm_target = int(total * max(0.0, min(0.9,
@@ -1355,8 +1366,8 @@ class BenchRunner:
             futures = [pool.submit(worker, w)
                        for w in range(self.cfg.concurrency)]
             results = [f.result() for f in futures]
-        for (lat, errs, ok, fail, _, found, miss, nbytes), warm_n in \
-                zip(results, per_worker_warm):
+        for (lat, errs, ok, fail, _, found, miss, nbytes,
+             suspect), warm_n in zip(results, per_worker_warm):
             res.warm_excluded += warm_n
             res.latencies_ms.extend(lat[warm_n:])
             res.ok += ok
@@ -1366,6 +1377,42 @@ class BenchRunner:
             res.misses += miss
             res.bytes_moved += nbytes
             res.ok_latency_sum_ms += sum(lat)
+        # classify suspect single-get keys (empty data or hash mismatch)
+        # with an is_exist re-probe AFTER the timed window: absent ->
+        # evicted/missing, present -> genuine sha256 mismatch.  Batch the
+        # probes when the wheel exposes them.
+        if not external and phase == "get":
+            suspects = [k for r in results for k in r[8]]
+            if suspects:
+                absent = corrupt = 0
+                cls: List[str] = []
+                for i in range(0, len(suspects), 256):
+                    chunk = suspects[i:i + 256]
+                    flags = None
+                    try:
+                        flags = self.store.batch_is_exist(chunk)
+                    except Exception:               # noqa: BLE001
+                        flags = None
+                    if not (isinstance(flags, (list, tuple))
+                            and len(flags) == len(chunk)):
+                        flags = []
+                        for k in chunk:
+                            try:
+                                flags.append(int(self.store.is_exist(k)))
+                            except Exception:       # noqa: BLE001
+                                flags.append(-99)
+                    for k, f in zip(chunk, flags):
+                        fv = int(f)
+                        if fv == 0:
+                            absent += 1
+                            if len(cls) < 5:
+                                cls.append("evicted/missing: %s" % k)
+                        elif fv == 1:
+                            corrupt += 1
+                            if len(cls) < 5:
+                                cls.append("sha256 mismatch: %s" % k)
+                res.absent, res.corrupt = absent, corrupt
+                res.errors = (cls + list(res.errors))[:10]
         res.duration_s = time.perf_counter() - started
         if not external:
             res.bytes_moved = res.ok * self.cfg.value_bytes
@@ -1933,6 +1980,15 @@ def _run_bench_inner(endpoint: str, cfg: BenchConfig, api_key: str,
         cap_used = b_sum0.get("mem_used_bytes") or 0
     cap_free = cap_total - cap_used if cap_total is not None else None
     need = cfg.objects * cfg.value_bytes
+    if cap_tier == "DRAM" and cap_free is not None and cap_free <= 0 \
+            and (placement["nof_replica_num"] or 0) == 0:
+        warnings.append(
+            "the master exposes no DRAM (mem_total=%s) and the bench "
+            "client mounts no segment: DRAM-replica puts will fail "
+            "outright (rc=-200 family, measured 2026-12-05 on a100). "
+            "Mount a segment (--segment-size) or place on a backend "
+            "tier (--nof-replica-num/--dfs-replica-num)."
+            % format_bytes(b_sum0.get("mem_total_bytes")))
     if cap_free is not None and need > cap_free:
         warnings.append(
             "capacity: workload (%d objects x %s = %s) exceeds the %s "
