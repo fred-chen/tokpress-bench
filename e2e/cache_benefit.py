@@ -319,6 +319,8 @@ def benefits(agg: Dict[str, Any]) -> Dict[str, Any]:
         rows[layer] = {
             "ttft_mean_ms": tt,
             "gain_vs_recompute_ms": round(miss - tt, 1) if miss else None,
+            "speedup_vs_recompute_x": round(miss / tt, 2) if miss and tt
+                                      else None,
             "gain_vs_recompute_pct":
                 round(100.0 * (miss - tt) / miss, 1) if miss else None,
             "gain_vs_above_ms": round(prev - tt, 1),
@@ -344,9 +346,10 @@ def diminishing(ben: Dict[str, Any]) -> List[str]:
     if not seq:
         return ["no layers measured"]
     first = seq[0][1]["gain_vs_recompute_ms"]
-    lines.append("%s 相对重算已拿回 %s ms（+%s%%）—— 层级缓存的收益大头"
-                 % (seq[0][0], _f(first),
-                    _f(seq[0][1]["gain_vs_recompute_pct"])))
+    lines.append("%s 比重算快 %s×（降低 %s ms）—— 层级缓存的收益大头"
+                 % (seq[0][0],
+                    _f2(seq[0][1].get("speedup_vs_recompute_x")),
+                    _f(first)))
     prev_marginal = first
     monotone = True
     for layer, row in seq[1:]:
@@ -354,7 +357,7 @@ def diminishing(ben: Dict[str, Any]) -> List[str]:
         word = "递减" if marginal < prev_marginal else "递增"
         if marginal >= prev_marginal:
             monotone = False
-        lines.append("%s 比 %s 再快 %s ms（累计相对重算 +%s ms，边际%s）"
+        lines.append("%s 比 %s 再快 %s ms（累计降低 %s ms，边际%s）"
                      % (layer, row["above"], _f(marginal),
                         _f(row["gain_vs_recompute_ms"]), word))
         prev_marginal = marginal
@@ -366,6 +369,10 @@ def diminishing(ben: Dict[str, Any]) -> List[str]:
 
 def _f(v: Optional[float]) -> str:
     return "-" if v is None else ("%s" % round(v, 1))
+
+
+def _f2(v: Optional[float]) -> str:
+    return "-" if v is None else ("%.2f" % v)
 
 
 def _x(v: Optional[float]) -> str:
@@ -427,20 +434,22 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
         ben = cells[cell]["benefits"]
         L.append("## 长度 %d · 并发 %d · decode %d" % (length, conc, decode))
         L.append("")
-        L.append("| 层 | TTFT mean (ms) | 相对重算收益 (ms) | 相对重算 (%) "
+        L.append("| 层 | TTFT mean (ms) | 相对重算收益 (ms) | 加速倍数 "
                  "| 相对上层增益 (ms) | 归属验证 |")
         L.append("|---|---|---|---|---|---|")
         miss_row = agg.get("miss") or {}
-        L.append("| recompute (miss) | %s | 基准 0 | — | — | %s |"
+        L.append("| recompute (miss) | %s | — | 1× | — | %s |"
                  % (_f(miss_row.get("ttft_mean_ms")), _gate(miss_row)))
         for layer in ("device", "host", "storage"):
             if layer not in args.layers or layer not in ben["layers"]:
                 continue
             r = ben["layers"][layer]
-            L.append("| %s hit | %s | +%s | +%s%% | +%s (vs %s) | %s |"
+            # gains are latency DROPS: minus sign, and the multiplier
+            # column reads xx.xx× (never a percentage)
+            L.append("| %s hit | %s | -%s | %s× | -%s (vs %s) | %s |"
                      % (layer, _f(r["ttft_mean_ms"]),
                         _f(r["gain_vs_recompute_ms"]),
-                        _f(r["gain_vs_recompute_pct"]),
+                        _f2(r.get("speedup_vs_recompute_x")),
                         _f(r["gain_vs_above_ms"]), r["above"],
                         _gate(agg[layer])))
         L.append("")
@@ -638,7 +647,7 @@ def emit_html(stamp: str, args, md: str, out_md: Path, out_json: Path,
         '<div class="banner">'
         '<a href="%s" download>下载 Markdown 报告</a>'
         '<a href="%s" download>下载 JSON 数据</a>'
-        '<a href="./">浏览 runs/ 全部产物（目录索引）</a>'
+        '<a href="./index.html">返回报告中心（最近一次 + 历史列表）</a>'
         '</div>'
         '<div class="meta">本页面与下载链接由 <code>http.server</code> 从 '
         '<code>runs/</code> 目录提供服务；直接以文件打开时相对链接同样有效。'
@@ -652,6 +661,140 @@ def emit_html(stamp: str, args, md: str, out_md: Path, out_json: Path,
            "<body>%s\n%s\n</body></html>"
            % (stamp, HTML_CSS, banner, body))
     path = out_md.with_suffix(".html")
+    path.write_text(doc, encoding="utf-8")
+    return path
+
+
+def collect_history(runs_dir: Path) -> List[Dict[str, Any]]:
+    """Every e2e report run found on disk, newest first.  Covers the
+    cache-benefit series and its ttft-benefit predecessor; unreadable
+    JSON degrades to a bare row (the files stay linked)."""
+    hist: List[Dict[str, Any]] = []
+    seen = set()
+    for pat in ("e2e-cache-benefit-*.json", "e2e-ttft-benefit-*.json"):
+        for jp in sorted(runs_dir.glob(pat)):
+            stamp = None
+            for prefix in ("e2e-cache-benefit-", "e2e-ttft-benefit-"):
+                if jp.stem.startswith(prefix):
+                    stamp = jp.stem[len(prefix):]
+            if stamp is None or stamp in seen:
+                continue
+            seen.add(stamp)
+            try:
+                d = json.loads(jp.read_text())
+            except Exception:
+                d = {}
+            scans = []
+            for key in ("prompt_tokens", "concurrency", "decode_tokens"):
+                v = d.get(key)
+                if isinstance(v, list):
+                    scans.append("/".join(str(x) for x in v))
+                elif v is not None:
+                    scans.append(str(v))
+            cells = d.get("cells")
+            if isinstance(cells, dict):
+                meas = [m for c in cells.values()
+                        for m in (c.get("measurements") or [])]
+            else:
+                meas = d.get("measurements") or []
+            gate_bad = gate_total = 0
+            for m in meas:
+                if m.get("expected_tier"):
+                    gate_total += 1
+                    if not m.get("tier_ok"):
+                        gate_bad += 1
+            hist.append({
+                "stamp": stamp, "json": jp,
+                "md": jp.with_suffix(".md"), "html": jp.with_suffix(".html"),
+                "endpoint": d.get("endpoint") or "-",
+                "repeats": d.get("repeats"),
+                "scan": " × ".join(scans) or "-",
+                "gate_bad": gate_bad, "gate_total": gate_total,
+            })
+    hist.sort(key=lambda r: r["stamp"], reverse=True)
+    return hist
+
+
+def emit_index(runs_dir: Path, current_md: Optional[Path] = None,
+               current_json: Optional[Path] = None) -> Path:
+    """runs/index.html -- the report center http.server serves at `/`:
+    the latest run rendered inline, then a history table linking every
+    past run (view HTML/MD, download MD/JSON)."""
+    hist = collect_history(runs_dir)
+    latest_md = current_md if (current_md and current_md.is_file()) else None
+    if latest_md is None:
+        cands = sorted(runs_dir.glob("e2e-cache-benefit-*.md"))
+        latest_md = cands[-1] if cands else None
+    body = ""
+    latest_stamp = "-"
+    if latest_md is not None:
+        latest_stamp = latest_md.stem
+        for prefix in ("e2e-cache-benefit-", "e2e-ttft-benefit-"):
+            if latest_md.stem.startswith(prefix):
+                latest_stamp = latest_md.stem[len(prefix):]
+        try:
+            body = md_to_html(latest_md.read_text())
+        except Exception:
+            body = "<p>(报告正文读取失败)</p>"
+    banner = ""
+    if current_md is not None and current_md.is_file():
+        links = ['<a href="%s" download>下载本次 Markdown</a>'
+                 % html_mod.escape(current_md.name)]
+        if current_json is not None and current_json.is_file():
+            links.append('<a href="%s" download>下载本次 JSON</a>'
+                         % html_mod.escape(current_json.name))
+        if latest_md is not None and latest_md.with_suffix(".html").is_file():
+            links.append('<a href="%s">本次运行独立页</a>'
+                         % html_mod.escape(latest_md.with_suffix(".html").name))
+        banner = '<div class="banner">%s</div>' % "".join(links)
+    rows = []
+    for h in hist:
+        if not h["gate_total"]:
+            gate = "—"
+        elif h["gate_bad"]:
+            gate = "⚠ %d/%d 轮归属失败" % (h["gate_bad"], h["gate_total"])
+        else:
+            gate = "✅ %d/%d" % (h["gate_total"], h["gate_total"])
+        if h["html"].is_file():
+            view = '<a href="%s">HTML</a>' % html_mod.escape(h["html"].name)
+        elif h["md"].is_file():
+            view = '<a href="%s">MD</a>' % html_mod.escape(h["md"].name)
+        else:
+            view = "—"
+        dl = []
+        if h["md"].is_file():
+            dl.append('<a href="%s" download>md</a>'
+                      % html_mod.escape(h["md"].name))
+        if h["json"].is_file():
+            dl.append('<a href="%s" download>json</a>'
+                      % html_mod.escape(h["json"].name))
+        rows.append("<tr><td>%s</td><td><code>%s</code></td><td>%s</td>"
+                    "<td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+                    % (html_mod.escape(h["stamp"]),
+                       html_mod.escape(str(h["endpoint"])),
+                       html_mod.escape(h["scan"]),
+                       h["repeats"] if h["repeats"] is not None else "-",
+                       gate, view, " ".join(dl) or "—"))
+    table = ""
+    if rows:
+        table = ('<table><thead><tr><th>运行 (stamp)</th><th>endpoint</th>'
+                 "<th>扫描 (len×conc×dec)</th><th>repeats</th>"
+                 "<th>归属门禁</th><th>查看</th><th>下载</th></tr></thead>"
+                 "<tbody>%s</tbody></table>" % "".join(rows))
+    else:
+        table = "<p>（暂无历史报告——跑一次 <code>cache_benefit.py</code> 就会出现在这里）</p>"
+    doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
+           "<meta name=viewport content='width=device-width,initial-scale=1'>"
+           "<title>e2e 缓存收益 · 报告中心</title><style>%s</style></head>"
+           "<body><h1>e2e 缓存收益 · 报告中心</h1>"
+           '<div class="meta">服务器根目录 <code>runs/</code> · 共 %d 次运行'
+           " · 生成于 %s</div>"
+           "<h2>最近一次运行：%s</h2>%s%s"
+           "<h2>历史结果（新 → 旧，共 %d 次）</h2>%s"
+           "</body></html>"
+           % (HTML_CSS, len(hist), time.strftime("%Y-%m-%d %H:%M:%S"),
+              html_mod.escape(latest_stamp), banner, body, len(hist), table))
+    path = runs_dir / "index.html"
     path.write_text(doc, encoding="utf-8")
     return path
 
@@ -894,6 +1037,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     out_html = emit_html(stamp, args, md, out_md, out_json,
                          out_html_name(out_md))
+    index_path = emit_index(RUNS, out_md, out_json)
     port = serve_report(RUNS, out_html.name, args.serve_port,
                         enabled=not args.no_serve)
 
@@ -901,10 +1045,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     log("report: %s" % out_md)
     log("data:   %s" % out_json)
     log("html:   %s" % out_html)
+    log("index:  %s  (报告中心：最近一次 + 历史列表)" % index_path)
     if port:
-        log("open:   http://%s:%d/%s" % (lan_ips()[0] if lan_ips()
-                                         else "127.0.0.1", port,
-                                         out_html.name))
+        host = lan_ips()[0] if lan_ips() else "127.0.0.1"
+        log("open:   http://%s:%d/       (报告中心：最近一次 + 历史)"
+            % (host, port))
+        log("        http://%s:%d/%s  (本次运行独立页)"
+            % (host, port, out_html.name))
 
     failed = [m for cell in cells for m in cells[cell]["measurements"]
               if m["expected_tier"] and not m["tier_ok"]]
