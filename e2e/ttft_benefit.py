@@ -110,10 +110,12 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
                           "args": ["run", "--config", str(args.config),
                                    "--label", lab(layer)]})
     for step in steps:
-        if step["kind"] == "run" and args.passthrough:
-            step["args"] = step["args"] + list(args.passthrough)
-        if args.verbose:
-            step["args"] = step["args"] + ["--verbose"]
+        if step["kind"] == "run":
+            # passthrough + --verbose are `run`-only; `control` has neither
+            if args.passthrough:
+                step["args"] = step["args"] + list(args.passthrough)
+            if args.verbose:
+                step["args"] = step["args"] + ["--verbose"]
     return steps
 
 
@@ -310,7 +312,18 @@ def render_markdown(stamp: str, args, agg: Dict[str, Any],
     return "\n".join(L)
 
 
+def split_passthrough(argv: Optional[List[str]]) -> tuple:
+    """Everything after the first `--` goes to every `kvpress run` step;
+    argparse must never see it (it would reject foreign flags)."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--" in argv:
+        i = argv.index("--")
+        return argv[:i], argv[i + 1:]
+    return argv, []
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    argv, passthrough = split_passthrough(argv)
     ap = argparse.ArgumentParser(
         prog="ttft_benefit.py",
         description="e2e TTFT benefit ladder on tokpress+kvpress (see "
@@ -328,10 +341,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--dry-plan", action="store_true",
                     help="print the ordered command plan and exit "
                          "(no network at all)")
-    ap.add_argument("passthrough", nargs="*",
-                    help="after `--`: extra flags appended to every "
-                         "`kvpress run` step (e.g. --decode-tokens 8)")
     args = ap.parse_args(argv)
+    args.passthrough = passthrough
+    if passthrough:
+        print("[e2e.ttft] passthrough to every run step: %s"
+              % " ".join(passthrough), file=sys.stderr)
 
     args.layers = [l.strip() for l in args.layers.split(",") if l.strip()]
     bad = set(args.layers) - set(LAYERS)
@@ -359,6 +373,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         if step["kind"] == "run" and step["scenario"].startswith("place-"):
             log("placed %s; measuring the hit round next"
                 % step["scenario"][len("place-"):])
+        elif step["kind"] == "run":
+            m = measurements[-1]
+            log("r%d %-7s ttft=%sms tier=%s%s"
+                % (m["repeat"], m["scenario"], _f(m["ttft_mean_ms"]),
+                   ",".join(m["tiers"]) or "-",
+                   "" if m["tier_ok"] else " ⚠"))
 
     agg = aggregate(measurements)
     ben = benefits(agg)
