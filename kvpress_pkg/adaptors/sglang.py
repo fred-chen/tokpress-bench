@@ -249,17 +249,34 @@ class SGLangAdaptor(Adaptor):
                 if key in data}
 
     def telemetry_load_url(self) -> Optional[str]:
+        # /v1/loads replaced /get_load (0.5.20 warns on the old path; it is
+        # slated for removal).  telemetry_load parses both shapes; capture
+        # falls back to the legacy url for engines without /v1/loads.
+        return "/v1/loads"
+
+    def telemetry_load_fallback_url(self) -> Optional[str]:
         return "/get_load"
 
     def telemetry_load(self, data: Any) -> Dict[str, Any]:
-        """sglang /get_load: [{dp_rank, num_reqs, num_waiting_reqs, ...}]."""
-        if not isinstance(data, list):
+        """sglang load probe, both shapes:
+        /v1/loads   {"loads": [{dp_rank, num_running_reqs, num_waiting_reqs,
+                                ...}], ...}
+        /get_load   [{dp_rank, num_reqs, num_waiting_reqs, ...}]
+        """
+        if isinstance(data, dict):
+            entries = data.get("loads")
+            entries = entries if isinstance(entries, list) else []
+        elif isinstance(data, list):
+            entries = data
+        else:
             return {}
         running = waiting = None
-        for entry in data:
+        for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            reqs = entry.get("num_reqs")
+            reqs = entry.get("num_running_reqs")
+            if reqs is None:
+                reqs = entry.get("num_reqs")  # legacy /get_load field name
             waits = entry.get("num_waiting_reqs")
             if isinstance(reqs, (int, float)):
                 running = (running or 0) + int(reqs)

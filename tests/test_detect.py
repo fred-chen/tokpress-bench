@@ -48,3 +48,47 @@ def test_detection_cache_reuses_result(sglang_server):
     second = detect(sglang_server.endpoint)
     assert second.engine == first.engine
     assert any("detection cache" in line for line in second.evidence)
+
+
+class TestLoadProbe:
+    """sglang deprecated /get_load in favour of /v1/loads (0.5.20 warns)."""
+
+    def test_sglang_prefers_v1_loads(self):
+        from kvpress_pkg.adaptors.sglang import SGLangAdaptor
+        a = SGLangAdaptor()
+        assert a.telemetry_load_url() == "/v1/loads"
+        assert a.telemetry_load_fallback_url() == "/get_load"
+
+    def test_parse_new_shape(self):
+        from kvpress_pkg.adaptors.sglang import SGLangAdaptor
+        a = SGLangAdaptor()
+        doc = {"timestamp": "x", "loads": [
+            {"dp_rank": 0, "num_running_reqs": 2, "num_waiting_reqs": 5},
+            {"dp_rank": 1, "num_running_reqs": 1, "num_waiting_reqs": 0}]}
+        assert a.telemetry_load(doc) == {"running": 3, "waiting": 5}
+
+    def test_parse_legacy_shape(self):
+        from kvpress_pkg.adaptors.sglang import SGLangAdaptor
+        a = SGLangAdaptor()
+        doc = [{"dp_rank": 0, "num_reqs": 3, "num_waiting_reqs": 1}]
+        assert a.telemetry_load(doc) == {"running": 3, "waiting": 1}
+
+    def test_capture_uses_v1_loads_and_falls_back(self):
+        from kvpress_pkg.adaptors import adaptor_for
+        from kvpress_pkg.telemetry import capture
+        from tests.conftest import MockEngine
+        adaptor = adaptor_for("sglang")
+        busy = MockEngine("sglang", ["--loads-running", "4"])
+        old = MockEngine("sglang", ["--no-loads", "--loads-running", "4"])
+        try:
+            # /v1/loads answers (running=4 only it knows; /get_load says 0)
+            tele = capture(busy.endpoint, "", False, adaptor,
+                           include_metrics=False, include_server_info=False)
+            assert tele.load == {"running": 4, "waiting": 0}
+            # engine without /v1/loads: legacy /get_load still answers
+            tele = capture(old.endpoint, "", False, adaptor,
+                           include_metrics=False, include_server_info=False)
+            assert tele.load == {"running": 0, "waiting": 0}
+        finally:
+            busy.stop()
+            old.stop()

@@ -340,6 +340,19 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif path == "/hicache/storage-backend":
             self.send_json({"storage_backend": "MockMooncake", "attached": True})
+        elif path == "/v1/loads":
+            if CFG["engine"] == "vllm" or CFG.get("no_loads"):
+                self.send_json({"error": {"message": "not found"}}, 404)
+                return
+            entry = {"dp_rank": 0, "num_running_reqs": 0,
+                     "num_waiting_reqs": 0, "num_used_tokens": 0,
+                     "num_total_tokens": 0, "max_total_num_tokens": 0,
+                     "token_usage": 0.0}
+            if CFG.get("loads_running"):
+                entry["num_running_reqs"] = int(CFG["loads_running"])
+            self.send_json({"timestamp": time.time(),
+                            "version": "0.5.20", "accelerator": "mock",
+                            "num_accelerators": 1, "loads": [entry]})
         elif path == "/get_load":
             if CFG["engine"] == "vllm":
                 self.send_json({"error": {"message": "not found"}}, 404)
@@ -667,6 +680,10 @@ def main() -> None:
                     help="report len(ids)+N prompt tokens (simulates a server-added BOS)")
     ap.add_argument("--no-cache-details", action="store_true",
                     help="omit per-tier cached_tokens_details (usage.cached_tokens remains)")
+    ap.add_argument("--no-loads", action="store_true",
+                    help="404 /v1/loads (engine predates the load endpoint)")
+    ap.add_argument("--loads-running", type=int, default=0,
+                    help="num_running_reqs reported by /v1/loads")
     args = ap.parse_args()
 
     if not args.skip_tokenizer:
@@ -685,6 +702,7 @@ def main() -> None:
         "no_metrics": args.no_metrics,
         "no_cache_report": args.no_cache_report,
         "usage_details_on_hit_only": args.usage_details_on_hit_only,
+        "no_loads": args.no_loads, "loads_running": args.loads_running,
         "no_token_ids": args.no_token_ids,
         "no_cache_details": args.no_cache_details,
         "prompt_offset": args.prompt_offset,

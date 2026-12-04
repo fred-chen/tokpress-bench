@@ -32,16 +32,23 @@ def capture(endpoint: str, api_key: str, insecure: bool, adaptor: Adaptor,
                 telemetry.errors.append("GET /metrics failed: %r" % exc)
         load_url = adaptor.telemetry_load_url()
         if load_url:
-            try:
-                response = client.get(endpoint + load_url)
-                if response.status_code == 200:
-                    try:
-                        telemetry.load = adaptor.telemetry_load(
-                            response.json())
-                    except Exception:
-                        pass
-            except Exception:
-                pass  # /get_load is optional everywhere; never fatal
+            urls = [load_url]
+            fallback = adaptor.telemetry_load_fallback_url()
+            if fallback:
+                urls.append(fallback)
+            for url in urls:
+                try:
+                    response = client.get(endpoint + url)
+                    if response.status_code == 200:
+                        try:
+                            telemetry.load = adaptor.telemetry_load(
+                                response.json())
+                        except Exception:
+                            pass
+                        if telemetry.load:
+                            break
+                except Exception:
+                    pass  # load probe is optional; never fatal
         if include_server_info:
             try:
                 response = client.get(endpoint + "/server_info")

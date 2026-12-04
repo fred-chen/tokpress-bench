@@ -238,6 +238,11 @@ class Adaptor:
         """Relative URL of an instantaneous load/state probe, if any."""
         return None
 
+    def telemetry_load_fallback_url(self) -> Optional[str]:
+        """Legacy load-probe url tried only when telemetry_load_url fails
+        (engine predates the replacement endpoint)."""
+        return None
+
     def telemetry_load(self, data: Any) -> Dict[str, Any]:
         """Normalize a load probe to {running, waiting}."""
         return {}
