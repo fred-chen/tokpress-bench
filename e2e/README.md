@@ -9,12 +9,16 @@
 测 storage / host / HBM(device) 命中相对**重算**的 TTFT 收益，以及每层相对
 **上一层**的边际收益（收益递减验证）。一个脚本跑完整条阶梯。
 
-每层的轮次协议（与培训 deck 的方法一致，每个数字可追到一次服务端确认响应）：
+每个 repeat 以 `control drop_cache --include-storage` 起步——device + host +
+L3（Mooncake）全部 KV 键清空，因此重算轮是**真冷**，同一批 dataset rows
+可以在所有扫描点、所有 repeat 之间安全复用（无需换 offset）。
+
+轮次协议（与培训 deck 的方法一致，每个数字可追到一次服务端确认响应）：
 
 | 场景 | 轮次 | 预期归属 |
 |---|---|---|
-| recompute | `control drop_cache` → `run`（cold 首发，同时为 device 预热） | `miss` |
-| device hit | 紧接同 rows 再 `run` | `device` |
+| recompute | `drop_cache --include-storage` → `run`（cold 首发） | `miss` |
+| device hit | 独立预热轮（零等待）→ `run` | `device` |
 | host hit | `run --cache-layer host`（挤层安置）→ `run` | `host` |
 | storage hit | `run --cache-layer storage`（按写策略安置）→ `run` | `storage` |
 
@@ -22,18 +26,23 @@
 每轮用 analysis JSON 的 `attributions[].tier` 做归属门禁，错位即 ⚠
 （`--strict` 直接非零退出）。
 
+扫描：`--prompt-tokens` 逗号分隔的前缀长度列表（默认 51201）、
+`--concurrency` 逗号分隔的并发请求数列表（默认 1）。每个 (长度 × 并发)
+组合跑完整阶梯，各自出收益汇总，报告含跨组合总览矩阵。
+
 ```bash
-./e2e/ttft_benefit.py --config experiments/sglang-ai4090.toml            # 完整阶梯
-./e2e/ttft_benefit.py --config ... --repeats 3 --strict                  # 3 轮取中位
-./e2e/ttft_benefit.py --config ... --dry-plan                            # 只打印计划
-./e2e/ttft_benefit.py --config ... --layers host,storage                 # 子集
-./e2e/ttft_benefit.py --config ... -- --decode-tokens 8                  # 透传 run 参数
+./e2e/ttft_benefit.py --config experiments/ttft-benefit-ai4090.toml       # 51201×1
+./e2e/ttft_benefit.py --config ... --prompt-tokens 16384,51201,200000     # 长度扫描
+./e2e/ttft_benefit.py --config ... --concurrency 1,4                      # 并发扫描
+./e2e/ttft_benefit.py --config ... --repeats 3 --strict                   # 3 轮取中位
+./e2e/ttft_benefit.py --config ... --dry-plan                             # 只打印计划
+./e2e/ttft_benefit.py --config ... --layers host,storage                  # 子集
+./e2e/ttft_benefit.py --config ... -- --decode-tokens 8                   # 透传 run 参数
 ```
 
-首次正式报告（`runs/e2e-ttft-benefit-20261204-144912.md`，repeats=3，
-51201 tokens，offset 301/313/325，全部归属 ✅）：
-recompute 11061ms → storage 664ms（+94.0%）→ host 316ms（再 +348ms）→
-device 222ms（再 +94ms）——边际收益递减。
+代表结果（`runs/e2e-ttft-benefit-20261204-144912.md`，51201×1，repeats=3，
+全部归属 ✅）：recompute 11061ms → storage 664ms（+94.0%）→ host 316ms
+（再 +348ms）→ device 222ms（再 +94ms）——边际收益递减。
 
 注意：host/storage 安置默认 `drop_cache` 预清（`kvpress` 自带），
 整条阶梯约 4~7 个请求轮，跑动期间勿在本集群并发其它负载。
@@ -50,3 +59,8 @@ device 222ms（再 +94ms）——边际收益递减。
 2. **drop_cache 不能与进行中的请求并发**：引擎在忙时对 `/flush_cache`
    返回 HTTP 400 "Flush cache failed"。e2e 脚本是集群上唯一写入者时
    不要并发跑两个 e2e / bench；撞上就等前一个跑完。
+3. **前缀长度下限**：页对齐后的前缀若低于 chunked_prefill_size（本机
+   8192），host/L3 安置成功但测量轮不匹配、全按重算计（12-04 的 8192
+   教训）。脚本对 <256 直接拒收，建议扫描值 ≥ 16384。
+4. **`--include-storage` 是全局清理**：清空 Mooncake 里所有 KV 键
+   （不只本次 rows），跑前确认集群没有别人依赖 L3 数据。

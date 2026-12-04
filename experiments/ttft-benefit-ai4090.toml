@@ -8,9 +8,9 @@ label = "ttft-benefit"
 dataset = "datasets/dataset-Qwen3.8-27B-INT4-rows512-len1000000-77567833.ids"
 prompt_tokens = 51201
 num_requests = 1
-dataset_offset = 301   # untouched row: drop_cache does NOT clear L3,
-                       # a previously-warmed offset turns the miss round
-                       # into a storage hit (caught by the tier gate)
+dataset_offset = 301   # e2e resets with `control drop_cache
+                       # --include-storage` before every repeat, so rows
+                       # are safely reusable across cells and repeats
 decode_tokens = 8
 capture_raw = "first"
 verify_dataset = false
