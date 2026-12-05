@@ -1026,14 +1026,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "own context+decode lengths (token-profile slide); "
                          "mutually exclusive with --prompt-tokens/"
                          "--decode-tokens; --concurrency may combine "
-                         "(default 8).  With NO scenario and NO length/"
-                         "concurrency flags at all: all scenarios, conc 8")
+                         "(default 1).  With NO scenario and NO length/"
+                         "concurrency flags at all: all scenarios, conc 1")
     ap.add_argument("--prompt-tokens", default=None, metavar="LIST",
                     help="comma-separated prefix lengths to sweep "
                          "(manual mode default 51201)")
     ap.add_argument("--concurrency", default=None, metavar="LIST",
                     help="comma-separated num_requests (concurrent rows) "
-                         "to sweep (scenario-mode default 8, manual 1)")
+                         "to sweep (default 1)")
     ap.add_argument("--decode-tokens", default=None, metavar="LIST",
                     help="comma-separated decode lengths to sweep "
                          "(manual mode default 8)")
@@ -1107,7 +1107,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.scenario_labels = {k: SCENARIO_TABLE[k][0] for k in ids}
         args.concurrency_list = (
             parse_int_list("concurrency", args.concurrency)
-            if args.concurrency is not None else [8])
+            if args.concurrency is not None else [1])
     else:
         args.mode = "manual"
         args.scenario_ids = []

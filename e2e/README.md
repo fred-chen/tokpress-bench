@@ -89,7 +89,7 @@ token，decode = 平均输出 token。
 ```bash
 ./e2e/cache_benefit.py --config ... --scenario coding,agent     # 指定场景
 ./e2e/cache_benefit.py --config ... --scenario all              # 等价于缺省
-./e2e/cache_benefit.py --config ...                             # 缺省 = 遍历六场景、并发 8
+./e2e/cache_benefit.py --config ...                             # 缺省 = 遍历六场景、并发 1
 ./e2e/cache_benefit.py --config ... --scenario coding --concurrency 4   # 场景 × 并发组合
 ```
 
@@ -99,7 +99,7 @@ token，decode = 平均输出 token。
   同时出现直接报错（场景自带上下文与 decode 长度）；`--concurrency` **可以**
   与场景组合（场景模式默认并发 **8**）。
 - **缺省即遍历**：命令行既无场景也无长度/并发参数时，按 slide 顺序遍历六
-  场景、并发 8、repeats 1，跑完生成汇总报告（含「场景汇总」节：每场景各
+  场景、并发 1、repeats 1，跑完生成汇总报告（含「场景汇总」节：每场景各
   层相对重算的加速倍数 ×）。
 - **手动模式不变**：给了任一长度/并发参数即回到手动扫描（默认 51201×1×8），
   逗号列表语义与旧版一致。
