@@ -526,6 +526,13 @@ CHART_COLORS = {"recompute": "#9aa4b2", "device": "#2da44e",
                 "host": "#2f6feb", "storage": "#d29922"}
 CHART_FONT = ("-apple-system,'PingFang SC','Microsoft YaHei',system-ui,"
               "sans-serif")
+# Internal SVG stylesheet: light values mirror the attribute defaults; the
+# dark media query flips text/grid/axis so charts stay legible both as an
+# <img> (md/GitHub) and when inlined into the HTML report.
+CHART_STYLE = (".main{fill:#1c1e21}.sub{fill:#57606a}"
+               ".grid{stroke:#d0d7de}.axis{stroke:#8b949e}"
+               "@media (prefers-color-scheme:dark){.main{fill:#e6edf3}"
+               ".sub{fill:#9da7b3}.grid{stroke:#30363d}.axis{stroke:#6e7681}}")
 
 
 def _fmt_s(ms: Optional[float]) -> str:
@@ -605,9 +612,9 @@ def svg_grouped_bars(cats: List[str], series: List[Tuple[str, List]],
     Y, ticks = _y_scale(vals, ylog, mt, ph, (0, top))
     p = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
          'style="width:100%%;max-width:%dpx;height:auto;font-family:%s">'
-         % (w, h, w, CHART_FONT)]
+         '<style>%s</style>' % (w, h, w, CHART_FONT, CHART_STYLE)]
     if title:
-        p.append('<text x="%d" y="22" font-size="13" fill="#57606a">%s</text>'
+        p.append('<text x="%d" y="22" font-size="13" class="sub" fill="#57606a">%s</text>'
                  % (ml, _esc(title)))
     lx = w - mr
     for name, _vs in reversed(series):
@@ -615,16 +622,16 @@ def svg_grouped_bars(cats: List[str], series: List[Tuple[str, List]],
         lx -= tw
         p.append('<rect x="%.1f" y="10" width="12" height="12" rx="2" '
                  'fill="%s"/>' % (lx, CHART_COLORS.get(name, "#57606a")))
-        p.append('<text x="%.1f" y="20" font-size="12" fill="#1c1e21">%s</text>'
+        p.append('<text x="%.1f" y="20" font-size="12" class="main" fill="#1c1e21">%s</text>'
                  % (lx + 16, _esc(name)))
     for tv, lbl in ticks:
         y = Y(tv)
         if mt - 1 <= y <= mt + ph + 1:
             p.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" '
-                     'stroke="#d0d7de" stroke-width="1"/>' % (ml, y, w - mr, y))
+                     'class="grid" stroke="#d0d7de" stroke-width="1"/>' % (ml, y, w - mr, y))
             p.append('<text x="%d" y="%.1f" font-size="11" text-anchor="end" '
-                     'fill="#57606a">%s</text>' % (ml - 8, y + 4, _esc(lbl)))
-    p.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#8b949e" '
+                     'class="sub" fill="#57606a">%s</text>' % (ml - 8, y + 4, _esc(lbl)))
+    p.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" class="axis" stroke="#8b949e" '
              'stroke-width="1.5"/>' % (ml, mt + ph, w - mr, mt + ph))
     gw = pw / float(len(cats))
     nser = len(series)
@@ -643,10 +650,10 @@ def svg_grouped_bars(cats: List[str], series: List[Tuple[str, List]],
                         CHART_COLORS.get(name, "#57606a"), _esc(name),
                         _esc(fmt(v))))
             p.append('<text x="%.1f" y="%.1f" font-size="10" '
-                     'text-anchor="middle" fill="#57606a">%s</text>'
+                     'text-anchor="middle" class="sub" fill="#57606a">%s</text>'
                      % (x + (bw - 2.5) / 2, y - 4, _esc(fmt(v))))
         p.append('<text x="%.1f" y="%.1f" font-size="12" text-anchor="middle" '
-                 'fill="#1c1e21">%s</text>'
+                 'class="main" fill="#1c1e21">%s</text>'
                  % (ml + i * gw + gw / 2, h - mb + 22, _esc(cat)))
     p.append("</svg>")
     return "".join(p)
@@ -662,9 +669,9 @@ def svg_lines(xcats: List[str], series: List[Tuple[str, List]], ylog: bool,
     Y, ticks = _y_scale(vals, ylog, mt, ph, (0, max(vals) * 1.18))
     p = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
          'style="width:100%%;max-width:%dpx;height:auto;font-family:%s">'
-         % (w, h, w, CHART_FONT)]
+         '<style>%s</style>' % (w, h, w, CHART_FONT, CHART_STYLE)]
     if title:
-        p.append('<text x="%d" y="22" font-size="13" fill="#57606a">%s</text>'
+        p.append('<text x="%d" y="22" font-size="13" class="sub" fill="#57606a">%s</text>'
                  % (ml, _esc(title)))
     lx = w - mr
     for name, _vs in reversed(series):
@@ -672,22 +679,22 @@ def svg_lines(xcats: List[str], series: List[Tuple[str, List]], ylog: bool,
         lx -= tw
         p.append('<rect x="%.1f" y="10" width="12" height="12" rx="2" '
                  'fill="%s"/>' % (lx, CHART_COLORS.get(name, "#57606a")))
-        p.append('<text x="%.1f" y="20" font-size="12" fill="#1c1e21">%s</text>'
+        p.append('<text x="%.1f" y="20" font-size="12" class="main" fill="#1c1e21">%s</text>'
                  % (lx + 16, _esc(name)))
     for tv, lbl in ticks:
         y = Y(tv)
         if mt - 1 <= y <= mt + ph + 1:
             p.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" '
-                     'stroke="#d0d7de" stroke-width="1"/>' % (ml, y, w - mr, y))
+                     'class="grid" stroke="#d0d7de" stroke-width="1"/>' % (ml, y, w - mr, y))
             p.append('<text x="%d" y="%.1f" font-size="11" text-anchor="end" '
-                     'fill="#57606a">%s</text>' % (ml - 8, y + 4, _esc(lbl)))
-    p.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#8b949e" '
+                     'class="sub" fill="#57606a">%s</text>' % (ml - 8, y + 4, _esc(lbl)))
+    p.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" class="axis" stroke="#8b949e" '
              'stroke-width="1.5"/>' % (ml, mt + ph, w - mr, mt + ph))
     n = len(xcats)
     xs = [ml + pw * (i + 0.5) / n for i in range(n)]
     for i, cat in enumerate(xcats):
         p.append('<text x="%.1f" y="%.1f" font-size="12" text-anchor="middle" '
-                 'fill="#1c1e21">%s</text>'
+                 'class="main" fill="#1c1e21">%s</text>'
                  % (xs[i], h - mb + 22, _esc(cat)))
     for name, vs in series:
         color = CHART_COLORS.get(name, "#57606a")
@@ -1299,7 +1306,9 @@ code { background: #eef1f4; border-radius: 4px; padding: 1px 5px;
        font: 0.85em ui-monospace, 'SF Mono', Menlo, monospace;
        word-break: break-all; }
 ul { padding-left: 22px; }
-.chart { border: 1px solid #d0d7de; border-radius: 8px; background: #fff; }
+.chart { border: 1px solid #d0d7de; border-radius: 8px; background: #fff;
+        padding: 6px; }
+.chart svg { display: block; }
 .banner { display: flex; gap: 12px; flex-wrap: wrap; margin: 18px 0 6px; }
 .banner a { text-decoration: none; background: #2f6feb; color: #fff;
             padding: 9px 16px; border-radius: 8px; font-weight: 600; }
@@ -1315,6 +1324,19 @@ ul { padding-left: 22px; }
 """
 
 
+def _inline_chart_imgs(body: str, stamp: str) -> str:
+    """Replace <img class="chart" src="charts/..."> with the SVG content
+    inlined so the page cascade (and the SVG's own dark-mode <style>)
+    definitely applies in the web report."""
+    def _sub(m):
+        try:
+            svg = (RUNS / m.group(1)).read_text(encoding="utf-8")
+        except OSError:
+            return m.group(0)
+        return '<div class="chart">%s</div>' % svg
+    return re.sub(r'<img class="chart" src="([^"]+)"[^>]*>', _sub, body)
+
+
 def emit_html(stamp: str, args, md: str, out_md: Path, out_json: Path,
               served_name: str) -> Path:
     banner = (
@@ -1328,7 +1350,7 @@ def emit_html(stamp: str, args, md: str, out_md: Path, out_json: Path,
         '· 生成于 %s</div>' % (html_mod.escape(out_md.name),
                                html_mod.escape(out_json.name),
                                time.strftime("%Y-%m-%d %H:%M:%S")))
-    body = md_to_html(md)
+    body = _inline_chart_imgs(md_to_html(md), stamp)
     doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
            "<meta name=viewport content='width=device-width,initial-scale=1'>"
            "<title>e2e cache benefit — %s</title><style>%s</style></head>"
@@ -1407,7 +1429,8 @@ def emit_index(runs_dir: Path, current_md: Optional[Path] = None,
             if latest_md.stem.startswith(prefix):
                 latest_stamp = latest_md.stem[len(prefix):]
         try:
-            body = md_to_html(latest_md.read_text())
+            body = _inline_chart_imgs(md_to_html(latest_md.read_text()),
+                                      latest_stamp)
         except Exception:
             body = "<p>(报告正文读取失败)</p>"
     banner = ""
