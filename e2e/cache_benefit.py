@@ -22,15 +22,17 @@ Round protocol per (length, concurrency, decode) cell, per repeat:
     host hit    run --cache-layer host (place) -> run      tier=host
     storage hit run --cache-layer storage(place) -> run    tier=storage
 
-Per cell the report shows:
-  * TTFT benefit vs recompute       TTFT_miss  - TTFT_layer
-  * marginal gain vs the layer above it, with the diminishing-return verdict
-and at the end, across all cells:
-  * end-to-end prefill tok/s and decode tok/s per tier, each as an
-    x-multiple over the recompute baseline (server-measured summary:
-    prefill_tokens_per_s / completion_tokens_per_s from the analysis JSON).
+Report layout (coarse to fine): summary -> overview TTFT -> speedup
+rollup -> per-cell detail (one-line verdict each) -> throughput appendix
+-> method & caliber -> evidence chain.  Benefits: TTFT_miss - TTFT_layer
+(negative delta), speedup multiple, and the positive marginal percent vs
+the slower layer below.  The appendix carries end-to-end prefill/decode
+tok/s per tier as x-multiples over recompute (server-measured analysis
+JSON summaries).
 
-Output: console + runs/e2e-cache-benefit-<stamp>.md + .json.
+Output: console + runs/e2e-cache-benefit-<stamp>.md/.json/.html + index.
+`--render-only runs/<run>.json` re-renders md/html/index from a saved
+JSON without touching the engine (for layout changes and repairs).
 
 Usage:
     ./e2e/cache_benefit.py --config experiments/ttft-benefit-ai4090.toml
@@ -407,33 +409,32 @@ def benefits(agg: Dict[str, Any]) -> Dict[str, Any]:
             "layers": rows}
 
 
-def diminishing(ben: Dict[str, Any]) -> List[str]:
-    """Human verdict on the marginal-gain ladder (recompute worst)."""
-    lines: List[str] = []
-    seq = [(l, r) for l, r in ben["layers"].items()]  # storage→host→device
-    if not seq:
-        return ["no layers measured"]
-    first = seq[0][1]["gain_vs_recompute_ms"]
-    lines.append("%s 比重算快 %s×（降低 %s ms）—— 层级缓存的收益大头"
-                 % (seq[0][0],
-                    _f2(seq[0][1].get("speedup_vs_recompute_x")),
-                    _f(first)))
-    prev_marginal = first
-    monotone = True
-    for layer, row in seq[1:]:
-        marginal = row["gain_vs_above_ms"]
-        word = "递减" if marginal < prev_marginal else "递增"
-        if marginal >= prev_marginal:
-            monotone = False
-        lines.append("%s 比 %s 再快 %s ms（累计降低 %s ms，边际%s）"
-                     % (layer, row["above"], _f(marginal),
-                        _f(row["gain_vs_recompute_ms"]), word))
-        prev_marginal = marginal
-    if monotone and len(seq) > 1:
-        lines.append("结论：越往高速层，边际收益递减——大头在“别重算”，"
-                     "其次在“别落 L3”，HBM 驻留的增量最小。")
-    return lines
-
+def verdict_lines(ben: Dict[str, Any]) -> List[str]:
+    """ONE factual read-line for the ladder (slowest-hit layer first).
+    Replaces the old multi-bullet prose that just repeated the table and
+    used confusing wording (边际递增/累计降低/收益大头)."""
+    seq = list(ben.get("layers", {}).items())
+    if len(seq) < 2:
+        return []
+    marg: List[Tuple[str, Optional[float]]] = []
+    prev_name = "重算"
+    for i, (layer, row) in enumerate(seq):
+        g = (row["gain_vs_recompute_ms"] if i == 0
+             else row["gain_vs_above_ms"])
+        marg.append(("%s→%s" % (prev_name, layer), g))
+        prev_name = layer
+    big = max(marg, key=lambda kv: kv[1] or 0.0)
+    vals = [v for _n, v in marg]
+    inv = next(((marg[i][0], marg[i][1], marg[i + 1][0], marg[i + 1][1])
+                for i in range(len(vals) - 1)
+                if (vals[i] or 0) < (vals[i + 1] or 0)), None)
+    if inv:
+        return ["判读：大头在“别重算”（%s +%s ms），但 %s（+%s ms）大于前"
+                "一级 %s（+%s ms）——该场景 HBM 驻留仍有显著增量。"
+                % (big[0], _f(big[1]), inv[2], _f(inv[3]), inv[0],
+                   _f(inv[1]))]
+    return ["判读：边际收益逐级递减——大头在“别重算”（%s +%s ms），越往高"
+            "速层增量越小。" % (big[0], _f(big[1]))]
 
 def _f(v: Optional[float]) -> str:
     return "-" if v is None else ("%s" % round(v, 1))
@@ -462,226 +463,361 @@ def parse_cell(cell: str) -> Tuple[int, int, int]:
     return (int(parts[0][3:]), int(parts[1][1:]), int(parts[2][1:]))
 
 
-def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
-                    order: List[Tuple[str, int, int, int]]) -> str:
-    L = []
-    L.append("# e2e cache-tier benefit ladder — %s" % stamp)
-    L.append("")
-    L.append("- config: `%s` · endpoint `%s`" % (args.config, args.endpoint))
-    if getattr(args, "mode", None) == "scenario":
-        L.append("- 模式：场景模拟（%s）· 并发 %s · repeats %d · layers %s"
-                 % (", ".join(args.scenario_ids),
-                    ",".join(str(x) for x in args.concurrency_list),
-                    args.repeats, ",".join(args.layers)))
-        if args.tier_threshold:
-            L.append("- 引擎阈值：chunked_prefill_size=%s · page_size=%s "
-                     "—— 对齐后上下文低于阈值的 cell 跳过 host/L3 放置与"
-                     "命中轮（行标 n/a 结构性）"
-                     % (args.tier_threshold, args.tier_page))
-        else:
-            L.append("- 引擎阈值：未暴露 chunked_prefill_size —— 结构性跳过"
-                     "关闭；短上下文的 host/L3 未命中仍由归属门禁捕获")
-    else:
-        L.append("- 扫描：prompt tokens %s · 并发 %s · decode %s · repeats "
-                 "%d · layers %s"
-                 % (",".join(str(x) for x in args.prompt_list),
-                    ",".join(str(x) for x in args.concurrency_list),
-                    ",".join(str(x) for x in args.decode_list),
-                    args.repeats, ",".join(args.layers)))
-    L.append("- 方法：每个 repeat 以 `control drop_cache --include-storage` 清空"
-             " device+host+L3 起步（真冷重算基线，同 rows 可复用）；每层 = "
-             "place 轮（`--cache-layer X` 挤层）→ 同窗口零 flag 测量轮；"
-             "device 命中另有紧邻预热轮；全部数据来自服务端确认的 measurement 轮。")
-    L.append("")
+def _stamp_human(stamp: str) -> str:
+    try:
+        import datetime as _dt
+        return _dt.datetime.strptime(stamp, "%Y%m%d-%H%M%S").strftime(
+            "%Y-%m-%d %H:%M:%S")
+    except Exception:                                # noqa: BLE001
+        return stamp
 
-    # overview matrix
-    L.append("## 总览（各 cell 的 TTFT mean，ms）")
-    L.append("")
+
+def _dash(v: Optional[float]) -> str:
+    """Unmeasured/absent values render as one consistent em dash."""
+    return "—" if v is None else _f(v)
+
+
+def _sp_x(ben: Dict[str, Any], r: Dict[str, Any]) -> Optional[float]:
+    """Saved speedup multiple; older saved rows (schema /3) lack the field,
+    so recompute it from miss_ms."""
+    x = r.get("speedup_vs_recompute_x")
+    if x is None:
+        miss, tt = ben.get("miss_ms"), r.get("ttft_mean_ms")
+        if miss and tt:
+            x = round(miss / tt, 2)
+    return x
+
+
+def _common_prefix(names: List[str]) -> str:
+    """Longest shared filename prefix, cut back to a '-' boundary so the
+    stripped evidence names stay readable."""
+    if not names:
+        return ""
+    lo, hi = min(names), max(names)
+    i = 0
+    while i < len(lo) and i < len(hi) and lo[i] == hi[i]:
+        i += 1
+    p = lo[:i]
+    return p[:p.rfind("-") + 1] if "-" in p else ""
+
+
+def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
+                    order: List[Tuple[str, Optional[str], int, int,
+                                      int]]) -> str:
     shown = [l for l in ("device", "host", "storage") if l in args.layers]
-    L.append("| 场景 | 长度 | 并发 | decode | recompute | " + " | ".join(
-        "%s hit" % l for l in shown) + " | 归属 |")
-    L.append("|---" * (len(shown) + 6) + "|")
+    scen_mode = getattr(args, "mode", None) == "scenario"
+    detail_no = 4 if scen_mode else 3
+    thr_no, meth_no, evid_no = detail_no + 1, detail_no + 2, detail_no + 3
+    L: List[str] = []
+    A = L.append
+
+    A("# KV 缓存分层收益报告（TTFT）· %s" % _stamp_human(stamp))
+    A("")
+    A("- 引擎 `%s` · 配置 `%s`" % (args.endpoint, args.config))
+    if scen_mode:
+        A("- 模式：场景模拟 · 场景 %s · 并发 %s · 每 cell %d 轮 · 测量层 %s"
+          % ("、".join(args.scenario_labels.get(k, k)
+                       for k in args.scenario_ids),
+             ",".join(str(x) for x in args.concurrency_list),
+             args.repeats, "、".join(args.layers)))
+    else:
+        A("- 模式：参数扫描 · 上下文 %s tok · 并发 %s · 输出 %s tok · 每 "
+          "cell %d 轮 · 测量层 %s"
+          % (",".join(str(x) for x in args.prompt_list),
+             ",".join(str(x) for x in args.concurrency_list),
+             ",".join(str(x) for x in args.decode_list),
+             args.repeats, "、".join(args.layers)))
+    if args.tier_threshold:
+        A("- 引擎参数：chunked_prefill_size %s · page_size %s —— 对齐后上"
+          "下文低于阈值的 cell，host/L3 不可命中，记 “—”（§%d）"
+          % (args.tier_threshold, args.tier_page, meth_no))
+    A("- 指标：Δ vs 重算为负号 = 时延降低多少 ms；加速倍数 = 重算 ÷ 命中"
+      "（xx.xx×）；相对下层增益 = 比相邻更慢一层快多少（正百分比）。完整"
+      "口径见 §%d。" % meth_no)
+    A("")
+
+    # ---- 1. 摘要 ---------------------------------------------------------
+    A("## 1. 摘要")
+    A("")
+    per_layer: Dict[str, List[float]] = {l: [] for l in shown}
+    short_layers: Dict[str, List[float]] = {l: [] for l in shown}
+    short_names: List[str] = []
+    capped_names: List[str] = []
+    for cell, scen, _length, _conc, _decode in order:
+        st = cells[cell].get("structural") or []
+        cb = cells[cell].get("capacity_blocked") or []
+        tgt = short_layers if st else per_layer
+        bcell = cells[cell]["benefits"]
+        for l, r in bcell["layers"].items():
+            x = _sp_x(bcell, r)
+            if x and l in tgt:
+                tgt[l].append(x)
+        who = args.scenario_labels.get(scen, scen or cell)
+        if st:
+            short_names.append(who)
+        if cb:
+            capped_names.append("%s(%s)" % (who, "、".join(cb)))
+
+    def _rng(vals: List[float]) -> str:
+        if not vals:
+            return "—"
+        lo, hi = min(vals), max(vals)
+        return "%.2f×" % lo if lo == hi else "%.2f–%.2f×" % (lo, hi)
+
+    if any(per_layer[l] for l in shown):
+        A("- 长上下文 cell（全层可测）：相对重算加速 —— %s。"
+          % "，".join("%s命中 %s" % (l, _rng(per_layer[l])) for l in shown))
+    if short_names:
+        A("- 短上下文 cell（%s）：仅 device 命中可行（%s）；host/L3 结构性"
+          "不可命中，记 “—”（§%d）。"
+          % ("、".join(short_names), _rng(short_layers.get("device") or []),
+             meth_no))
+    if capped_names:
+        A("- 容量门禁：%s 的放置被引擎预算拒绝（并发×上下文超出 host 容"
+          "量），记 “—”，降并发可解锁（§%d）。"
+          % ("；".join(capped_names), meth_no))
+    gate_total = gate_ok = 0
+    for cell, _sc, _l, _c, _d in order:
+        for m in cells[cell]["measurements"]:
+            if m.get("expected_tier"):
+                gate_total += 1
+                gate_ok += 1 if m.get("tier_ok") else 0
+    if gate_total:
+        A("- 归属验证：%d/%d 个测量轮的命中层由服务端证据确认%s。"
+          % (gate_ok, gate_total,
+             " ✅" if gate_ok == gate_total else "，未过项见 §%d ⚠" % evid_no))
+    if args.repeats == 1:
+        A("- 每 cell 单轮（repeats=1）：同 cell 各层用同批数据，横向可比；"
+          "绝对值的跨运行波动请以 repeats>1 复核。")
+    A("")
+
+    # ---- 2. 总览 ---------------------------------------------------------
+    A("## 2. 总览（各 cell TTFT 均值，ms）")
+    A("")
+    A("| 场景 | 上下文 tok | 并发 | 输出 tok | recompute | %s | 验证 |"
+      % " | ".join("%s hit" % l for l in shown))
+    A("|---" * (len(shown) + 6) + "|")
     for cell, scen, length, conc, decode in order:
         agg = cells[cell]["aggregate"]
         gates = [_gate(agg.get(s)) for s in ("miss",) + tuple(shown)]
         gates = [g for g in gates if g != "—"]
         ok = all(g == "✅" for g in gates)
-        L.append("| %s | %d | %d | %d | %s | %s | %s |"
-                 % (args.scenario_labels.get(scen, scen) if scen else "—",
-                    length, conc, decode,
-                    _f((agg.get("miss") or {}).get("ttft_mean_ms")),
-                    " | ".join(_f((agg.get(l) or {}).get("ttft_mean_ms"))
-                               for l in shown),
-                    "✅" if ok else "⚠ 见明细"))
-    L.append("")
+        A("| %s | %d | %d | %d | %s | %s | %s |"
+          % (args.scenario_labels.get(scen, scen) if scen else cell,
+             length, conc, decode,
+             _dash((agg.get("miss") or {}).get("ttft_mean_ms")),
+             " | ".join(_dash((agg.get(l) or {}).get("ttft_mean_ms"))
+                        for l in shown),
+             "✅" if ok else "⚠ 见明细"))
+    A("")
+    struct_n, cap_n = [], []
+    for cell, scen, length, _c, _d in order:
+        who = args.scenario_labels.get(scen, scen or cell)
+        st = cells[cell].get("structural") or []
+        cb = cells[cell].get("capacity_blocked") or []
+        if st:
+            aligned = length - (length % max(1, args.tier_page or 1))
+            struct_n.append("%s（对齐后 %d < %s）"
+                            % (who, aligned, args.tier_threshold))
+        if cb:
+            cap_n.append("%s（%s）" % (who, "、".join(cb)))
+    if struct_n:
+        A("- “—”（结构性）：%s——host/L3 永不匹配，未测。" % "；".join(
+            struct_n))
+        A("")
+    if cap_n:
+        A("- “—”（容量门禁）：%s——放置被引擎预算拒绝，未测。"
+          % "；".join(cap_n))
+        A("")
 
-    # per-cell detail
-    for cell, scen, length, conc, decode in order:
+    # ---- 3. 场景汇总（scenario mode）-------------------------------------
+    if scen_mode:
+        A("## 3. 场景汇总（TTFT 相对重算加速倍数）")
+        A("")
+        A("| 场景 | 上下文 tok | 并发 | 输出 tok | device | host | storage "
+          "| 未测原因 |")
+        A("|---|---|---|---|---|---|---|---|")
+        for cell, scen, length, conc, decode in order:
+            ben = cells[cell]["benefits"]
+            st = cells[cell].get("structural") or []
+            cb = cells[cell].get("capacity_blocked") or []
+            why = "结构性（对齐 < chunk）" if st else (
+                "容量门禁" if cb else "")
+
+            def _xs(layer: str) -> str:
+                if layer in st or layer in cb:
+                    return "—"
+                r = (ben.get("layers") or {}).get(layer)
+                sp = _sp_x(ben, r) if r else None
+                return "%.2f×" % sp if sp else "—"
+            A("| %s | %d | %d | %d | %s | %s | %s | %s |"
+              % (args.scenario_labels.get(scen, scen), length, conc, decode,
+                 _xs("device"), _xs("host"), _xs("storage"), why))
+        A("")
+
+    # ---- 4/3. 场景明细 ----------------------------------------------------
+    A("## %d. 场景明细" % detail_no)
+    A("")
+    for idx, (cell, scen, length, conc, decode) in enumerate(order, 1):
         agg = cells[cell]["aggregate"]
         ben = cells[cell]["benefits"]
-        structural = cells[cell].get("structural") or []
-        title = ("## 场景 %s · 长度 %d · 并发 %d · decode %d"
-                 % (args.scenario_labels.get(scen, scen), length, conc,
-                    decode) if scen else
-                 "## 长度 %d · 并发 %d · decode %d" % (length, conc, decode))
-        L.append(title)
-        L.append("")
-        L.append("| 层 | TTFT mean (ms) | 相对重算节省 (ms) | 加速倍数 "
-                 "| 相对下层增益 | 归属验证 |")
-        L.append("|---|---|---|---|---|---|")
+        st = cells[cell].get("structural") or []
+        cb = cells[cell].get("capacity_blocked") or []
+        who = args.scenario_labels.get(scen, scen) if scen else cell
+        A("### %d.%d %s · 上下文 %d tok · 并发 %d · 输出 %d tok"
+          % (detail_no, idx, who, length, conc, decode))
+        A("")
+        A("| 层 | TTFT 均值 (ms) | Δ vs 重算 (ms) | 加速倍数 "
+          "| 相对下层增益 | 验证 |")
+        A("|---|---|---|---|---|---|")
         miss_row = agg.get("miss") or {}
-        L.append("| recompute (miss) | %s | — | 1× | — | %s |"
-                 % (_f(miss_row.get("ttft_mean_ms")), _gate(miss_row)))
-        for layer in ("device", "host", "storage"):
-            if layer not in args.layers:
+        A("| recompute (miss) | %s | — | 1× | — | %s |"
+          % (_dash(miss_row.get("ttft_mean_ms")), _gate(miss_row)))
+        for layer in shown:
+            if layer in st:
+                A("| %s hit | —（结构性） | — | — | — | — |" % layer)
                 continue
-            if layer in structural:
-                L.append("| %s hit | n/a（结构性） | — | — | — | n/a |"
-                         % layer)
-                continue
-            if layer in (cells[cell].get("capacity_blocked") or []):
-                L.append("| %s hit | n/a（容量门禁） | — | — | — | n/a |"
-                         % layer)
+            if layer in cb:
+                A("| %s hit | —（容量门禁） | — | — | — | — |" % layer)
                 continue
             if layer not in ben["layers"]:
                 continue
             r = ben["layers"][layer]
-            # savings are latency DROPS: minus sign; multiplier reads
-            # xx.xx×; the marginal column is a POSITIVE percent = how
-            # much faster this layer is than the layer below it
-            L.append("| %s hit | %s | -%s | %s× | %s (vs %s) | %s |"
-                     % (layer, _f(r["ttft_mean_ms"]),
-                        _f(r["gain_vs_recompute_ms"]),
-                        _f2(r.get("speedup_vs_recompute_x")),
-                        _fp(r.get("gain_vs_below_pct")), r["below"],
-                        _gate(agg[layer])))
-        L.append("")
-        if structural:
+            # pre-2026-12-05b saved JSONs carry only above/gain_vs_above_ms:
+            # fall back to computing the positive below-percent from them
+            below = r.get("below") or r.get("above")
+            pct = r.get("gain_vs_below_pct")
+            gam = r.get("gain_vs_above_ms")
+            if pct is None and gam is not None and r["ttft_mean_ms"]:
+                prev_ms = r["ttft_mean_ms"] + gam
+                pct = round(100.0 * gam / prev_ms, 1) if prev_ms else None
+            A("| %s hit | %s | -%s | %s× | %s (vs %s) | %s |"
+              % (layer, _dash(r["ttft_mean_ms"]),
+                 _f(r["gain_vs_recompute_ms"]),
+                 _f2(_sp_x(ben, r)),
+                 _fp(pct), below,
+                 _gate(agg[layer])))
+        A("")
+        if st:
             aligned = length - (length % max(1, args.tier_page or 1))
-            L.append("- 结构性说明：对齐后上下文 %d < chunked_prefill_size "
-                     "%s → host/L3 无法匹配（放置成功也测不到命中），已跳过"
-                     "其 place/命中轮；device 轮不受影响。"
-                     % (aligned, args.tier_threshold))
-            L.append("")
-        capb = cells[cell].get("capacity_blocked") or []
-        if capb:
-            L.append("- 容量门禁说明：%s 的放置被引擎 cache-layer 预算门禁"
-                     "拒绝（warm+fillers+write-through 残留 > host 总量；"
-                     "并发×上下文越大越容易触发），命中轮跳过，行标 n/a"
-                     "（容量门禁）。降低 --concurrency 或上下文可解锁。"
-                     % "、".join(capb))
-            L.append("")
-        L.append("边际收益：")
-        for line in diminishing(ben):
-            L.append("- %s" % line)
-        L.append("")
-        # per-repeat spread
+            A("- 注：host/storage 未测——对齐后 %d < chunked_prefill %s，"
+              "结构性不可命中（§%d）。" % (aligned, args.tier_threshold,
+                                           meth_no))
+            A("")
+        if cb:
+            A("- 注：%s 未测——放置被引擎容量预算门禁拒绝（§%d），降并发"
+              "可解锁。" % ("、".join(cb), meth_no))
+            A("")
+        for line in verdict_lines(ben):
+            A(line)
+            A("")
         spread = {s: agg[s]["per_repeat_ms"] for s in SCENARIOS
                   if s in agg and agg[s]["repeats"] > 1}
         if spread:
-            L.append("- repeats 明细（ms/轮均值）："
-                     + "；".join("%s=%s" % (s, spread[s]) for s in
-                                 ("miss", "device", "host", "storage")
-                                 if s in spread))
-            L.append("")
+            A("- 每轮均值（ms）：" + "；".join(
+                "%s=%s" % (s, spread[s]) for s in
+                ("miss", "device", "host", "storage") if s in spread))
+            A("")
 
-    # end-to-end throughput benefit across all cells
-    L.append("## 端到端吞吐收益（相对重算，服务端实测口径）")
-    L.append("")
-    L.append("prefill tok/s = prompt tokens ÷ wall（含首 token 前的全部等待），"
-             "decode tok/s = completion tokens ÷ wall；均为 analysis JSON "
-             "`run.summary` 的服务端计时，×为相对同 cell 重算轮的倍数。")
-    L.append("")
-    L.append("| 长度 | 并发 | decode | 层 | prefill tok/s | 相对重算 "
-             "| decode tok/s | 相对重算 |")
-    L.append("|---|---|---|---|---|---|---|---|")
-    for cell, scen, length, conc, decode in order:
+    # ---- 5/4. 吞吐附录 ----------------------------------------------------
+    A("## %d. 吞吐收益（端到端口径，附录）" % thr_no)
+    A("")
+    A("prefill/decode tok/s 均为 prompt/completion ÷ wall 的端到端服务端"
+      "实测（含首 token 前等待）；×为相对同 cell 重算轮；口径与收敛说明见 "
+      "§%d。" % meth_no)
+    A("")
+    A("| %s | 上下文 tok | 输出 tok | 层 | prefill tok/s | vs 重算 "
+      "| decode tok/s | vs 重算 |" % ("场景" if scen_mode else "cell"))
+    A("|---|---|---|---|---|---|---|---|")
+    for cell, scen, length, _conc, decode in order:
         agg = cells[cell]["aggregate"]
         ben = cells[cell]["benefits"]
+        who = args.scenario_labels.get(scen, scen) if scen_mode else cell
         miss = agg.get("miss") or {}
         if miss:
-            L.append("| %d | %d | %d | recompute (基准) | %s | 1× | %s | 1× |"
-                     % (length, conc, decode,
-                        _f0(miss.get("prefill_tokens_per_s")),
-                        _f0(miss.get("decode_tokens_per_s"))))
-        for layer in ("device", "host", "storage"):
-            if layer not in args.layers or layer not in ben["layers"]:
+            A("| %s | %d | %d | recompute (基准) | %s | 1× | %s | 1× |"
+              % (who, length, decode,
+                 _f0(miss.get("prefill_tokens_per_s")),
+                 _f0(miss.get("decode_tokens_per_s"))))
+        for layer in shown:
+            if layer not in ben["layers"]:
                 continue
             r = ben["layers"][layer]
-            L.append("| %d | %d | %d | %s hit | %s | %s | %s | %s |"
-                     % (length, conc, decode, layer,
-                        _f0(r.get("prefill_tokens_per_s")),
-                        _x(r.get("prefill_x_vs_recompute")),
-                        _f0(r.get("decode_tokens_per_s")),
-                        _x(r.get("decode_x_vs_recompute"))))
-    L.append("")
-    L.append("口径说明：两个 tok/s 都是 completion/prompt ÷ wall 的端到端"
-             "值。命中轮的 wall 少了整段重算，所以 prefill × 和 decode × 同"
-             "时被放大；纯逐 token 解码速度各层同速（TPOT≈恒定，见各轮 "
-             "analysis 的 tpot_ms）。decode 越长，首段节省在 wall 中占比越小，"
-             "两个 × 都向 1 收敛——这是端到端口径的诚实体现。")
-    L.append("")
+            A("| %s | %d | %d | %s hit | %s | %s | %s | %s |"
+              % (who, length, decode, layer,
+                 _f0(r.get("prefill_tokens_per_s")),
+                 _x(r.get("prefill_x_vs_recompute")),
+                 _f0(r.get("decode_tokens_per_s")),
+                 _x(r.get("decode_x_vs_recompute"))))
+    A("")
 
-    if getattr(args, "mode", None) == "scenario":
-        L.append("## 场景汇总（相对重算的加速倍数）")
-        L.append("")
-        L.append("| 场景 | 上下文 | 并发 | decode | recompute ms "
-                 "| device | host | storage | 备注 |")
-        L.append("|---|---|---|---|---|---|---|---|---|")
-        for cell, scen, length, conc, decode in order:
-            agg = cells[cell]["aggregate"]
-            ben = cells[cell]["benefits"]
-            structural = cells[cell].get("structural") or []
+    # ---- 6/5. 方法与口径 --------------------------------------------------
+    A("## %d. 方法与口径" % meth_no)
+    A("")
+    A("- 流程（每 cell 每轮）：`drop_cache --include-storage` 清空三层 → "
+      "冷跑同批数据得 recompute 基线 → 以 `--cache-layer X` 把同一前缀挤入"
+      "第 X 层（放置轮，本身是冷跑，不计入结果）→ 紧随其后的不带任何 flag "
+      "的测量轮读取命中；device 命中另有紧邻预热轮。所有 TTFT 均来自测量轮。")
+    A("- 验证列：每轮命中层由 analysis JSON `attributions[].tier` 判定（服"
+      "务端 sglext 证据，非标签推断）；✅ = 判到的层与标称一致；⚠ 时该 TTFT "
+      "不应引用（`--strict` 以退出码 3 终止）。")
+    A("- Δ vs 重算 (ms) = 命中 TTFT − 重算 TTFT（负号 = 降低）；加速倍数 = "
+      "重算 ÷ 命中；相对下层增益 =（下层 − 本层）÷ 下层（正百分比；下层取"
+      "相邻更慢且已测量的层，括号内标明）。")
+    A("- 结构性 “—”：页对齐上下文 < chunked_prefill_size 时 host/L3 永不"
+      "匹配（2026-12-05 探针实测：8128→0 命中、8960→全中、≥10240 匹配至最"
+      "后一个 prefill chunk 之前，见 runs/probe-chunk-gate*.log），故跳过"
+      "其放置/命中轮；device 层按页匹配，不受影响。")
+    A("- 容量门禁 “—”：并发×上下文过大时引擎 cache-layer 预算门禁拒绝放置"
+      "（warm + fillers + 写穿残留 > host 总量），该层未测；降 "
+      "`--concurrency` 可解锁。")
+    A("- 吞吐口径：命中轮 wall 少整段重算，prefill × 与 decode × 同时被放"
+      "大；decode 越长首段节省占比越小，两个 × 向 1 收敛；纯解码速度各层同"
+      "速（TPOT≈恒定，见 analysis 的 tpot_ms）。")
+    A("- 数据文件：`runs/` 下同戳 `.json`（结构化全量，schema /4）与每轮 "
+      "`.analysis.json`（逐请求明细 + tier 证据）。")
+    A("")
 
-            def _xs(layer):
-                if layer in structural:
-                    return "n/a"
-                if layer in (cells[cell].get("capacity_blocked") or []):
-                    return "n/a"
-                r = (ben.get("layers") or {}).get(layer)
-                if r and r.get("speedup_vs_recompute_x"):
-                    return "%.2f×" % r["speedup_vs_recompute_x"]
-                return "—"
-            L.append("| %s | %d | %d | %d | %s | %s | %s | %s | %s |"
-                     % (args.scenario_labels.get(scen, scen), length, conc,
-                        decode,
-                        _f((agg.get("miss") or {}).get("ttft_mean_ms")),
-                        _xs("device"), _xs("host"), _xs("storage"),
-                        "host/L3 结构性跳过" if structural else ""))
-        L.append("")
-
-    # evidence appendix
-    L.append("## 证据链")
-    L.append("")
-    L.append("| cell | scenario | repeat | tier(s) | cached/窗口 | TTFT mean "
-             "| analysis |")
-    L.append("|---|---|---|---|---|---|---|")
+    # ---- 7/6. 证据链 ------------------------------------------------------
+    A("## %d. 证据链（每轮原始数据文件）" % evid_no)
+    A("")
+    names = [Path(m["analysis_path"]).name
+             for cell, _sc, _l, _c, _d in order
+             for m in cells[cell]["measurements"]
+             if m["scenario"] != "drop"]
+    pref = _common_prefix(names)
+    if pref:
+        A("文件名公共前缀 `%s` 已省略；place-* 行为挤层冷跑（其 TTFT 非测"
+          "量数据，tier 为冷值属预期）。" % pref)
+        A("")
+    A("| cell | 轮 | repeat | 归属 tier | cached/输入 tok | TTFT (ms) "
+      "| 数据文件 |")
+    A("|---|---|---|---|---|---|---|")
     for cell, _sc, _l, _c, _d in order:
         for m in cells[cell]["measurements"]:
             if m["scenario"] == "drop":
                 continue
-            window = "%s×%s" % (m["prompt_tokens"], m["requests"])
-            L.append("| %s | %s | %d | %s%s | %s/%s | %s | `%s` |"
-                     % (cell, m["scenario"], m["repeat"],
-                        ",".join(m["tiers"]) or "-",
-                        "" if m["tier_ok"] else " ⚠",
-                        m["cached_total"], window,
-                        _f(m["ttft_mean_ms"]),
-                        Path(m["analysis_path"]).name))
-    L.append("")
+            nm = Path(m["analysis_path"]).name
+            A("| %s | %s | %d | %s%s | %s/%s | %s | `%s` |"
+              % (cell, m["scenario"], m["repeat"],
+                 ",".join(m["tiers"]) or "-",
+                 "" if m["tier_ok"] else " ⚠",
+                 m["cached_total"], m["prompt_tokens"],
+                 _dash(m["ttft_mean_ms"]),
+                 nm[len(pref):] if pref else nm))
+    A("")
     gates = [m for cell, _sc, _l, _c, _d in order
              for m in cells[cell]["measurements"]
-             if m["expected_tier"] and not m["tier_ok"]]
+             if m.get("expected_tier") and not m["tier_ok"]]
     if gates:
-        L.append("⚠ **归属门禁未过**：%s——相应 TTFT 不应对应标称层，"
-                 "勿直接引用（--strict 下脚本会以此退出）。"
-                 % "、".join("%s/%s(r%d)→%s" % (m["cell"], m["scenario"],
-                                                m["repeat"],
-                                                ",".join(m["tiers"]))
-                             for m in gates))
-        L.append("")
+        A("⚠ **归属门禁未过**：%s——相应 TTFT 不应对应标称层，勿直接引用"
+          "（--strict 下脚本会以此退出）。"
+          % "、".join("%s/%s(r%d)→%s" % (m["cell"], m["scenario"],
+                                          m["repeat"],
+                                          ",".join(m["tiers"]))
+                      for m in gates))
+        A("")
     return "\n".join(L)
-
 
 def _f0(v: Optional[float]) -> str:
     return "-" if v is None else ("%.0f" % v)
@@ -728,6 +864,9 @@ def md_to_html(md: str) -> str:
         if t.startswith("# "):
             close_ul(); close_table()
             out.append("<h1>%s</h1>" % inline(t[2:]))
+        elif t.startswith("### "):
+            close_ul(); close_table()
+            out.append("<h3>%s</h3>" % inline(t[4:]))
         elif t.startswith("## "):
             close_ul(); close_table()
             out.append("<h2>%s</h2>" % inline(t[3:]))
@@ -764,6 +903,7 @@ body { font: 15px/1.65 -apple-system, 'PingFang SC', 'Microsoft YaHei',
        padding: 0 18px; color: #1c1e21; background: #fafbfc; }
 h1 { border-bottom: 3px solid #2f6feb; padding-bottom: 8px; }
 h2 { margin-top: 34px; border-left: 4px solid #2f6feb; padding-left: 10px; }
+h3 { margin-top: 26px; font-size: 1.06em; }
 table { border-collapse: collapse; margin: 12px 0; width: 100%;
         font-variant-numeric: tabular-nums; }
 th, td { border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; }
@@ -1020,6 +1160,72 @@ def serve_report(runs_dir: Path, page_name: str, want_port: int,
     return port
 
 
+def _split_cell_name(cname: str) -> Tuple[Optional[str], int, int, int]:
+    """coding-len56000xc1xd700 -> (coding, 56000, 1, 700); manual
+    len51201xc1xd8 -> (None, ...)."""
+    m = re.fullmatch(r"(?:([a-z]+)-)?len(\d+)xc(\d+)xd(\d+)", cname)
+    if m:
+        return m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    return None, 0, 1, 0
+
+
+def render_only(json_path: Path) -> int:
+    """Re-render md/html/index for a saved schema-/4 run JSON: restyle or
+    repair past reports without touching the engine.  Overwrites the .md
+    and .html siblings; the JSON (source of truth) stays untouched."""
+    if not json_path.is_file():
+        _die("render-only: file not found: %s" % json_path)
+    d = json.loads(json_path.read_text(encoding="utf-8"))
+    if not str(d.get("schema", "")).startswith("kvpress.e2e.cache-benefit/"):
+        _die("render-only: %s is not a cache-benefit run JSON" % json_path)
+    if not isinstance(d.get("cells"), dict):
+        _die("render-only: JSON has no per-cell data; cannot re-render")
+    stamp = d.get("stamp") or json_path.stem.split("-", 3)[-1]
+
+    class _A:
+        pass
+
+    args = _A()
+    args.config = Path(d.get("config") or "-")
+    args.endpoint = d.get("endpoint") or "-"
+    args.mode = d.get("mode") or "manual"
+    sc = d.get("scenarios") or {}
+    args.scenario_ids = list(sc)
+    args.scenario_labels = {k: (v or {}).get("label", k) for k, v in sc.items()}
+    tt = d.get("tier_threshold") or {}
+    args.tier_threshold = tt.get("chunked_prefill_size")
+    args.tier_page = tt.get("page_size")
+    args.prompt_list = d.get("prompt_tokens") or []
+    args.decode_list = d.get("decode_tokens") or []
+    args.concurrency_list = d.get("concurrency") or [1]
+    args.repeats = d.get("repeats") or 1
+    args.layers = d.get("layers") or ["device", "host", "storage"]
+    args.passthrough = []
+
+    cells: Dict[str, Any] = {}
+    order: List[Tuple[str, Optional[str], int, int, int]] = []
+    for cname, c in d["cells"].items():
+        scen0, length, conc, decode = _split_cell_name(cname)
+        scen = c.get("scenario") or scen0
+        cells[cname] = {
+            "aggregate": c.get("aggregate") or {},
+            "benefits": c.get("benefits") or {},
+            "measurements": c.get("measurements") or [],
+            "structural": c.get("structural_tiers") or [],
+            "capacity_blocked": c.get("capacity_blocked") or [],
+            "scenario": scen,
+        }
+        order.append((cname, scen, length, conc, decode))
+    md = render_markdown(stamp, args, cells, order)
+    out_md = json_path.with_suffix(".md")
+    out_md.write_text(md, encoding="utf-8")
+    out_html = emit_html(stamp, args, md, out_md, json_path,
+                         out_html_name(out_md))
+    emit_index(RUNS, out_md, json_path)
+    log("re-rendered: %s" % out_md)
+    log("re-rendered: %s" % out_html)
+    return 0
+
 def main(argv: Optional[List[str]] = None) -> int:
     argv, passthrough = split_passthrough(argv)
     ap = argparse.ArgumentParser(
@@ -1027,7 +1233,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         description="e2e cache-tier benefit ladder on tokpress+kvpress "
                     "(TTFT + end-to-end prefill/decode token/s; see module "
                     "docstring for the round protocol)")
-    ap.add_argument("--config", required=True, type=Path,
+    ap.add_argument("--config", required=False, type=Path,
                     help="experiment TOML (same file `kvpress run` takes; "
                          "dataset/endpoint base — swept points override it)")
     ap.add_argument("--scenario", default=None, metavar="LIST",
@@ -1068,6 +1274,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--no-serve", action="store_true",
                     help="generate the HTML report but do not start/reuse "
                          "the HTTP server")
+    ap.add_argument("--render-only", type=Path, metavar="JSON",
+                    default=None,
+                    help="re-render md/html/index for a saved run JSON "
+                         "(schema /4) without touching the engine, then "
+                         "exit; --config not required")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--dry-plan", action="store_true",
                     help="print the ordered command plan and exit "
@@ -1078,13 +1289,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("[e2e.cache] passthrough to every run step: %s"
               % " ".join(passthrough), file=sys.stderr)
 
+    if args.render_only:
+        return render_only(args.render_only)
+
     args.layers = [l.strip() for l in args.layers.split(",") if l.strip()]
     bad = set(args.layers) - set(LAYERS)
     if bad:
         _die("unknown layer(s): %s (choose from %s)"
              % (",".join(sorted(bad)), ",".join(LAYERS)))
-    if not args.config.is_file():
-        _die("config not found: %s" % args.config)
+    if args.config is None or not args.config.is_file():
+        _die("--config is required (experiment TOML); got: %s"
+             % args.config)
     cfg = load_config(args.config)
     args.endpoint = str((cfg.get("target") or {})["endpoint"])
     scen_given = args.scenario is not None
