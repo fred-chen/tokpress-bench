@@ -386,7 +386,13 @@ def benefits(agg: Dict[str, Any]) -> Dict[str, Any]:
             "gain_vs_recompute_pct":
                 round(100.0 * (miss - tt) / miss, 1) if miss else None,
             "gain_vs_above_ms": round(prev - tt, 1),
-            "above": prev_name,   # the layer above AMONG THOSE MEASURED
+            "above": prev_name,   # compat alias of "below"
+            # how much FASTER this layer is than the slower layer below
+            # it: (below - this) / below, positive percent
+            "gain_vs_below_pct":
+                round(100.0 * (prev - tt) / prev, 1) if prev and tt
+                else None,
+            "below": prev_name,   # slower layer compared against
             "prefill_tokens_per_s": pre,
             "prefill_x_vs_recompute":
                 round(pre / miss_pre, 1) if pre and miss_pre else None,
@@ -435,6 +441,10 @@ def _f(v: Optional[float]) -> str:
 
 def _f2(v: Optional[float]) -> str:
     return "-" if v is None else ("%.2f" % v)
+
+
+def _fp(v: Optional[float]) -> str:
+    return "—" if v is None else ("%.1f%%" % v)
 
 
 def _x(v: Optional[float]) -> str:
@@ -516,8 +526,8 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
                  "## 长度 %d · 并发 %d · decode %d" % (length, conc, decode))
         L.append(title)
         L.append("")
-        L.append("| 层 | TTFT mean (ms) | 相对重算收益 (ms) | 加速倍数 "
-                 "| 相对上层增益 (ms) | 归属验证 |")
+        L.append("| 层 | TTFT mean (ms) | 相对重算节省 (ms) | 加速倍数 "
+                 "| 相对下层增益 | 归属验证 |")
         L.append("|---|---|---|---|---|---|")
         miss_row = agg.get("miss") or {}
         L.append("| recompute (miss) | %s | — | 1× | — | %s |"
@@ -536,13 +546,14 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
             if layer not in ben["layers"]:
                 continue
             r = ben["layers"][layer]
-            # gains are latency DROPS: minus sign, and the multiplier
-            # column reads xx.xx× (never a percentage)
-            L.append("| %s hit | %s | -%s | %s× | -%s (vs %s) | %s |"
+            # savings are latency DROPS: minus sign; multiplier reads
+            # xx.xx×; the marginal column is a POSITIVE percent = how
+            # much faster this layer is than the layer below it
+            L.append("| %s hit | %s | -%s | %s× | %s (vs %s) | %s |"
                      % (layer, _f(r["ttft_mean_ms"]),
                         _f(r["gain_vs_recompute_ms"]),
                         _f2(r.get("speedup_vs_recompute_x")),
-                        _f(r["gain_vs_above_ms"]), r["above"],
+                        _fp(r.get("gain_vs_below_pct")), r["below"],
                         _gate(agg[layer])))
         L.append("")
         if structural:
