@@ -248,6 +248,15 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
     return steps
 
 
+class StepPlacementFailed(Exception):
+    """A --cache-layer placement round was refused by the engine's
+    cache-layer budget gate (e.g. host tier cannot absorb the squeeze at
+    this concurrency x context: measured 2026-12-05 on ai4090, conc 8 x
+    56k -> host_used 414464 + fillers 656768 + warm 448000 > host_total
+    1313600).  The ladder degrades that layer to n/a instead of dying:
+    the gate is the engine telling the truth about capacity."""
+
+
 def latest_analysis(label: str, since: float) -> Optional[Path]:
     newest, newest_t = None, since
     for p in RUNS.glob("kvpress-%s-*.analysis.json" % label):
@@ -275,6 +284,10 @@ def measure_step(step: Dict[str, Any]) -> Dict[str, Any]:
             if proc.returncode == 0:
                 break
     if proc.returncode != 0:
+        if step["kind"] == "run" \
+                and step.get("scenario", "").startswith("place-"):
+            raise StepPlacementFailed(
+                (proc.stdout[-600:] + proc.stderr[-600:]).strip()[-400:])
         _die("step %s failed (rc=%d)\n%s\n%s"
              % (step.get("label") or step["args"][0], proc.returncode,
                 proc.stdout[-2000:], proc.stderr[-2000:]))
@@ -516,6 +529,10 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
                 L.append("| %s hit | n/a（结构性） | — | — | — | n/a |"
                          % layer)
                 continue
+            if layer in (cells[cell].get("capacity_blocked") or []):
+                L.append("| %s hit | n/a（容量门禁） | — | — | — | n/a |"
+                         % layer)
+                continue
             if layer not in ben["layers"]:
                 continue
             r = ben["layers"][layer]
@@ -534,6 +551,14 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
                      "%s → host/L3 无法匹配（放置成功也测不到命中），已跳过"
                      "其 place/命中轮；device 轮不受影响。"
                      % (aligned, args.tier_threshold))
+            L.append("")
+        capb = cells[cell].get("capacity_blocked") or []
+        if capb:
+            L.append("- 容量门禁说明：%s 的放置被引擎 cache-layer 预算门禁"
+                     "拒绝（warm+fillers+write-through 残留 > host 总量；"
+                     "并发×上下文越大越容易触发），命中轮跳过，行标 n/a"
+                     "（容量门禁）。降低 --concurrency 或上下文可解锁。"
+                     % "、".join(capb))
             L.append("")
         L.append("边际收益：")
         for line in diminishing(ben):
@@ -599,6 +624,8 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
 
             def _xs(layer):
                 if layer in structural:
+                    return "n/a"
+                if layer in (cells[cell].get("capacity_blocked") or []):
                     return "n/a"
                 r = (ben.get("layers") or {}).get(layer)
                 if r and r.get("speedup_vs_recompute_x"):
@@ -1147,6 +1174,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if cell not in cells:
             cells[cell] = {
                 "measurements": [], "scenario": scen,
+                "capacity_blocked": [],
                 "structural": structural_tiers(
                     length, args.layers, args.tier_threshold,
                     args.tier_page)}
@@ -1158,7 +1186,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                 % (step["cell"], step["seconds"], step["reason"]))
             time.sleep(step["seconds"])
             continue
-        m = measure_step(step)
+        blocked = cells[step["cell"]].get("capacity_blocked") or []
+        if step["kind"] == "run" and step["scenario"] in blocked:
+            log("%s: skipping %s hit round (placement gate refused)"
+                % (step["cell"], step["scenario"]))
+            continue
+        try:
+            m = measure_step(step)
+        except StepPlacementFailed as exc:
+            layer = step["scenario"][len("place-"):]
+            cells[step["cell"]].setdefault("capacity_blocked",
+                                           []).append(layer)
+            log("%s: %s placement refused by the engine budget gate -- "
+                "hit round skipped, row degrades to n/a (capacity). "
+                "gate said: %s" % (step["cell"], layer,
+                                   str(exc).replace("\n", " ")[:200]))
+            continue
         # self-heal a contaminated cold baseline (see PURGE_GRACE_S comment)
         if step["kind"] == "run" and step["scenario"] == "miss" \
                 and not m["tier_ok"]:
@@ -1224,6 +1267,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                       "benefits": cells[c]["benefits"],
                       "scenario": cells[c].get("scenario"),
                       "structural_tiers": cells[c].get("structural") or [],
+                      "capacity_blocked":
+                          cells[c].get("capacity_blocked") or [],
                       "measurements": [m for m in cells[c]["measurements"]
                                        if m["scenario"] != "drop"]}
                   for c in cells},
