@@ -22,13 +22,14 @@ Round protocol per (length, concurrency, decode) cell, per repeat:
     host hit    run --cache-layer host (place) -> run      tier=host
     storage hit run --cache-layer storage(place) -> run    tier=storage
 
-Report layout (coarse to fine), organised around three benefit
-classes: summary -> (1) TTFT benefit -> (2) decode benefit (TPOT) ->
-(3) end-to-end total benefit (latency) -> method & caliber -> evidence
-chain.  Each class carries a scenario matrix plus deterministic SVG
-charts (grouped bars, log-axis trend lines) under runs/charts/<stamp>/.
-Benefits: TTFT_miss - TTFT_layer (negative delta), speedup multiple,
-and the positive marginal percent vs the slower layer below.
+Report layout: organised per scenario (or parameter group); inside
+each group the three benefit classes are sub-sections (TTFT / decode
+TPOT / end-to-end total latency), each a concurrency-rowed matrix;
+cross-unit comparison charts live in their own section at the
+reference (lowest) concurrency.  Default concurrency sweep is
+1/2/4/8/16/32 (--concurrency narrows it).  Deterministic SVG charts
+(grouped bars, log-axis trend lines) under runs/charts/<stamp>/,
+dark-mode aware.
 
 Output: console + runs/e2e-cache-benefit-<stamp>.md/.json/.html +
 charts + index.  `--render-only runs/<run>.json` re-renders md/html/
@@ -65,6 +66,9 @@ KVPRESS = ROOT / "kvpress"
 RUNS = ROOT / "runs"
 
 LAYERS = ("device", "host", "storage")
+# default concurrency sweep: per-request latency (1) up to deep queueing
+# (32); narrow with --concurrency for quick runs
+DEFAULT_CONCURRENCY = [1, 2, 4, 8, 16, 32]
 SCENARIOS = ("miss",) + LAYERS
 # measured rounds reported in the tier tables (warm/place are informational)
 MEASURED = SCENARIOS
@@ -720,8 +724,8 @@ def svg_lines(xcats: List[str], series: List[Tuple[str, List]], ylog: bool,
 
 
 def _chart_rows(args, cells, order):
-    """Per-row chart data: label, sort key, recompute metrics, per-layer
-    metrics (None when structurally/capacity skipped)."""
+    """Per-row chart data: label, sort key, concurrency, group, recompute
+    metrics, per-layer metrics (None when structurally/capacity skipped)."""
     shown = [l for l in ("device", "host", "storage") if l in args.layers]
     rows = []
     for cell, scen, length, conc, decode in order:
@@ -733,6 +737,7 @@ def _chart_rows(args, cells, order):
         label = (args.scenario_labels.get(scen, scen) if scen
                  else "%d tok×c%d×d%d" % (length, conc, decode))
         row = {"label": label, "sort": (length, conc, decode),
+               "conc": conc, "group": (scen, length, decode),
                "rec": {"ttft": rc.get("ttft_mean_ms"),
                        "tpot": rc.get("tpot_ms"),
                        "lat": rc.get("latency_ms"),
@@ -754,26 +759,47 @@ def _chart_rows(args, cells, order):
     return shown, rows
 
 
+def _sweep_slug(scen: Optional[str], length: int, decode: int) -> str:
+    base = scen or ("len%dxd%d" % (length, decode))
+    return re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-") or "cell"
+
+
 def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
     """Deterministic SVG charts for this run -> {relpath: svg text}.
-    Charts without data are omitted (the renderer embeds only these)."""
+    Cross-unit charts use the reference (lowest) concurrency; units spanning
+    several concurrencies also get per-unit sweep charts.  Charts without
+    data are omitted (the renderer embeds only the keys present)."""
     shown, rows = _chart_rows(args, cells, order)
     out: Dict[str, str] = {}
-    cats = [r["label"] for r in rows]
+    ref = min(r["conc"] for r in rows)
+    rows_ref = [r for r in rows if r["conc"] == ref]
+    cats = [r["label"] for r in rows_ref]
 
-    def ser(key, layer=None, rows_=None):
-        rs = rows if rows_ is None else rows_
+    def ser(key, layer=None, rs=None):
+        rs = rows_ref if rs is None else rs
         vals = []
         for r in rs:
             src = r["rec"] if layer is None else r["layers"].get(layer)
             vals.append(src.get(key) if src else None)
         return vals
 
+    def totx(rs):
+        series = []
+        for l in shown:
+            vals = []
+            for r in rs:
+                rl = r["rec"].get("lat")
+                src = r["layers"].get(l)
+                cl = src.get("lat") if src else None
+                vals.append(round(rl / cl, 2) if rl and cl else None)
+            series.append((l, vals))
+        return series
+
     # 1) TTFT grouped bars (log axis: spans 100ms..20s)
     series = [("recompute", ser("ttft"))] + \
              [(l, ser("ttft", l)) for l in shown]
     svg = svg_grouped_bars(cats, series, True, _fmt_s,
-                           "TTFT 按场景 × 层（对数轴）")
+                           "TTFT 按单元 × 层（对数轴）")
     if svg:
         out["ttft-bars.svg"] = svg
     # 2) TTFT speedup bars (linear)
@@ -783,10 +809,10 @@ def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
     if svg:
         out["ttft-speedup-bars.svg"] = svg
     # 3) TTFT trend vs context length (log lines, x sorted by length)
-    rows_s = sorted(rows, key=lambda r: r["sort"])
+    rows_s = sorted(rows_ref, key=lambda r: r["sort"])
     cats_s = [r["label"] for r in rows_s]
-    series = [("recompute", ser("ttft", rows_=rows_s))] + \
-             [(l, ser("ttft", l, rows_=rows_s)) for l in shown]
+    series = [("recompute", ser("ttft", rs=rows_s))] + \
+             [(l, ser("ttft", l, rs=rows_s)) for l in shown]
     svg = svg_lines(cats_s, series, True, "TTFT 随上下文长度走势（对数轴）")
     if svg:
         out["ttft-trend.svg"] = svg
@@ -798,16 +824,7 @@ def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
     if svg:
         out["tpot-bars.svg"] = svg
     # 5) end-to-end total-latency speedup bars
-    series = []
-    for l in shown:
-        vals = []
-        for r in rows:
-            rl = r["rec"].get("lat")
-            src = r["layers"].get(l)
-            cl = src.get("lat") if src else None
-            vals.append(round(rl / cl, 2) if rl and cl else None)
-        series.append((l, vals))
-    svg = svg_grouped_bars(cats, series, False, _fmt_x,
+    svg = svg_grouped_bars(cats, totx(rows_ref), False, _fmt_x,
                            "端到端总时延加速 vs 重算（×）")
     if svg:
         out["total-bars.svg"] = svg
@@ -818,6 +835,30 @@ def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
                            "端到端 decode 吞吐（completion tok/s，wall 口径）")
     if svg:
         out["decode-tps-bars.svg"] = svg
+    # 7) per-unit concurrency sweeps (only when >1 concurrency present)
+    groups: Dict[tuple, List[dict]] = {}
+    for r in rows:
+        groups.setdefault(r["group"], []).append(r)
+    for gkey, rs in groups.items():
+        if len(rs) < 2:
+            continue
+        rs = sorted(rs, key=lambda r: r["conc"])
+        sc, length, decode = gkey
+        glabel = (args.scenario_labels.get(sc, sc) if sc
+                  else "len %d tok×d%d" % (length, decode))
+        slug = _sweep_slug(sc, length, decode)
+        cats = ["c%d" % r["conc"] for r in rs]
+        series = [("recompute", [r["rec"].get("ttft") for r in rs])] + \
+                 [(l, [(r["layers"].get(l) or {}).get("ttft")
+                       for r in rs]) for l in shown]
+        svg = svg_grouped_bars(cats, series, True, _fmt_s,
+                               "TTFT 并发扫描 · %s（对数轴）" % glabel)
+        if svg:
+            out["sweep-%s-ttft.svg" % slug] = svg
+        svg = svg_grouped_bars(cats, totx(rs), False, _fmt_x,
+                               "总时延加速并发扫描 · %s" % glabel)
+        if svg:
+            out["sweep-%s-total.svg" % slug] = svg
     return {"charts/%s/%s" % (stamp, k): v for k, v in out.items()}
 
 
@@ -874,7 +915,17 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
             w += " ⚠"
         return w
 
-    # ---- derived summary stats ------------------------------------------
+    # ---- groups: (scenario, length, decode) -> [(cell, conc, decode)] ----
+    groups: Dict[tuple, List[Tuple[str, int, int]]] = {}
+    gorder: List[tuple] = []
+    for cell, scen, length, conc, decode in order:
+        key = (scen, length, decode)
+        if key not in groups:
+            groups[key] = []
+            gorder.append(key)
+        groups[key].append((cell, conc, decode))
+
+    # ---- derived summary stats (over every cell) --------------------------
     per_x: Dict[str, List[float]] = {l: [] for l in shown}
     short_x: List[float] = []
     lat_x: Dict[str, List[float]] = {l: [] for l in shown}
@@ -892,8 +943,8 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
             mlat = (agg.get("miss") or {}).get("latency_ms")
             if x and lat and mlat:
                 lat_x[l].append(round(mlat / lat, 2))
-        tp = [(agg.get(l) or {}).get("tpot_ms") for l in shown]
-        tp = [(agg.get("miss") or {}).get("tpot_ms")] + [t for t in tp if t]
+        tp = [(agg.get("miss") or {}).get("tpot_ms")] + \
+             [(agg.get(l) or {}).get("tpot_ms") for l in shown]
         tp = [t for t in tp if t]
         tpots.extend(tp)
         if len(tp) >= 2:
@@ -910,36 +961,36 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     A("")
     A("- 引擎 `%s` · 配置 `%s`" % (args.endpoint, args.config))
     if scen_mode:
-        A("- 模式：场景模拟 · 场景 %s · 并发 %s · 每组 %d 轮 · 测量层 %s"
+        A("- 模式：场景模拟 · 场景 %s · 并发扫描 %s · 每组 %d 轮 · 测量层 %s"
           % ("、".join(args.scenario_labels.get(k, k)
                        for k in args.scenario_ids),
-             ",".join(str(x) for x in args.concurrency_list),
+             "/".join(str(x) for x in args.concurrency_list),
              args.repeats, "、".join(args.layers)))
     else:
-        A("- 模式：参数扫描 · 上下文 %s tok · 并发 %s · 输出 %s tok · 每 "
-          "组合 %d 轮 · 测量层 %s"
+        A("- 模式：参数扫描 · 上下文 %s tok · 并发扫描 %s · 输出 %s tok · "
+          "每组 %d 轮 · 测量层 %s"
           % (",".join(str(x) for x in args.prompt_list),
-             ",".join(str(x) for x in args.concurrency_list),
+             "/".join(str(x) for x in args.concurrency_list),
              ",".join(str(x) for x in args.decode_list),
              args.repeats, "、".join(args.layers)))
     if args.tier_threshold:
         A("- 引擎参数：chunked_prefill_size %s · page_size %s —— 对齐后上"
-          "下文低于阈值时 host/L3 不可命中，记 “—”（§5）"
+          "下文低于阈值时 host/L3 不可命中，记 “—”（§4）"
           % (args.tier_threshold, args.tier_page))
-    A("- 三大收益：**TTFT**（首 token 时延，§2）· **decode**（每输出 token "
-      "耗时，§3）· **端到端总收益**（单请求总时延，§4）；单位与口径见 §5。")
+    A("- 三大收益：**TTFT**（首 token 时延）· **decode**（每输出 token 耗"
+      "时）· **端到端总收益**（单请求总时延）；按%s组织，每%s内三类指标为"
+      "子分类；口径见 §4。" % (unit, unit))
     A("")
 
     # ---- 1. 摘要 ----------------------------------------------------------
     A("## 1. 摘要")
     A("")
     if any(per_x[l] for l in shown):
-        A("- **TTFT 收益**：长上下文%s %s（vs 重算）。"
-          % (unit, "、".join("%s命中 %s" % (l, _rng(per_x[l]))
-                             for l in shown)))
+        A("- **TTFT 收益**（全并发范围）：%s。"
+          % "、".join("%s命中 %s" % (l, _rng(per_x[l])) for l in shown))
     if short_x:
-        A("- 短上下文%s（结构性跳过 host/L3）：仅 device 命中可行 %s（§5）。"
-          % (unit, _rng(short_x)))
+        A("- 短上下文（结构性跳过 host/L3）：仅 device 命中可行 %s（§4）。"
+          % _rng(short_x))
     if tpots:
         A("- **decode 收益**：TPOT %.1f–%.1f ms，层间差 ≤%.1f%% —— 纯解码"
           "速度与缓存层级无关；decode 阶段收益来自 TTFT 节省摊入整请求。"
@@ -957,183 +1008,193 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     if gate_total:
         A("- 归属验证：%d/%d 个测量轮的命中层由服务端证据确认%s。"
           % (gate_ok, gate_total,
-             " ✅" if gate_ok == gate_total else "，未过项见 §6 ⚠"))
+             " ✅" if gate_ok == gate_total else "，未过项见 §5 ⚠"))
     if args.repeats == 1:
         A("- 每组单轮（repeats=1）：同组各层用同批数据，横向可比；绝对值"
           "的跨运行波动请以 repeats>1 复核。")
     A("")
 
-    # ---- 2. TTFT 收益 -----------------------------------------------------
-    A("## 2. 一、TTFT 收益分析（按%s）" % unit)
+    # ---- 2. 按场景/组合 ---------------------------------------------------
+    A("## 2. 按%s分析" % unit)
     A("")
-    A("| %s | 上下文 tok | 并发 | 输出 tok | recompute (ms) | %s "
-      "| 未测原因 |" % (unit, " | ".join("%s hit (ms · ×)" % l
-                                          for l in shown)))
-    A("|---" * (len(shown) + 5) + "|")
-    for cell, scen, length, conc, decode in order:
-        agg = cells[cell]["aggregate"]
-        ben = cells[cell]["benefits"]
-        st = cells[cell].get("structural") or []
-        cb = cells[cell].get("capacity_blocked") or []
-        row_cells = []
-        for l in shown:
-            if l in st or l in cb or l not in ben["layers"]:
-                row_cells.append("—")
-                continue
-            r = ben["layers"][l]
-            row_cells.append("%s · %s" % (_dash(r["ttft_mean_ms"]),
-                                          _x(_sp_x(ben, r))))
-        reasons = (["%s：结构性" % "/".join(st)] if st else []) + \
-                  ["%s：容量门禁" % l for l in cb]
-        A("| %s | %d | %d | %d | %s | %s | %s |"
-          % (who_of(cell, scen), length, conc, decode,
-             _dash((agg.get("miss") or {}).get("ttft_mean_ms")),
-             " | ".join(row_cells), "；".join(reasons)))
-    A("")
-    for key, alt in (
-            ("ttft-bars.svg", "图：TTFT 分组柱状图（对数轴）——重算 vs 各层命中"),
-            ("ttft-speedup-bars.svg", "图：TTFT 加速倍数 vs 重算"),
-            ("ttft-trend.svg", "图：TTFT 随上下文长度走势（对数轴）")):
-        rp = "charts/%s/%s" % (stamp, key)
-        if rp in charts:
-            A("![%s](%s)" % (alt, rp))
-            A("")
-    for cell, scen, _len, _c, _d in order:
-        for line in verdict_lines(cells[cell]["benefits"]):
-            A("- **%s** — %s" % (who_of(cell, scen), line))
-    for cell, scen, length, conc, decode in order:
-        agg = cells[cell]["aggregate"]
-        spread = {s: agg[s]["per_repeat_ms"] for s in SCENARIOS
-                  if s in agg and agg[s]["repeats"] > 1}
-        if spread:
-            A("- **%s** 每轮均值（ms）：%s"
-              % (who_of(cell, scen),
-                 "；".join("%s=%s" % (s, spread[s]) for s in
-                           ("miss", "device", "host", "storage")
-                           if s in spread)))
-    A("")
-
-    # ---- 3. decode 收益 ---------------------------------------------------
-    A("## 3. 二、decode 收益分析（按%s）" % unit)
-    A("")
-    A("TPOT = 每输出 token 耗时（服务端 `tpot_ms.mean`），纯 decode 阶段的"
-      "速度指标；× = 重算 ÷ 本层（≈1.00× 即与重算同速）。")
-    A("")
-    A("| %s | recompute TPOT (ms) | %s |"
-      % (unit, " | ".join("%s (ms · ×)" % l for l in shown)))
-    A("|---" * (len(shown) + 2) + "|")
-    tpot_any = False
-    for cell, scen, length, conc, decode in order:
-        agg = cells[cell]["aggregate"]
-        ben = cells[cell]["benefits"]
-        st = cells[cell].get("structural") or []
-        cb = cells[cell].get("capacity_blocked") or []
-        mtp = (agg.get("miss") or {}).get("tpot_ms")
-        row_cells = []
-        for l in shown:
-            ar = agg.get(l) or {}
-            tp = ar.get("tpot_ms")
-            if l in st or l in cb or not tp or not mtp:
-                row_cells.append("—")
-                continue
-            tpot_any = True
-            row_cells.append("%.1f · %.2f×" % (tp, mtp / tp))
-        A("| %s | %s | %s |"
-          % (who_of(cell, scen),
-             "%.1f" % mtp if mtp else "—", " | ".join(row_cells)))
-    A("")
-    rp = "charts/%s/tpot-bars.svg" % stamp
-    if rp in charts:
-        A("![图：TPOT 柱状图——各层与重算基本持平，说明缓存不改变解码速度]"
-          "(%s)" % rp)
+    for gi, gkey in enumerate(gorder, 1):
+        scen, length, decode = gkey
+        members = sorted(groups[gkey], key=lambda t: t[1])
+        label = (args.scenario_labels.get(scen, scen) if scen
+                 else "len %d tok" % length)
+        A("### 2.%d %s · 上下文 %d tok · 输出 %d tok · 并发 %s"
+          % (gi, label, length, decode,
+             "/".join(str(c) for _cl, c, _dd in members)))
         A("")
-    if tpot_any:
-        A("- 结论：纯 decode 速度与缓存层级无关（TPOT 层间差 ≤%.1f%%）。"
-          "decode 阶段的“收益”全部来自 TTFT 节省被摊进整请求 wall——见 §4 "
-          "的端到端数字。" % tier_diff_max)
-    else:
-        A("- （本运行数据缺 TPOT 且无法回填；wall 口径的 decode 吞吐见 §4 "
-          "附表。）")
-    A("")
-
-    # ---- 4. 端到端总收益 ----------------------------------------------------
-    A("## 4. 三、端到端总收益分析（按%s）" % unit)
-    A("")
-    A("总时延 = 单请求端到端时延（服务端 `latency_ms.mean`，≈ TTFT + 全部 "
-      "decode 阶段）；总 × = 重算 ÷ 本层。")
-    A("")
-    A("| %s | recompute 总时延 (ms) | %s |"
-      % (unit, " | ".join("%s (ms · 总×)" % l for l in shown)))
-    A("|---" * (len(shown) + 2) + "|")
-    for cell, scen, length, conc, decode in order:
-        agg = cells[cell]["aggregate"]
-        ben = cells[cell]["benefits"]
-        st = cells[cell].get("structural") or []
-        cb = cells[cell].get("capacity_blocked") or []
-        mlat = (agg.get("miss") or {}).get("latency_ms")
-        row_cells = []
-        for l in shown:
-            ar = agg.get(l) or {}
-            lat = ar.get("latency_ms")
-            if l in st or l in cb or not lat or not mlat:
-                row_cells.append("—")
-                continue
-            row_cells.append("%.1f · %.2f×" % (lat, mlat / lat))
-        A("| %s | %s | %s |"
-          % (who_of(cell, scen),
-             "%.1f" % mlat if mlat else "—", " | ".join(row_cells)))
-    A("")
-    for key, alt in (
-            ("total-bars.svg", "图：端到端总时延加速 vs 重算"),
-            ("decode-tps-bars.svg", "图：端到端 decode 吞吐（wall 口径）")):
-        rp = "charts/%s/%s" % (stamp, key)
-        if rp in charts:
-            A("![%s](%s)" % (alt, rp))
-            A("")
-    if any(lat_x[l] for l in shown):
-        A("- 结论：总时延加速 %s。缓存收益占整请求的比例由 prefill 占比"
-          "决定：输出越长（如数学推理 4000 tok），TTFT 节省在总时延中越摊"
-          "薄，总 × 越接近 1。"
-          % "、".join("%s %s" % (l, _rng(lat_x[l])) for l in shown))
+        # -- TTFT --
+        A("#### TTFT 收益")
         A("")
-    A("### 端到端吞吐明细（tok/s，wall 口径）")
-    A("")
-    A("prefill/decode tok/s = prompt/completion ÷ wall 的服务端实测；×为相"
-      "对同组重算轮；收敛说明见 §5。")
-    A("")
-    A("| %s | 上下文 tok | 输出 tok | 层 | prefill tok/s | vs 重算 "
-      "| decode tok/s | vs 重算 |" % unit)
-    A("|---|---|---|---|---|---|---|---|")
-    for cell, scen, length, _conc, decode in order:
-        agg = cells[cell]["aggregate"]
-        ben = cells[cell]["benefits"]
-        who = who_of(cell, scen)
-        miss = agg.get("miss") or {}
-        if miss:
-            A("| %s | %d | %d | recompute (基准) | %s | 1× | %s | 1× |"
-              % (who, length, decode,
-                 _f0(miss.get("prefill_tokens_per_s")),
-                 _f0(miss.get("decode_tokens_per_s"))))
-        for layer in shown:
-            if layer not in ben["layers"]:
-                continue
-            r = ben["layers"][layer]
-            A("| %s | %d | %d | %s hit | %s | %s | %s | %s |"
-              % (who, length, decode, layer,
-                 _f0(r.get("prefill_tokens_per_s")),
-                 _x(r.get("prefill_x_vs_recompute")),
-                 _f0(r.get("decode_tokens_per_s")),
-                 _x(r.get("decode_x_vs_recompute"))))
-    A("")
+        A("| 并发 | recompute (ms) | %s | 未测原因 |"
+          % " | ".join("%s (ms·×)" % l for l in shown))
+        A("|---" * (len(shown) + 3) + "|")
+        for cell, conc, _decode in members:
+            agg = cells[cell]["aggregate"]
+            ben = cells[cell]["benefits"]
+            st = cells[cell].get("structural") or []
+            cb = cells[cell].get("capacity_blocked") or []
+            row_cells = []
+            for l in shown:
+                if l in st or l in cb or l not in ben["layers"]:
+                    row_cells.append("—")
+                    continue
+                r = ben["layers"][l]
+                row_cells.append("%s · %s" % (_dash(r["ttft_mean_ms"]),
+                                              _x(_sp_x(ben, r))))
+            reasons = (["%s：结构性" % "/".join(st)] if st else []) + \
+                      ["%s：容量门禁" % l for l in cb]
+            A("| %d | %s | %s | %s |"
+              % (conc,
+                 _dash((agg.get("miss") or {}).get("ttft_mean_ms")),
+                 " | ".join(row_cells), "；".join(reasons)))
+        A("")
+        slug = _sweep_slug(scen, length, decode)
+        for suf, alt in (("ttft", "图：TTFT 并发扫描（对数轴）"),
+                         ("total", "图：端到端总时延加速并发扫描")):
+            rp = "charts/%s/sweep-%s-%s.svg" % (stamp, slug, suf)
+            if rp in charts:
+                A("![%s](%s)" % (alt, rp))
+                A("")
+        for cell, conc, _decode in members:
+            for line in verdict_lines(cells[cell]["benefits"]):
+                A("- **并发 %d** — %s" % (conc, line))
+        st = cells[members[0][0]].get("structural") or []
+        if st:
+            aligned = length - (length % max(1, args.tier_page or 1))
+            A("- 注：host/storage 全并发未测——对齐后 %d < chunked_prefill "
+              "%s，结构性不可命中（§4）。" % (aligned, args.tier_threshold))
+        A("")
+        # -- decode --
+        A("#### decode 收益")
+        A("")
+        A("TPOT = 每输出 token 耗时（服务端 `tpot_ms.mean`）；× = 重算 ÷ "
+          "本层（≈1.00× 即与重算同速）。")
+        A("")
+        A("| 并发 | recompute TPOT (ms) | %s |"
+          % " | ".join("%s (ms·×)" % l for l in shown))
+        A("|---" * (len(shown) + 2) + "|")
+        tpot_any = False
+        g_tpots: List[float] = []
+        for cell, conc, _decode in members:
+            agg = cells[cell]["aggregate"]
+            st = cells[cell].get("structural") or []
+            cb = cells[cell].get("capacity_blocked") or []
+            mtp = (agg.get("miss") or {}).get("tpot_ms")
+            if mtp:
+                g_tpots.append(mtp)
+            row_cells = []
+            for l in shown:
+                tp = (agg.get(l) or {}).get("tpot_ms")
+                if l in st or l in cb or not tp or not mtp:
+                    row_cells.append("—")
+                    continue
+                tpot_any = True
+                g_tpots.append(tp)
+                row_cells.append("%.1f · %.2f×" % (tp, mtp / tp))
+            A("| %d | %s | %s |"
+              % (conc, "%.1f" % mtp if mtp else "—", " | ".join(row_cells)))
+        A("")
+        if tpot_any and len(g_tpots) >= 2:
+            diff = 100.0 * (max(g_tpots) - min(g_tpots)) / min(g_tpots)
+            A("- 结论：纯 decode 速度与缓存层级无关（本%s TPOT 层间差 "
+              "≤%.1f%%）；decode 阶段“收益”全部来自 TTFT 节省摊进整请求"
+              "wall——见下方端到端总收益。" % (unit, diff))
+        elif not tpot_any:
+            A("- （本组数据缺 TPOT 且无法回填；wall 口径 decode 吞吐见下方"
+              "附表。）")
+        A("")
+        # -- 端到端总收益 --
+        A("#### 端到端总收益")
+        A("")
+        A("总时延 = 单请求端到端时延（服务端 `latency_ms.mean`，≈ TTFT + "
+          "全部 decode 阶段）；总 × = 重算 ÷ 本层。")
+        A("")
+        A("| 并发 | recompute 总时延 (ms) | %s |"
+          % " | ".join("%s (ms·总×)" % l for l in shown))
+        A("|---" * (len(shown) + 2) + "|")
+        g_latx: List[float] = []
+        for cell, conc, _decode in members:
+            agg = cells[cell]["aggregate"]
+            st = cells[cell].get("structural") or []
+            cb = cells[cell].get("capacity_blocked") or []
+            mlat = (agg.get("miss") or {}).get("latency_ms")
+            row_cells = []
+            for l in shown:
+                lat = (agg.get(l) or {}).get("latency_ms")
+                if l in st or l in cb or not lat or not mlat:
+                    row_cells.append("—")
+                    continue
+                g_latx.append(round(mlat / lat, 2))
+                row_cells.append("%.1f · %.2f×" % (lat, mlat / lat))
+            A("| %d | %s | %s |"
+              % (conc, "%.1f" % mlat if mlat else "—", " | ".join(row_cells)))
+        A("")
+        if g_latx:
+            A("- 结论：总时延加速 %s。收益占整请求的比例由 prefill 占比"
+              "决定：输出越长，TTFT 节省越摊薄，总 × 越接近 1。"
+              % "、".join("%.2f–%.2f×" % (min(g_latx), max(g_latx))
+                          if min(g_latx) != max(g_latx)
+                          else "%.2f×" % min(g_latx)))
+            A("")
+        A("**端到端吞吐明细（tok/s，wall 口径）**：prefill/decode tok/s = "
+          "prompt/completion ÷ wall；×为相对同并发重算轮；收敛说明见 §4。")
+        A("")
+        A("| 并发 | 层 | prefill tok/s | vs 重算 | decode tok/s | vs "
+          "重算 |")
+        A("|---|---|---|---|---|---|")
+        for cell, conc, _decode in members:
+            agg = cells[cell]["aggregate"]
+            ben = cells[cell]["benefits"]
+            miss = agg.get("miss") or {}
+            if miss:
+                A("| %d | recompute (基准) | %s | 1× | %s | 1× |"
+                  % (conc, _f0(miss.get("prefill_tokens_per_s")),
+                     _f0(miss.get("decode_tokens_per_s"))))
+            for layer in shown:
+                if layer not in ben["layers"]:
+                    continue
+                r = ben["layers"][layer]
+                A("| %d | %s hit | %s | %s | %s | %s |"
+                  % (conc, layer, _f0(r.get("prefill_tokens_per_s")),
+                     _x(r.get("prefill_x_vs_recompute")),
+                     _f0(r.get("decode_tokens_per_s")),
+                     _x(r.get("decode_x_vs_recompute"))))
+        A("")
 
-    # ---- 5. 方法与口径 ------------------------------------------------------
-    A("## 5. 方法与口径")
+    # ---- 3. 跨场景对比（参考并发） -----------------------------------------
+    if scen_mode and len(gorder) > 1:
+        ref = min(c for _cl, c, _dd in
+                  (m for g in groups.values() for m in g))
+        A("## 3. 跨%s对比（参考并发 %d）" % (unit, ref))
+        A("")
+        A("下列图取各%s并发 %d 行作参考（每请求最干净视图）；完整并发扫描"
+          "见 §2 各小节。" % (unit, ref))
+        A("")
+        for key, alt in (
+                ("ttft-bars.svg", "图：TTFT 分组柱状图（对数轴）——重算 vs 各层命中"),
+                ("ttft-speedup-bars.svg", "图：TTFT 加速倍数 vs 重算"),
+                ("ttft-trend.svg", "图：TTFT 随上下文长度走势（对数轴）"),
+                ("tpot-bars.svg", "图：TPOT 柱状图——各层与重算基本持平"),
+                ("total-bars.svg", "图：端到端总时延加速 vs 重算"),
+                ("decode-tps-bars.svg", "图：端到端 decode 吞吐（wall 口径）")):
+            rp = "charts/%s/%s" % (stamp, key)
+            if rp in charts:
+                A("![%s](%s)" % (alt, rp))
+                A("")
+
+    # ---- 4. 方法与口径 ------------------------------------------------------
+    A("## 4. 方法与口径")
     A("")
-    A("- 流程（每组合每轮）：`drop_cache --include-storage` 清空三层 → "
+    A("- 流程（每组每轮）：`drop_cache --include-storage` 清空三层 → "
       "冷跑同批数据得 recompute 基线 → 以 `--cache-layer X` 把同一前缀挤入"
       "第 X 层（放置轮，本身是冷跑，不计入结果）→ 紧随其后的不带任何 flag "
       "的测量轮读取命中；device 命中另有紧邻预热轮。所有 TTFT 均来自测量轮。"
-      "一个组合 = 上下文×并发×输出 的一种搭配（场景模式下约等于一个场景）。")
+      "并发扫描 = 同一组数据以 num_requests=1/2/4/8/16/32 各跑一遍（可用 "
+      "`--concurrency` 收窄）。")
     A("- 三类指标：TTFT = 首 token 时延（`ttft_ms.mean`）；TPOT = 每输出 "
       "token 耗时（`tpot_ms.mean`）；总时延 = 单请求端到端（`latency_ms."
       "mean`）。均为服务端实测；历史运行缺 TPOT/总时延时从逐轮 analysis "
@@ -1141,26 +1202,27 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     A("- 验证：每轮命中层由 analysis JSON `attributions[].tier` 判定（服务"
       "端 sglext 证据，非标签推断）；✅ = 与标称一致；⚠ 时该 TTFT 不应引用"
       "（`--strict` 以退出码 3 终止）。")
-    A("- 加速倍数 = 重算 ÷ 命中；Δ/增益的正负约定见各表表头；未测层统一记 "
-      "“—”，原因在“未测原因”列与本节。")
+    A("- 加速倍数 = 重算 ÷ 命中；矩阵单元格为「ms · ×」；未测层记 “—” 并"
+      "在「未测原因」列注明。")
     A("- 结构性 “—”：页对齐上下文 < chunked_prefill_size 时 host/L3 永不"
       "匹配（2026-12-05 探针实测：8128→0 命中、8960→全中、≥10240 匹配至最"
       "后一个 prefill chunk 之前，见 runs/probe-chunk-gate*.log），故跳过"
       "其放置/命中轮；device 层按页匹配，不受影响。")
     A("- 容量门禁 “—”：并发×上下文过大时引擎 cache-layer 预算门禁拒绝放置"
-      "（warm + fillers + 写穿残留 > host 总量），该层未测；降 "
-      "`--concurrency` 可解锁。")
+      "（warm + fillers + 写穿残留 > host 总量），该层未测；并发越高越容易"
+      "触发（如 56k 上下文 ≥8 并发）。")
     A("- 吞吐收敛：命中轮 wall 少整段重算，prefill × 与 decode × 同时被放"
       "大；decode 越长首段节省占比越小，两个 × 向 1 收敛；纯解码速度各层同"
-      "速（TPOT≈恒定，见 §3）。")
+      "速（TPOT≈恒定）。")
     A("- 图表：`runs/charts/%s/*.svg` 由本报告数据确定性生成（纯 SVG，无外"
-      "部依赖）；对数轴用于跨量级的 TTFT/总时延。" % stamp)
+      "部依赖，暗色自适应）；并发扫描图仅在并发数 >1 时生成；跨%s对比图取"
+      "参考并发（最低并发）行。" % (stamp, unit))
     A("- 数据文件：`runs/` 下同戳 `.json`（结构化全量，schema /4）与每轮 "
       "`.analysis.json`（逐请求明细 + tier 证据）。")
     A("")
 
-    # ---- 6. 证据链 ----------------------------------------------------------
-    A("## 6. 证据链（每轮原始数据文件）")
+    # ---- 5. 证据链 ----------------------------------------------------------
+    A("## 5. 证据链（每轮原始数据文件）")
     A("")
     names = [Path(m["analysis_path"]).name
              for cell, _sc, _l, _c, _d in order
@@ -1257,6 +1319,9 @@ def md_to_html(md: str) -> str:
         if t.startswith("# "):
             close_ul(); close_table()
             out.append("<h1>%s</h1>" % inline(t[2:]))
+        elif t.startswith("#### "):
+            close_ul(); close_table()
+            out.append("<h4>%s</h4>" % inline(t[5:]))
         elif t.startswith("### "):
             close_ul(); close_table()
             out.append("<h3>%s</h3>" % inline(t[4:]))
@@ -1297,6 +1362,7 @@ body { font: 15px/1.65 -apple-system, 'PingFang SC', 'Microsoft YaHei',
 h1 { border-bottom: 3px solid #2f6feb; padding-bottom: 8px; }
 h2 { margin-top: 34px; border-left: 4px solid #2f6feb; padding-left: 10px; }
 h3 { margin-top: 26px; font-size: 1.06em; }
+h4 { margin-top: 20px; font-size: 1em; color: #2f6feb; }
 table { border-collapse: collapse; margin: 12px 0; width: 100%;
         font-variant-numeric: tabular-nums; }
 th, td { border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; }
@@ -1662,14 +1728,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "own context+decode lengths (token-profile slide); "
                          "mutually exclusive with --prompt-tokens/"
                          "--decode-tokens; --concurrency may combine "
-                         "(default 1).  With NO scenario and NO length/"
-                         "concurrency flags at all: all scenarios, conc 1")
+                         "(default %s).  With NO scenario and NO length/"
+                         "concurrency flags at all: all scenarios, conc "
+                         "sweep)"
+                         % ",".join(str(x) for x in DEFAULT_CONCURRENCY))
     ap.add_argument("--prompt-tokens", default=None, metavar="LIST",
                     help="comma-separated prefix lengths to sweep "
                          "(manual mode default 51201)")
     ap.add_argument("--concurrency", default=None, metavar="LIST",
                     help="comma-separated num_requests (concurrent rows) "
-                         "to sweep (default 1)")
+                         "to sweep (default %s)"
+                         % ",".join(str(x) for x in DEFAULT_CONCURRENCY))
     ap.add_argument("--decode-tokens", default=None, metavar="LIST",
                     help="comma-separated decode lengths to sweep "
                          "(manual mode default 8)")
@@ -1752,7 +1821,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.scenario_labels = {k: SCENARIO_TABLE[k][0] for k in ids}
         args.concurrency_list = (
             parse_int_list("concurrency", args.concurrency)
-            if args.concurrency is not None else [1])
+            if args.concurrency is not None else DEFAULT_CONCURRENCY)
     else:
         args.mode = "manual"
         args.scenario_ids = []
@@ -1765,7 +1834,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.decode_tokens is not None else [8])
         args.concurrency_list = (
             parse_int_list("concurrency", args.concurrency)
-            if args.concurrency is not None else [1])
+            if args.concurrency is not None else DEFAULT_CONCURRENCY)
     if args.mode == "scenario":
         args.cell_specs = [
             (sc, SCENARIO_TABLE[sc][1], c, SCENARIO_TABLE[sc][2])
@@ -1797,6 +1866,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                  "from the passthrough section" % flag)
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    if args.concurrency is None:
+        log("default concurrency sweep %s -> %d cells (narrow with "
+            "--concurrency for quick runs)"
+            % ("/".join(str(x) for x in DEFAULT_CONCURRENCY),
+               len(args.cell_specs)))
     steps = build_steps(args, stamp)
 
     if args.dry_plan:
