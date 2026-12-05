@@ -508,6 +508,7 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     scen_mode = getattr(args, "mode", None) == "scenario"
     detail_no = 4 if scen_mode else 3
     thr_no, meth_no, evid_no = detail_no + 1, detail_no + 2, detail_no + 3
+    unit = "场景" if scen_mode else "参数组合"
     L: List[str] = []
     A = L.append
 
@@ -515,21 +516,21 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     A("")
     A("- 引擎 `%s` · 配置 `%s`" % (args.endpoint, args.config))
     if scen_mode:
-        A("- 模式：场景模拟 · 场景 %s · 并发 %s · 每 cell %d 轮 · 测量层 %s"
+        A("- 模式：场景模拟 · 场景 %s · 并发 %s · 每组 %d 轮 · 测量层 %s"
           % ("、".join(args.scenario_labels.get(k, k)
                        for k in args.scenario_ids),
              ",".join(str(x) for x in args.concurrency_list),
              args.repeats, "、".join(args.layers)))
     else:
         A("- 模式：参数扫描 · 上下文 %s tok · 并发 %s · 输出 %s tok · 每 "
-          "cell %d 轮 · 测量层 %s"
+          "组合 %d 轮 · 测量层 %s"
           % (",".join(str(x) for x in args.prompt_list),
              ",".join(str(x) for x in args.concurrency_list),
              ",".join(str(x) for x in args.decode_list),
              args.repeats, "、".join(args.layers)))
     if args.tier_threshold:
         A("- 引擎参数：chunked_prefill_size %s · page_size %s —— 对齐后上"
-          "下文低于阈值的 cell，host/L3 不可命中，记 “—”（§%d）"
+          "下文低于阈值时 host/L3 不可命中，记 “—”（§%d）"
           % (args.tier_threshold, args.tier_page, meth_no))
     A("- 指标：Δ vs 重算为负号 = 时延降低多少 ms；加速倍数 = 重算 ÷ 命中"
       "（xx.xx×）；相对下层增益 = 比相邻更慢一层快多少（正百分比）。完整"
@@ -565,13 +566,14 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
         return "%.2f×" % lo if lo == hi else "%.2f–%.2f×" % (lo, hi)
 
     if any(per_layer[l] for l in shown):
-        A("- 长上下文 cell（全层可测）：相对重算加速 —— %s。"
-          % "，".join("%s命中 %s" % (l, _rng(per_layer[l])) for l in shown))
+        A("- 长上下文%s（全层可测）：相对重算加速 —— %s。"
+          % (unit, "，".join("%s命中 %s" % (l, _rng(per_layer[l]))
+                                      for l in shown)))
     if short_names:
-        A("- 短上下文 cell（%s）：仅 device 命中可行（%s）；host/L3 结构性"
+        A("- 短上下文%s（%s）：仅 device 命中可行（%s）；host/L3 结构性"
           "不可命中，记 “—”（§%d）。"
-          % ("、".join(short_names), _rng(short_layers.get("device") or []),
-             meth_no))
+          % (unit, "、".join(short_names),
+             _rng(short_layers.get("device") or []), meth_no))
     if capped_names:
         A("- 容量门禁：%s 的放置被引擎预算拒绝（并发×上下文超出 host 容"
           "量），记 “—”，降并发可解锁（§%d）。"
@@ -587,15 +589,15 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
           % (gate_ok, gate_total,
              " ✅" if gate_ok == gate_total else "，未过项见 §%d ⚠" % evid_no))
     if args.repeats == 1:
-        A("- 每 cell 单轮（repeats=1）：同 cell 各层用同批数据，横向可比；"
+        A("- 每组单轮（repeats=1）：同一组合各层用同批数据，横向可比；"
           "绝对值的跨运行波动请以 repeats>1 复核。")
     A("")
 
     # ---- 2. 总览 ---------------------------------------------------------
-    A("## 2. 总览（各 cell TTFT 均值，ms）")
+    A("## 2. 总览（各%s TTFT 均值，ms）" % unit)
     A("")
-    A("| 场景 | 上下文 tok | 并发 | 输出 tok | recompute | %s | 验证 |"
-      % " | ".join("%s hit" % l for l in shown))
+    A("| %s | 上下文 tok | 并发 | 输出 tok | recompute | %s | 验证 |"
+      % (unit, " | ".join("%s hit" % l for l in shown)))
     A("|---" * (len(shown) + 6) + "|")
     for cell, scen, length, conc, decode in order:
         agg = cells[cell]["aggregate"]
@@ -723,11 +725,11 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     A("## %d. 吞吐收益（端到端口径，附录）" % thr_no)
     A("")
     A("prefill/decode tok/s 均为 prompt/completion ÷ wall 的端到端服务端"
-      "实测（含首 token 前等待）；×为相对同 cell 重算轮；口径与收敛说明见 "
+      "实测（含首 token 前等待）；×为相对同一组合的重算轮；口径与收敛说明见 "
       "§%d。" % meth_no)
     A("")
     A("| %s | 上下文 tok | 输出 tok | 层 | prefill tok/s | vs 重算 "
-      "| decode tok/s | vs 重算 |" % ("场景" if scen_mode else "cell"))
+      "| decode tok/s | vs 重算 |" % unit)
     A("|---|---|---|---|---|---|---|---|")
     for cell, scen, length, _conc, decode in order:
         agg = cells[cell]["aggregate"]
@@ -754,10 +756,11 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     # ---- 6/5. 方法与口径 --------------------------------------------------
     A("## %d. 方法与口径" % meth_no)
     A("")
-    A("- 流程（每 cell 每轮）：`drop_cache --include-storage` 清空三层 → "
+    A("- 流程（每组合每轮）：`drop_cache --include-storage` 清空三层 → "
       "冷跑同批数据得 recompute 基线 → 以 `--cache-layer X` 把同一前缀挤入"
       "第 X 层（放置轮，本身是冷跑，不计入结果）→ 紧随其后的不带任何 flag "
-      "的测量轮读取命中；device 命中另有紧邻预热轮。所有 TTFT 均来自测量轮。")
+      "的测量轮读取命中；device 命中另有紧邻预热轮。所有 TTFT 均来自测量轮。"
+      "一个组合 = 上下文×并发×输出 的一种搭配（场景模式下约等于一个场景）。")
     A("- 验证列：每轮命中层由 analysis JSON `attributions[].tier` 判定（服"
       "务端 sglext 证据，非标签推断）；✅ = 判到的层与标称一致；⚠ 时该 TTFT "
       "不应引用（`--strict` 以退出码 3 终止）。")
@@ -790,7 +793,7 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
         A("文件名公共前缀 `%s` 已省略；place-* 行为挤层冷跑（其 TTFT 非测"
           "量数据，tier 为冷值属预期）。" % pref)
         A("")
-    A("| cell | 轮 | repeat | 归属 tier | cached/输入 tok | TTFT (ms) "
+    A("| 组合 | 轮 | repeat | 归属 tier | cached/输入 tok | TTFT (ms) "
       "| 数据文件 |")
     A("|---|---|---|---|---|---|---|")
     for cell, _sc, _l, _c, _d in order:
