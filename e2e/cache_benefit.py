@@ -835,6 +835,12 @@ def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
                            "端到端 decode 吞吐（completion tok/s，wall 口径）")
     if svg:
         out["decode-tps-bars.svg"] = svg
+    series = [("recompute", ser("ptps"))] + \
+             [(l, ser("ptps", l)) for l in shown]
+    svg = svg_grouped_bars(cats, series, False, _fmt_i,
+                           "端到端 prefill 吞吐（prompt tok/s，wall 口径）")
+    if svg:
+        out["prefill-tps-bars.svg"] = svg
     # 7) per-unit concurrency sweeps (only when >1 concurrency present)
     groups: Dict[tuple, List[dict]] = {}
     for r in rows:
@@ -931,6 +937,8 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     lat_x: Dict[str, List[float]] = {l: [] for l in shown}
     tpots: List[float] = []
     tier_diff_max = 0.0
+    pre_x: Dict[str, List[float]] = {l: [] for l in shown}
+    dec_x: Dict[str, List[float]] = {l: [] for l in shown}
     for cell, scen, _len, _c, _d in order:
         agg = cells[cell]["aggregate"]
         ben = cells[cell]["benefits"]
@@ -943,6 +951,10 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
             mlat = (agg.get("miss") or {}).get("latency_ms")
             if x and lat and mlat:
                 lat_x[l].append(round(mlat / lat, 2))
+            if r.get("prefill_x_vs_recompute"):
+                pre_x[l].append(r["prefill_x_vs_recompute"])
+            if r.get("decode_x_vs_recompute"):
+                dec_x[l].append(r["decode_x_vs_recompute"])
         tp = [(agg.get("miss") or {}).get("tpot_ms")] + \
              [(agg.get(l) or {}).get("tpot_ms") for l in shown]
         tp = [t for t in tp if t]
@@ -999,6 +1011,14 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
         A("- **端到端总收益**：总时延加速 %s；输出越长（decode 占比越高）"
           "收益越薄。"
           % "、".join("%s %s" % (l, _rng(lat_x[l])) for l in shown))
+    if any(pre_x[l] for l in shown) or any(dec_x[l] for l in shown):
+        A("- **吞吐（wall 口径）**：prefill tok/s 提升 %s；decode tok/s "
+          "提升 %s——命中轮 wall 少了整段重算，两速率同被放大（各场景子表"
+          "给逐并发数值，收敛说明见 §4）。"
+          % ("、".join("%s %s" % (l, _rng(pre_x[l])) for l in shown)
+             if any(pre_x[l]) else "—",
+             "、".join("%s %s" % (l, _rng(dec_x[l])) for l in shown)
+             if any(dec_x[l]) else "—"))
     gate_total = gate_ok = 0
     for cell, _sc, _l, _c, _d in order:
         for m in cells[cell]["measurements"]:
@@ -1052,6 +1072,30 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
                  _dash((agg.get("miss") or {}).get("ttft_mean_ms")),
                  " | ".join(row_cells), "；".join(reasons)))
         A("")
+        A("**prefill 吞吐（tok/s，wall 口径）**：prompt ÷ wall（服务端实"
+          "测，含首 token 前全部等待）；× = 重算 ÷ 本层。")
+        A("")
+        A("| 并发 | recompute (tok/s) | %s |"
+          % " | ".join("%s (tok/s·×)" % l for l in shown))
+        A("|---" * (len(shown) + 2) + "|")
+        for cell, conc, _decode in members:
+            ben = cells[cell]["benefits"]
+            st = cells[cell].get("structural") or []
+            cb = cells[cell].get("capacity_blocked") or []
+            mps = (cells[cell]["aggregate"].get("miss") or {}
+                   ).get("prefill_tokens_per_s")
+            row_cells = []
+            for l in shown:
+                r = ben["layers"].get(l)
+                if l in st or l in cb or not r:
+                    row_cells.append("—")
+                    continue
+                row_cells.append("%s · %s"
+                                 % (_f0(r.get("prefill_tokens_per_s")),
+                                    _x(r.get("prefill_x_vs_recompute"))))
+            A("| %d | %s | %s |"
+              % (conc, _f0(mps) if mps else "—", " | ".join(row_cells)))
+        A("")
         slug = _sweep_slug(scen, length, decode)
         for suf, alt in (("ttft", "图：TTFT 并发扫描（对数轴）"),
                          ("total", "图：端到端总时延加速并发扫描")):
@@ -1098,6 +1142,30 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
             A("| %d | %s | %s |"
               % (conc, "%.1f" % mtp if mtp else "—", " | ".join(row_cells)))
         A("")
+        A("**decode 吞吐（tok/s，wall 口径）**：completion ÷ wall；× = "
+          "重算 ÷ 本层。")
+        A("")
+        A("| 并发 | recompute (tok/s) | %s |"
+          % " | ".join("%s (tok/s·×)" % l for l in shown))
+        A("|---" * (len(shown) + 2) + "|")
+        for cell, conc, _decode in members:
+            ben = cells[cell]["benefits"]
+            st = cells[cell].get("structural") or []
+            cb = cells[cell].get("capacity_blocked") or []
+            mds = (cells[cell]["aggregate"].get("miss") or {}
+                   ).get("decode_tokens_per_s")
+            row_cells = []
+            for l in shown:
+                r = ben["layers"].get(l)
+                if l in st or l in cb or not r:
+                    row_cells.append("—")
+                    continue
+                row_cells.append("%s · %s"
+                                 % (_f0(r.get("decode_tokens_per_s")),
+                                    _x(r.get("decode_x_vs_recompute"))))
+            A("| %d | %s | %s |"
+              % (conc, _f0(mds) if mds else "—", " | ".join(row_cells)))
+        A("")
         if tpot_any and len(g_tpots) >= 2:
             diff = 100.0 * (max(g_tpots) - min(g_tpots)) / min(g_tpots)
             A("- 结论：纯 decode 速度与缓存层级无关（本%s TPOT 层间差 "
@@ -1140,30 +1208,6 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
                           if min(g_latx) != max(g_latx)
                           else "%.2f×" % min(g_latx)))
             A("")
-        A("**端到端吞吐明细（tok/s，wall 口径）**：prefill/decode tok/s = "
-          "prompt/completion ÷ wall；×为相对同并发重算轮；收敛说明见 §4。")
-        A("")
-        A("| 并发 | 层 | prefill tok/s | vs 重算 | decode tok/s | vs "
-          "重算 |")
-        A("|---|---|---|---|---|---|")
-        for cell, conc, _decode in members:
-            agg = cells[cell]["aggregate"]
-            ben = cells[cell]["benefits"]
-            miss = agg.get("miss") or {}
-            if miss:
-                A("| %d | recompute (基准) | %s | 1× | %s | 1× |"
-                  % (conc, _f0(miss.get("prefill_tokens_per_s")),
-                     _f0(miss.get("decode_tokens_per_s"))))
-            for layer in shown:
-                if layer not in ben["layers"]:
-                    continue
-                r = ben["layers"][layer]
-                A("| %d | %s hit | %s | %s | %s | %s |"
-                  % (conc, layer, _f0(r.get("prefill_tokens_per_s")),
-                     _x(r.get("prefill_x_vs_recompute")),
-                     _f0(r.get("decode_tokens_per_s")),
-                     _x(r.get("decode_x_vs_recompute"))))
-        A("")
 
     # ---- 3. 跨场景对比（参考并发） -----------------------------------------
     if scen_mode and len(gorder) > 1:
@@ -1180,7 +1224,8 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
                 ("ttft-trend.svg", "图：TTFT 随上下文长度走势（对数轴）"),
                 ("tpot-bars.svg", "图：TPOT 柱状图——各层与重算基本持平"),
                 ("total-bars.svg", "图：端到端总时延加速 vs 重算"),
-                ("decode-tps-bars.svg", "图：端到端 decode 吞吐（wall 口径）")):
+                ("decode-tps-bars.svg", "图：端到端 decode 吞吐（wall 口径）"),
+                ("prefill-tps-bars.svg", "图：端到端 prefill 吞吐（wall 口径）")):
             rp = "charts/%s/%s" % (stamp, key)
             if rp in charts:
                 A("![%s](%s)" % (alt, rp))
