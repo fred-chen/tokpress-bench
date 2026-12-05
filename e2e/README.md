@@ -72,6 +72,47 @@ TTFT），不再使用百分比。
 注意：host/storage 安置默认 `drop_cache` 预清（`kvpress` 自带），
 整条阶梯约 4~7 个请求轮，跑动期间勿在本集群并发其它负载。
 
+## 场景模拟（token 画像六类典型负载）
+
+场景表取自培训 deck 的「推理场景 Token 画像」（03/22）：上下文 = 平均输入
+token，decode = 平均输出 token。
+
+| id | 场景 | 上下文 | decode | 别名 |
+|---|---|---|---|---|
+| coding | 编程 (Coding) | 56,000 | 700 | 编程 / programming |
+| agent | 智能体 (Agent) | 35,000 | 1,000 | 智能体 |
+| chat | 多轮对话 | 3,000 | 350 | 多轮对话 / multi-turn |
+| math | 数学推理 | 400 | 4,000 | 数学推理 / math_reasoning |
+| doc | 文档理解 | 45,000 | 900 | 文档理解 / document |
+| sci | 科学研究 | 60,000 | 5,000 | 科学研究 / research |
+
+```bash
+./e2e/cache_benefit.py --config ... --scenario coding,agent     # 指定场景
+./e2e/cache_benefit.py --config ... --scenario all              # 等价于缺省
+./e2e/cache_benefit.py --config ...                             # 缺省 = 遍历六场景、并发 8
+./e2e/cache_benefit.py --config ... --scenario coding --concurrency 4   # 场景 × 并发组合
+```
+
+规则：
+
+- **场景与长度参数互斥**：`--scenario` 与 `--prompt-tokens` / `--decode-tokens`
+  同时出现直接报错（场景自带上下文与 decode 长度）；`--concurrency` **可以**
+  与场景组合（场景模式默认并发 **8**）。
+- **缺省即遍历**：命令行既无场景也无长度/并发参数时，按 slide 顺序遍历六
+  场景、并发 8、repeats 1，跑完生成汇总报告（含「场景汇总」节：每场景各
+  层相对重算的加速倍数 ×）。
+- **手动模式不变**：给了任一长度/并发参数即回到手动扫描（默认 51201×1×8），
+  逗号列表语义与旧版一致。
+- **结构性跳过**：引擎 `server_info.chunked_prefill_size`（detect 实时读取，
+  可用 `--tier-threshold` 覆盖）决定 host/L3 匹配下限——页对齐后上下文低于
+  它的 cell（如 ai4090 上的 math 400、chat 3000）**跳过 host/L3 的放置与
+  命中轮**（放置成功也永远测不到命中，12-04 的 8192 教训），报告行标
+  `n/a（结构性）` 并附说明；device 轮不受影响，归属门禁照常。引擎未暴露
+  该字段时结构性跳过关闭，短上下文的未命中仍由门禁捕获。
+- **运行时长**：decode 长度参与每一轮（miss/warm/device/place/命中都解码），
+  sci 的 5,000 token × 8 并发 × 7 轮是小时级 cell；做全遍历前先用
+  `--dry-plan` 看步数、按场景子集拆分。
+
 ## 环境前提（首跑教训，2026-12-04）
 
 1. **device 命中归属依赖 cache-report**：服务端未开

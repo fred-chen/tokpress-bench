@@ -65,6 +65,24 @@ LAYERS = ("device", "host", "storage")
 SCENARIOS = ("miss",) + LAYERS
 # measured rounds reported in the tier tables (warm/place are informational)
 MEASURED = SCENARIOS
+
+# Typical workloads from the token-profile slide (03/22): context = average
+# input tokens, decode = average output tokens.  Order = slide order.
+SCENARIO_TABLE = {
+    "coding": ("编程 (Coding)", 56000, 700),
+    "agent": ("智能体 (Agent)", 35000, 1000),
+    "chat": ("多轮对话", 3000, 350),
+    "math": ("数学推理", 400, 4000),
+    "doc": ("文档理解", 45000, 900),
+    "sci": ("科学研究", 60000, 5000),
+}
+SCENARIO_ALIASES = {
+    "编程": "coding", "智能体": "agent", "多轮对话": "chat",
+    "数学推理": "math", "文档理解": "doc", "科学研究": "sci",
+    "programming": "coding", "multi-turn": "chat", "multiturn": "chat",
+    "multi_turn": "chat", "math_reasoning": "math", "document": "doc",
+    "research": "sci", "scientific": "sci",
+}
 # L3 clear is ASYNC and can LOSE races: the master may still serve a
 # remove_all'd prefix for tens of seconds, and the previous cell's storage
 # round re-backs KV while its own async SSD-offload migration can resurrect
@@ -125,22 +143,51 @@ def parse_int_list(name: str, raw: str) -> List[int]:
         _die("--%s is empty" % name)
     if any(v < 1 for v in values):
         _die("--%s values must be >= 1" % name)
-    if name == "prompt-tokens" and any(v < 16384 for v in values):
-        # hard floor is the *page-aligned* prefix vs chunked_prefill_size,
-        # which is per-deployment; 8192 is the smallest defensible default
-        # (2026-12-04: prompt 8192 -> aligned 8128 < chunked 8192 -> host
-        # and L3 placement silently measured full recomputes)
-        _die("--prompt-tokens values must be >= 16384 (2x this engine's "
-             "chunked_prefill_size, leaving page-alignment headroom). "
-             "Page-aligned prefixes below chunked_prefill_size never match "
-             "host/L3 and the ladder would silently measure recomputes "
-             "(prompt 8192 -> aligned 8128 < 8192 lesson, 2026-12-04). "
-             "Proven sweep values here: 16384, 51201, 200000.")
+    if name == "prompt-tokens" and any(v < 256 for v in values):
+        # short contexts are legitimate (scenarios include 400-token math);
+        # below-chunked-prefill host/L3 misses are handled by structural
+        # skip + gate, not by a blanket floor (2026-12-04 8192 lesson)
+        _die("--prompt-tokens values must be >= 256")
     return values
 
 
-def cell_name(length: int, conc: int, decode: int) -> str:
-    return "len%dxc%dxd%d" % (length, conc, decode)
+def cell_name(scenario: Optional[str], length: int, conc: int,
+              decode: int) -> str:
+    return "%slen%dxc%dxd%d" % (("%s-" % scenario) if scenario else "",
+                                length, conc, decode)
+
+
+def structural_tiers(length: int, layers, chunked: Optional[int],
+                     page: Optional[int]) -> List[str]:
+    """host/L3 tiers that can NEVER match this context on this engine.
+    A page-aligned prefix below chunked_prefill_size never matches host/L3
+    (measured 2026-12-04: prompt 8192 -> aligned 8128 < 8192 -> placement
+    "succeeds" but every hit round recomputes).  Returns the tiers to skip
+    (no place/hit rounds; rows render as n/a structural)."""
+    if not chunked:
+        return []
+    aligned = length - (length % max(1, int(page or 1)))
+    if aligned >= chunked:
+        return []
+    return [l for l in ("host", "storage") if l in layers]
+
+
+def engine_tier_threshold(endpoint: str) -> Tuple[Optional[int],
+                                                  Optional[int]]:
+    """(chunked_prefill_size, page_size) from one fresh engine detect;
+    (None, None) when the engine does not expose them or detect fails."""
+    try:
+        proc = subprocess.run(
+            [str(KVPRESS), "detect", "--endpoint", endpoint, "--json"],
+            capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            return None, None
+        info = json.loads(proc.stdout).get("server_info") or {}
+        cp, pg = info.get("chunked_prefill_size"), info.get("page_size")
+        return (int(cp) if isinstance(cp, (int, float)) else None,
+                int(pg) if isinstance(pg, (int, float)) else None)
+    except Exception:                                # noqa: BLE001
+        return None, None
 
 
 def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
@@ -148,11 +195,11 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
     cold ladder.  drop_cache --include-storage resets device+host+L3, so the
     same dataset window may be reused by every cell and repeat."""
     steps: List[Dict[str, Any]] = []
-    for length in args.prompt_list:
-        for conc in args.concurrency_list:
-            for decode in args.decode_list:
-                cell = cell_name(length, conc, decode)
-                for rep in range(1, args.repeats + 1):
+    for scen, length, conc, decode in args.cell_specs:
+        cell = cell_name(scen, length, conc, decode)
+        structural = structural_tiers(length, args.layers,
+                                      args.tier_threshold, args.tier_page)
+        for rep in range(1, args.repeats + 1):
                     def lab(scenario: str) -> str:
                         return "e2e-cb-%s-%s-r%d-%s" % (stamp, cell, rep,
                                                         scenario)
@@ -187,6 +234,8 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
                     for layer in LAYERS:
                         if layer == "device" or layer not in args.layers:
                             continue
+                        if layer in structural:
+                            continue   # cannot match on this engine
                         steps.append(run("place-" + layer,
                                          ["--cache-layer", layer]))
                         steps.append(run(layer))
@@ -376,7 +425,7 @@ def _f2(v: Optional[float]) -> str:
 
 
 def _x(v: Optional[float]) -> str:
-    return "-" if v is None else ("%.1f×" % v if v >= 10 else "%.2f×" % v)
+    return "-" if v is None else "%.2f×" % v
 
 
 def _gate(a: Dict[str, Any]) -> str:
@@ -396,12 +445,26 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     L.append("# e2e cache-tier benefit ladder — %s" % stamp)
     L.append("")
     L.append("- config: `%s` · endpoint `%s`" % (args.config, args.endpoint))
-    L.append("- 扫描：prompt tokens %s · 并发 %s · decode %s · repeats %d · "
-             "layers %s"
-             % (",".join(str(x) for x in args.prompt_list),
-                ",".join(str(x) for x in args.concurrency_list),
-                ",".join(str(x) for x in args.decode_list),
-                args.repeats, ",".join(args.layers)))
+    if getattr(args, "mode", None) == "scenario":
+        L.append("- 模式：场景模拟（%s）· 并发 %s · repeats %d · layers %s"
+                 % (", ".join(args.scenario_ids),
+                    ",".join(str(x) for x in args.concurrency_list),
+                    args.repeats, ",".join(args.layers)))
+        if args.tier_threshold:
+            L.append("- 引擎阈值：chunked_prefill_size=%s · page_size=%s "
+                     "—— 对齐后上下文低于阈值的 cell 跳过 host/L3 放置与"
+                     "命中轮（行标 n/a 结构性）"
+                     % (args.tier_threshold, args.tier_page))
+        else:
+            L.append("- 引擎阈值：未暴露 chunked_prefill_size —— 结构性跳过"
+                     "关闭；短上下文的 host/L3 未命中仍由归属门禁捕获")
+    else:
+        L.append("- 扫描：prompt tokens %s · 并发 %s · decode %s · repeats "
+                 "%d · layers %s"
+                 % (",".join(str(x) for x in args.prompt_list),
+                    ",".join(str(x) for x in args.concurrency_list),
+                    ",".join(str(x) for x in args.decode_list),
+                    args.repeats, ",".join(args.layers)))
     L.append("- 方法：每个 repeat 以 `control drop_cache --include-storage` 清空"
              " device+host+L3 起步（真冷重算基线，同 rows 可复用）；每层 = "
              "place 轮（`--cache-layer X` 挤层）→ 同窗口零 flag 测量轮；"
@@ -412,27 +475,33 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     L.append("## 总览（各 cell 的 TTFT mean，ms）")
     L.append("")
     shown = [l for l in ("device", "host", "storage") if l in args.layers]
-    L.append("| 长度 | 并发 | decode | recompute | " + " | ".join(
+    L.append("| 场景 | 长度 | 并发 | decode | recompute | " + " | ".join(
         "%s hit" % l for l in shown) + " | 归属 |")
-    L.append("|---" * (len(shown) + 5) + "|")
-    for cell, length, conc, decode in order:
+    L.append("|---" * (len(shown) + 6) + "|")
+    for cell, scen, length, conc, decode in order:
         agg = cells[cell]["aggregate"]
         gates = [_gate(agg.get(s)) for s in ("miss",) + tuple(shown)]
         gates = [g for g in gates if g != "—"]
         ok = all(g == "✅" for g in gates)
-        L.append("| %d | %d | %d | %s | %s | %s |"
-                 % (length, conc, decode, _f((agg.get("miss") or {}).get(
-                         "ttft_mean_ms")),
+        L.append("| %s | %d | %d | %d | %s | %s | %s |"
+                 % (args.scenario_labels.get(scen, scen) if scen else "—",
+                    length, conc, decode,
+                    _f((agg.get("miss") or {}).get("ttft_mean_ms")),
                     " | ".join(_f((agg.get(l) or {}).get("ttft_mean_ms"))
                                for l in shown),
                     "✅" if ok else "⚠ 见明细"))
     L.append("")
 
     # per-cell detail
-    for cell, length, conc, decode in order:
+    for cell, scen, length, conc, decode in order:
         agg = cells[cell]["aggregate"]
         ben = cells[cell]["benefits"]
-        L.append("## 长度 %d · 并发 %d · decode %d" % (length, conc, decode))
+        structural = cells[cell].get("structural") or []
+        title = ("## 场景 %s · 长度 %d · 并发 %d · decode %d"
+                 % (args.scenario_labels.get(scen, scen), length, conc,
+                    decode) if scen else
+                 "## 长度 %d · 并发 %d · decode %d" % (length, conc, decode))
+        L.append(title)
         L.append("")
         L.append("| 层 | TTFT mean (ms) | 相对重算收益 (ms) | 加速倍数 "
                  "| 相对上层增益 (ms) | 归属验证 |")
@@ -441,7 +510,13 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
         L.append("| recompute (miss) | %s | — | 1× | — | %s |"
                  % (_f(miss_row.get("ttft_mean_ms")), _gate(miss_row)))
         for layer in ("device", "host", "storage"):
-            if layer not in args.layers or layer not in ben["layers"]:
+            if layer not in args.layers:
+                continue
+            if layer in structural:
+                L.append("| %s hit | n/a（结构性） | — | — | — | n/a |"
+                         % layer)
+                continue
+            if layer not in ben["layers"]:
                 continue
             r = ben["layers"][layer]
             # gains are latency DROPS: minus sign, and the multiplier
@@ -453,6 +528,13 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
                         _f(r["gain_vs_above_ms"]), r["above"],
                         _gate(agg[layer])))
         L.append("")
+        if structural:
+            aligned = length - (length % max(1, args.tier_page or 1))
+            L.append("- 结构性说明：对齐后上下文 %d < chunked_prefill_size "
+                     "%s → host/L3 无法匹配（放置成功也测不到命中），已跳过"
+                     "其 place/命中轮；device 轮不受影响。"
+                     % (aligned, args.tier_threshold))
+            L.append("")
         L.append("边际收益：")
         for line in diminishing(ben):
             L.append("- %s" % line)
@@ -477,7 +559,7 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     L.append("| 长度 | 并发 | decode | 层 | prefill tok/s | 相对重算 "
              "| decode tok/s | 相对重算 |")
     L.append("|---|---|---|---|---|---|---|---|")
-    for cell, length, conc, decode in order:
+    for cell, scen, length, conc, decode in order:
         agg = cells[cell]["aggregate"]
         ben = cells[cell]["benefits"]
         miss = agg.get("miss") or {}
@@ -504,13 +586,39 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
              "两个 × 都向 1 收敛——这是端到端口径的诚实体现。")
     L.append("")
 
+    if getattr(args, "mode", None) == "scenario":
+        L.append("## 场景汇总（相对重算的加速倍数）")
+        L.append("")
+        L.append("| 场景 | 上下文 | 并发 | decode | recompute ms "
+                 "| device | host | storage | 备注 |")
+        L.append("|---|---|---|---|---|---|---|---|---|")
+        for cell, scen, length, conc, decode in order:
+            agg = cells[cell]["aggregate"]
+            ben = cells[cell]["benefits"]
+            structural = cells[cell].get("structural") or []
+
+            def _xs(layer):
+                if layer in structural:
+                    return "n/a"
+                r = (ben.get("layers") or {}).get(layer)
+                if r and r.get("speedup_vs_recompute_x"):
+                    return "%.2f×" % r["speedup_vs_recompute_x"]
+                return "—"
+            L.append("| %s | %d | %d | %d | %s | %s | %s | %s | %s |"
+                     % (args.scenario_labels.get(scen, scen), length, conc,
+                        decode,
+                        _f((agg.get("miss") or {}).get("ttft_mean_ms")),
+                        _xs("device"), _xs("host"), _xs("storage"),
+                        "host/L3 结构性跳过" if structural else ""))
+        L.append("")
+
     # evidence appendix
     L.append("## 证据链")
     L.append("")
     L.append("| cell | scenario | repeat | tier(s) | cached/窗口 | TTFT mean "
              "| analysis |")
     L.append("|---|---|---|---|---|---|---|")
-    for cell, _l, _c, _d in order:
+    for cell, _sc, _l, _c, _d in order:
         for m in cells[cell]["measurements"]:
             if m["scenario"] == "drop":
                 continue
@@ -523,7 +631,7 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
                         _f(m["ttft_mean_ms"]),
                         Path(m["analysis_path"]).name))
     L.append("")
-    gates = [m for cell, _l, _c, _d in order
+    gates = [m for cell, _sc, _l, _c, _d in order
              for m in cells[cell]["measurements"]
              if m["expected_tier"] and not m["tier_ok"]]
     if gates:
@@ -884,15 +992,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--config", required=True, type=Path,
                     help="experiment TOML (same file `kvpress run` takes; "
                          "dataset/endpoint base — swept points override it)")
-    ap.add_argument("--prompt-tokens", default="51201", metavar="LIST",
+    ap.add_argument("--scenario", default=None, metavar="LIST",
+                    help="scenario simulation: comma list of coding,agent,"
+                         "chat,math,doc,sci (Chinese labels/aliases ok, "
+                         "'all' = every scenario).  Scenarios carry their "
+                         "own context+decode lengths (token-profile slide); "
+                         "mutually exclusive with --prompt-tokens/"
+                         "--decode-tokens; --concurrency may combine "
+                         "(default 8).  With NO scenario and NO length/"
+                         "concurrency flags at all: all scenarios, conc 8")
+    ap.add_argument("--prompt-tokens", default=None, metavar="LIST",
                     help="comma-separated prefix lengths to sweep "
-                         "(default 51201)")
-    ap.add_argument("--concurrency", default="1", metavar="LIST",
+                         "(manual mode default 51201)")
+    ap.add_argument("--concurrency", default=None, metavar="LIST",
                     help="comma-separated num_requests (concurrent rows) "
-                         "to sweep (default 1)")
-    ap.add_argument("--decode-tokens", default="8", metavar="LIST",
+                         "to sweep (scenario-mode default 8, manual 1)")
+    ap.add_argument("--decode-tokens", default=None, metavar="LIST",
                     help="comma-separated decode lengths to sweep "
-                         "(default 8)")
+                         "(manual mode default 8)")
+    ap.add_argument("--tier-threshold", type=int, default=None,
+                    metavar="N",
+                    help="override chunked_prefill_size used for structural "
+                         "host/L3 skip detection (default: read from the "
+                         "engine's server_info)")
     ap.add_argument("--repeats", type=int, default=1,
                     help="full ladder repetitions per cell (median)")
     ap.add_argument("--layers", default="device,host,storage",
@@ -927,9 +1049,71 @@ def main(argv: Optional[List[str]] = None) -> int:
         _die("config not found: %s" % args.config)
     cfg = load_config(args.config)
     args.endpoint = str((cfg.get("target") or {})["endpoint"])
-    args.prompt_list = parse_int_list("prompt-tokens", args.prompt_tokens)
-    args.concurrency_list = parse_int_list("concurrency", args.concurrency)
-    args.decode_list = parse_int_list("decode-tokens", args.decode_tokens)
+    scen_given = args.scenario is not None
+    manual_given = (args.prompt_tokens is not None
+                    or args.decode_tokens is not None
+                    or args.concurrency is not None)
+    if scen_given and (args.prompt_tokens is not None
+                       or args.decode_tokens is not None):
+        _die("--scenario 与 --prompt-tokens / --decode-tokens 互斥：场景自带"
+             "上下文长度与 decode 长度（%s）。--concurrency 可与场景组合。"
+             % "，".join("%s=%s/%s" % (k, v[1], v[2])
+                         for k, v in SCENARIO_TABLE.items()))
+    if scen_given or not manual_given:
+        args.mode = "scenario"
+        ids: List[str] = []
+        for raw in (args.scenario or "all").split(","):
+            raw = raw.strip()
+            if not raw:
+                continue
+            if raw.lower() == "all":
+                ids = list(SCENARIO_TABLE)
+                break
+            sid = SCENARIO_ALIASES.get(raw.lower(),
+                                       SCENARIO_ALIASES.get(raw, raw))
+            if sid not in SCENARIO_TABLE:
+                _die("unknown scenario %r (valid: %s, or 'all')"
+                     % (raw, ", ".join(SCENARIO_TABLE)))
+            if sid not in ids:
+                ids.append(sid)
+        args.scenario_ids = ids
+        args.scenario_labels = {k: SCENARIO_TABLE[k][0] for k in ids}
+        args.concurrency_list = (
+            parse_int_list("concurrency", args.concurrency)
+            if args.concurrency is not None else [8])
+    else:
+        args.mode = "manual"
+        args.scenario_ids = []
+        args.scenario_labels = {}
+        args.prompt_list = (
+            parse_int_list("prompt-tokens", args.prompt_tokens)
+            if args.prompt_tokens is not None else [51201])
+        args.decode_list = (
+            parse_int_list("decode-tokens", args.decode_tokens)
+            if args.decode_tokens is not None else [8])
+        args.concurrency_list = (
+            parse_int_list("concurrency", args.concurrency)
+            if args.concurrency is not None else [1])
+    if args.mode == "scenario":
+        args.cell_specs = [
+            (sc, SCENARIO_TABLE[sc][1], c, SCENARIO_TABLE[sc][2])
+            for sc in args.scenario_ids for c in args.concurrency_list]
+    else:
+        args.cell_specs = [(None, l, c, d) for l in args.prompt_list
+                           for c in args.concurrency_list
+                           for d in args.decode_list]
+    args.prompt_list = list(dict.fromkeys(l for _s, l, _c, _d
+                                          in args.cell_specs))
+    args.concurrency_list = list(dict.fromkeys(c for _s, _l, c, _d
+                                               in args.cell_specs))
+    args.decode_list = list(dict.fromkeys(d for _s, _l, _c, d
+                                           in args.cell_specs))
+    if args.tier_threshold is not None or args.dry_plan:
+        # CLI override wins; dry-plan stays offline (no engine detect)
+        args.tier_threshold, args.tier_page = args.tier_threshold, None
+    else:
+        args.tier_threshold, args.tier_page = engine_tier_threshold(
+            args.endpoint)
     # explicit passthrough --decode-tokens would collide with the swept
     # value (last flag wins in kvpress): refuse instead of silent surprise.
     for i, flag in enumerate(args.passthrough):
@@ -946,9 +1130,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.dry_plan:
         print("# dry-plan: %d steps (cells: %s)"
               % (len(steps), ", ".join(
-                  cell_name(l, c, d) for l in args.prompt_list
-                  for c in args.concurrency_list
-                  for d in args.decode_list)))
+                  cell_name(sc, l, c, d)
+                  for sc, l, c, d in args.cell_specs)))
         for i, s in enumerate(steps, 1):
             if s["kind"] == "wait":
                 print("%3d. # wait %ds (%s)" % (i, s["seconds"], s["reason"]))
@@ -958,14 +1141,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     cells: Dict[str, Dict[str, Any]] = {}
-    order: List[Tuple[str, int, int, int]] = []
-    for length in args.prompt_list:
-        for conc in args.concurrency_list:
-            for decode in args.decode_list:
-                cell = cell_name(length, conc, decode)
-                if cell not in cells:
-                    cells[cell] = {"measurements": []}
-                    order.append((cell, length, conc, decode))
+    order: List[Tuple[str, Optional[str], int, int, int]] = []
+    for scen, length, conc, decode in args.cell_specs:
+        cell = cell_name(scen, length, conc, decode)
+        if cell not in cells:
+            cells[cell] = {
+                "measurements": [], "scenario": scen,
+                "structural": structural_tiers(
+                    length, args.layers, args.tier_threshold,
+                    args.tier_page)}
+            order.append((cell, scen, length, conc, decode))
 
     for step in steps:
         if step["kind"] == "wait":
@@ -1022,14 +1207,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     out_json = RUNS / ("e2e-cache-benefit-%s.json" % stamp)
     out_md.write_text(md)
     out_json.write_text(json.dumps({
-        "schema": "kvpress.e2e.cache-benefit/3", "stamp": stamp,
+        "schema": "kvpress.e2e.cache-benefit/4", "stamp": stamp,
         "config": str(args.config), "endpoint": args.endpoint,
+        "mode": args.mode,
+        "scenarios": {k: {"label": SCENARIO_TABLE[k][0],
+                          "prompt_tokens": SCENARIO_TABLE[k][1],
+                          "decode_tokens": SCENARIO_TABLE[k][2]}
+                      for k in args.scenario_ids},
+        "tier_threshold": {"chunked_prefill_size": args.tier_threshold,
+                           "page_size": args.tier_page},
         "prompt_tokens": args.prompt_list,
         "concurrency": args.concurrency_list,
         "decode_tokens": args.decode_list,
         "repeats": args.repeats, "layers": args.layers,
         "cells": {c: {"aggregate": cells[c]["aggregate"],
                       "benefits": cells[c]["benefits"],
+                      "scenario": cells[c].get("scenario"),
+                      "structural_tiers": cells[c].get("structural") or [],
                       "measurements": [m for m in cells[c]["measurements"]
                                        if m["scenario"] != "drop"]}
                   for c in cells},

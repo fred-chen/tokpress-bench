@@ -19,6 +19,10 @@ SERVER_INFO_KEYS = (
     "context_length",
     "max_total_num_tokens",
     "page_size",
+    # e2e scenario simulation reads these for structural host/L3 skip
+    # detection (aligned context below chunked_prefill never matches):
+    "chunked_prefill_size",
+    "max_prefill_tokens",
     "kv_cache_dtype",
     "enable_hierarchical_cache",
     "hicache_size",
