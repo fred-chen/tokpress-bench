@@ -26,8 +26,8 @@ Report layout: organised per scenario (or parameter group); inside
 each group the three benefit classes are sub-sections (TTFT / decode
 TPOT / end-to-end total latency), each a concurrency-rowed matrix;
 cross-unit comparison charts facet by scenario and show every swept
-concurrency (grouped bars plus speedup-vs-concurrency polylines);
-secondary cross-charts (TPOT / throughput / length trend) use the
+concurrency (grouped bars plus speedup-vs-concurrency and
+TPOT-vs-concurrency polylines); the length-trend cross-chart uses the
 reference (lowest) concurrency.  Default coverage: coding only with
 concurrency sweep 1/2/4/8 (--scenario / --concurrency override).
 Deterministic SVG charts
@@ -1040,11 +1040,12 @@ def _chart_rows(args, cells, order):
 
 def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
     """Deterministic SVG charts for this run -> {relpath: svg text}.
-    Benefit charts (TTFT bars/speedup, total-latency speedup) facet per
-    scenario and cover every swept concurrency when >1 concurrency ran;
-    single-concurrency runs keep the flat cross-unit layout.  Secondary
-    cross-charts use the reference (lowest) concurrency.  Charts without
-    data are omitted (the renderer embeds only the keys present)."""
+    Benefit charts (TTFT bars/speedup, TPOT, throughput, total-latency
+    speedup) facet per scenario and cover every swept concurrency when
+    >1 concurrency ran; single-concurrency runs keep the flat cross-unit
+    layout.  The length-trend cross-chart uses the reference (lowest)
+    concurrency.  Charts without data are omitted (the renderer embeds
+    only the keys present)."""
     shown, rows = _chart_rows(args, cells, order)
     out: Dict[str, str] = {}
     ref = min(r["conc"] for r in rows)
@@ -1136,13 +1137,28 @@ def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
     svg = svg_lines(cats_s, series, True, "TTFT 随上下文长度走势（对数轴）")
     if svg:
         out["ttft-trend.svg"] = svg
-    # 4) TPOT bars: pure decode speed, tier-independence made visible
-    series = [("recompute", ser("tpot"))] + \
-             [(l, ser("tpot", l)) for l in shown]
-    svg = svg_grouped_bars(cats, series, False, _fmt_ms1,
-                           "TPOT 每输出 token 耗时（ms）——层间应基本持平")
-    if svg:
-        out["tpot-bars.svg"] = svg
+    # 4) TPOT bars: flat at low concurrency, diverging under load (prefill
+    #    chunks of incoming requests interleave with decode steps)
+    if multi:
+        panels = [(gl, fcats(rs),
+                   [("recompute", fser("tpot", rs))] +
+                   [(l, fser("tpot", rs, l)) for l in shown])
+                  for gl, rs in facets]
+        svg = svg_panel_bars(panels, False, _fmt_ms1,
+                             "TPOT 每输出 token 耗时（ms） · 场景分面 × 并发")
+        if svg:
+            out["tpot-bars.svg"] = svg
+        svg = svg_panel_lines(panels, False, _fmt_ms1,
+                              "TPOT 随并发走势（每层一条折线，ms）")
+        if svg:
+            out["tpot-vs-conc.svg"] = svg
+    else:
+        series = [("recompute", ser("tpot"))] + \
+                 [(l, ser("tpot", l)) for l in shown]
+        svg = svg_grouped_bars(cats, series, False, _fmt_ms1,
+                               "TPOT 每输出 token 耗时（ms）——层间应基本持平")
+        if svg:
+            out["tpot-bars.svg"] = svg
     # 5) end-to-end total-latency speedup bars + 5b) vs-concurrency lines
     if multi:
         panels = [(gl, fcats(rs), totx(rs)) for gl, rs in facets]
@@ -1159,19 +1175,25 @@ def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
                                "端到端总时延加速 vs 重算（×）")
         if svg:
             out["total-bars.svg"] = svg
-    # 6) wall-caliber decode throughput bars
-    series = [("recompute", ser("dtps"))] + \
-             [(l, ser("dtps", l)) for l in shown]
-    svg = svg_grouped_bars(cats, series, False, _fmt_i,
-                           "端到端 decode 吞吐（completion tok/s，wall 口径）")
-    if svg:
-        out["decode-tps-bars.svg"] = svg
-    series = [("recompute", ser("ptps"))] + \
-             [(l, ser("ptps", l)) for l in shown]
-    svg = svg_grouped_bars(cats, series, False, _fmt_i,
-                           "端到端 prefill 吞吐（prompt tok/s，wall 口径）")
-    if svg:
-        out["prefill-tps-bars.svg"] = svg
+    # 6) wall-caliber decode/prefill throughput bars
+    for key, metric, ttl in (
+            ("decode-tps-bars.svg", "dtps",
+             "端到端 decode 吞吐（completion tok/s，wall 口径）"),
+            ("prefill-tps-bars.svg", "ptps",
+             "端到端 prefill 吞吐（prompt tok/s，wall 口径）")):
+        if multi:
+            panels = [(gl, fcats(rs),
+                       [("recompute", fser(metric, rs))] +
+                       [(l, fser(metric, rs, l)) for l in shown])
+                      for gl, rs in facets]
+            svg = svg_panel_bars(panels, False, _fmt_i,
+                                 ttl[:-1] + " · 场景分面 × 并发）")
+        else:
+            series = [("recompute", ser(metric))] + \
+                     [(l, ser(metric, l)) for l in shown]
+            svg = svg_grouped_bars(cats, series, False, _fmt_i, ttl)
+        if svg:
+            out[key] = svg
     # 7) per-unit concurrency sweeps: superseded by the scenario-facet
     #    panels above (every concurrency is on every main chart now).
     return {"charts/%s/%s" % (stamp, k): v for k, v in out.items()}
@@ -1250,7 +1272,9 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     dec_x: Dict[str, List[float]] = {l: [] for l in shown}
     tpots: List[float] = []
     tier_diff_max = 0.0
-    for cell, scen, _len, _c, _d in order:
+    tier_diff_ref = 0.0
+    tier_diff_hi = 0.0
+    for cell, scen, _len, c_, _d in order:
         agg = cells[cell]["aggregate"]
         ben = cells[cell]["benefits"]
         st = cells[cell].get("structural") or []
@@ -1271,8 +1295,12 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
         tp = [t for t in tp if t]
         tpots.extend(tp)
         if len(tp) >= 2:
-            tier_diff_max = max(tier_diff_max,
-                                100.0 * (max(tp) - min(tp)) / min(tp))
+            d_ = 100.0 * (max(tp) - min(tp)) / min(tp)
+            tier_diff_max = max(tier_diff_max, d_)
+            if c_ == ref_conc:
+                tier_diff_ref = max(tier_diff_ref, d_)
+            else:
+                tier_diff_hi = max(tier_diff_hi, d_)
 
     def _rng(vals: List[float]) -> str:
         if not vals:
@@ -1285,8 +1313,8 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
         when sweeping, flat reference-concurrency view otherwise."""
         if len(all_conc) > 1:
             A("跨%s对比（覆盖全部并发 %s：每个%s一个分面，分面内柱组/折线"
-              "按并发排布——场景差异看分面间，并发走势看分面内；TPOT、吞吐"
-              "与长度走势图取参考并发 %d 行）。"
+              "按并发排布——场景差异看分面间，并发走势看分面内；上下文长度"
+              "走势图取参考并发 %d 行）。"
               % (unit, "/".join(str(c) for c in all_conc), unit, ref_conc))
         else:
             A("跨%s对比（并发 %d，每请求最干净视图）。" % (unit, ref_conc))
@@ -1343,9 +1371,16 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
         A("- 短上下文（结构性跳过 host/L3）：仅 device 命中可行 %s（§5）。"
           % _rng(short_x))
     if tpots:
-        A("- **decode 收益**：TPOT %.1f–%.1f ms，层间差 ≤%.1f%% —— 纯解码"
-          "速度与缓存层级无关；decode 阶段收益来自 TTFT 节省摊入整请求。"
-          % (min(tpots), max(tpots), tier_diff_max))
+        if len(all_conc) > 1:
+            A("- **decode 收益**：并发 %d 时各层 TPOT 基本持平（层间差 ≤%.1f%%，"
+              "纯 decode 为带宽瓶颈）；高并发下重算组 TPOT 恶化更明显（层间差 "
+              "≤%.1f%%）——新请求 prefill 块插队挤占 decode，命中组几乎不产生"
+              "插队块而被减轻；decode 收益 = TTFT 节省摊入 + 高并发混批干扰差。"
+              % (ref_conc, tier_diff_ref, tier_diff_hi))
+        else:
+            A("- **decode 收益**：TPOT %.1f–%.1f ms，层间差 ≤%.1f%% —— 纯解码"
+              "速度与缓存层级无关；decode 阶段收益来自 TTFT 节省摊入整请求。"
+              % (min(tpots), max(tpots), tier_diff_max))
     if any(lat_x[l] for l in shown):
         A("- **端到端总收益**：总时延加速 %s；输出越长（decode 占比越高）"
           "收益越薄。"
@@ -1448,9 +1483,10 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     A("## 3. 二、decode 收益分析")
     A("")
     _cross((("tpot-bars.svg",
-             "图：TPOT 柱状图——各层与重算基本持平"),
+             "图：TPOT · 场景分面 × 并发聚柱（ms）"),
+            ("tpot-vs-conc.svg", "图：TPOT 随并发走势（每层一条折线）"),
             ("decode-tps-bars.svg",
-             "图：端到端 decode 吞吐（wall 口径）")))
+             "图：端到端 decode 吞吐 · 场景分面 × 并发（wall 口径）")))
     for gi, gkey in enumerate(gorder, 1):
         members, label = _ghead(gi, gkey, 3)
         A("TPOT = 每输出 token 耗时（服务端 `tpot_ms.mean`）；× = 重算 ÷ "
@@ -1460,14 +1496,14 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
           % " | ".join("%s (ms·×)" % l for l in shown))
         A("|---" * (len(shown) + 2) + "|")
         tpot_any = False
-        g_tpots: List[float] = []
+        cell_tpots: List[float] = []
+        tier_diff_g = 0.0
         for cell, conc, _decode in members:
             agg = cells[cell]["aggregate"]
             st = cells[cell].get("structural") or []
             cb = cells[cell].get("capacity_blocked") or []
             mtp = (agg.get("miss") or {}).get("tpot_ms")
-            if mtp:
-                g_tpots.append(mtp)
+            cell_tpots = [mtp] if mtp else []
             row_cells = []
             for l in shown:
                 tp = (agg.get(l) or {}).get("tpot_ms")
@@ -1475,8 +1511,12 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
                     row_cells.append("—")
                     continue
                 tpot_any = True
-                g_tpots.append(tp)
+                cell_tpots.append(tp)
                 row_cells.append("%.1f · %.2f×" % (tp, mtp / tp))
+            if len(cell_tpots) >= 2:      # tier spread within one concurrency
+                tier_diff_g = max(tier_diff_g, 100.0 *
+                                  (max(cell_tpots) - min(cell_tpots)) /
+                                  min(cell_tpots))
             A("| %d | %s | %s |"
               % (conc, "%.1f" % mtp if mtp else "—", " | ".join(row_cells)))
         A("")
@@ -1504,11 +1544,13 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
             A("| %d | %s | %s |"
               % (conc, _f0(mds) if mds else "—", " | ".join(row_cells)))
         A("")
-        if tpot_any and len(g_tpots) >= 2:
-            diff = 100.0 * (max(g_tpots) - min(g_tpots)) / min(g_tpots)
-            A("- 结论：纯 decode 速度与缓存层级无关（本%s TPOT 层间差 "
-              "≤%.1f%%）；decode 阶段“收益”全部来自 TTFT 节省摊进整请求"
-              "wall——见 §4 端到端总收益。" % (unit, diff))
+        if tpot_any and tier_diff_g:
+            A("- 结论：并发 %d 时各层 TPOT 基本持平（纯 decode 带宽瓶颈）；并发"
+              "越高，重算组被新请求 prefill 块插队挤占越重、TPOT 恶化快于命中组"
+              "（本%s同一并发下 TPOT 最大层间差 ≤%.1f%%，并发维度上的整体恶"
+              "化幅度见分面图纵轴）；decode 阶段“收益”= TTFT 节省摊进整请求 "
+              "wall + 高并发下命中组的混批干扰差——见 §4 端到端总收益。"
+              % (ref_conc, unit, tier_diff_g))
         elif not tpot_any:
             A("- （本组数据缺 TPOT 且无法回填；wall 口径 decode 吞吐见上"
               "表。）")
@@ -1590,9 +1632,9 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
       "大；decode 越长首段节省占比越小，两个 × 向 1 收敛；纯解码速度各层同"
       "速（TPOT≈恒定）。")
     A("- 图表：`runs/charts/%s/*.svg` 由本报告数据确定性生成（纯 SVG，无外"
-      "部依赖，暗色自适应）；多并发时 TTFT/总时延主图按「每场景一个分面、分"
-      "面内按并发聚柱/走线」组织，收益随并发的变化另有折线图；TPOT、吞吐与"
-      "长度走势图取参考并发（最低并发）行。" % (stamp,))
+      "部依赖，暗色自适应）；多并发时 TTFT/TPOT/吞吐/总时延主图按「每场景一"
+      "个分面、分面内按并发聚柱/走线」组织，收益与 TPOT 随并发的变化另有折"
+      "线图；上下文长度走势图取参考并发（最低并发）行。" % (stamp,))
     A("- 数据文件：`runs/` 下同戳 `.json`（结构化全量，schema /4）与每轮 "
       "`.analysis.json`（逐请求明细 + tier 证据）。")
     A("")
