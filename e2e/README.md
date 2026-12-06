@@ -129,6 +129,14 @@ token，decode = 平均输出 token。
   可解锁。storage 放置是 **L2 中转语义**（kvpress 2026-12-06 起 host 容量
   不再拒绝，页流经过 L2 进 L3），其上限是 L3 容量，由归属门禁的 tier
   实测证明。
+- **place-storage 快捷路径**：挤 storage 只需 filler 填满 **HBM**（一个
+  device 池）——warm 被逐出 device 的写回 ack 已把 KV 链式备份进 L3，host
+  不需要灌满（filler 也不该灌到 host，多灌只会加重 L3 写压力）。阶梯据此
+  做了运行时优化：同 cell 本轮 place-host 回执 `squeezed` 时，place-storage
+  退化为一次 `drop_cache`（~20s，省一整次冷重算 + filler 灌入 + 备份等待；
+  高并发长上下文单 cell 可省 10–15 分钟），JSON 记 `storage_shortcut_repeats`；
+  host 放置失败/跳过/结构性跳过的 cell 仍走全量 transit 路径。storage hit 轮
+  照常以归属 tier 证明 L3 有货，快捷路径若判断错误会暴露为 ⚠ 而非静默。
 - **运行时长**：decode 长度参与每一轮（miss/warm/device/place/命中都解码），
   sci 的 5,000 token × 8 并发 × 7 轮是小时级 cell；做全遍历前先用
   `--dry-plan` 看步数、按场景子集拆分。

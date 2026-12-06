@@ -483,6 +483,19 @@ def _gate(a: Dict[str, Any]) -> str:
     return "✅" if a.get("tier_ok") else "❌ %s" % a.get("tiers")
 
 
+def _place_achieved(label: str) -> Optional[str]:
+    """'achieved' verdict from the latest cache-layer receipt of a place
+    round (kvpress writes kvpress-cache-layer-<label>-<ts>.json under runs/);
+    None when the receipt is unreadable."""
+    try:
+        cands = sorted(RUNS.glob("kvpress-cache-layer-%s-*.json" % label))
+        if not cands:
+            return None
+        return json.loads(cands[-1].read_text()).get("achieved")
+    except Exception:                                # noqa: BLE001
+        return None
+
+
 def parse_cell(cell: str) -> Tuple[int, int, int]:
     parts = cell.split("x")
     return (int(parts[0][3:]), int(parts[1][1:]), int(parts[2][1:]))
@@ -1269,6 +1282,11 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
       "量时引擎预算门禁拒绝，该层未测，降并发可解锁。storage 放置是 L2 中"
       "转语义（write_back 先备份到 L3 再释放 L2 页），不受 host 容量门禁"
       "约束；其上限是 L3 容量，由归属 tier 实测证明。")
+    A("- place-storage 快捷路径：该 cell 本轮 place-host 回执为 squeezed "
+      "时，storage 放置降级为一次 drop_cache（写回 ack 已把 warm 链式备份进 "
+      "L3，省一次冷重算与 filler 灌入；回执 JSON 记 "
+      "storage_shortcut_repeats），host 被容量门禁拒绝/跳过的 cell 仍走全量 "
+      "transit 路径；storage hit 轮照常以归属 tier 证明 L3 确实有货。")
     A("- 吞吐收敛：命中轮 wall 少整段重算，prefill × 与 decode × 同时被放"
       "大；decode 越长首段节省占比越小，两个 × 向 1 收敛；纯解码速度各层同"
       "速（TPOT≈恒定）。")
@@ -1957,6 +1975,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.tier_page)}
             order.append((cell, scen, length, conc, decode))
 
+    # place-host receipts that fully squeezed: the write-back ack already
+    # chained the L3 backup, so place-storage for the SAME cell+repeat can
+    # collapse to a drop_cache (no warm recompute, no fillers).
+    host_squeezed = set()
+
     for step in steps:
         if step["kind"] == "wait":
             log("%s: wait %ds (%s)"
@@ -1967,6 +1990,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         if step["kind"] == "run" and step["scenario"] in blocked:
             log("%s: skipping %s hit round (placement gate refused)"
                 % (step["cell"], step["scenario"]))
+            continue
+        if (step["kind"] == "run" and step["scenario"] == "place-storage"
+                and (step["cell"], step["repeat"]) in host_squeezed):
+            log("%s r%d place-storage SHORTCUT: L3 copy already chained by "
+                "place-host's write-back -- dropping device+host only (no "
+                "warm recompute, no fillers)"
+                % (step["cell"], step["repeat"]))
+            measure_step({"kind": "control", "scenario": "drop",
+                          "repeat": step["repeat"], "cell": step["cell"],
+                          "args": ["control", "drop_cache",
+                                   "--endpoint", args.endpoint]})
+            cells[step["cell"]].setdefault(
+                "storage_shortcut", []).append(step["repeat"])
+            time.sleep(PRE_SETTLE_S)
             continue
         try:
             m = measure_step(step)
@@ -1979,6 +2016,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "gate said: %s" % (step["cell"], layer,
                                    str(exc).replace("\n", " ")[:200]))
             continue
+        if step["kind"] == "run" and step["scenario"] == "place-host":
+            ach = _place_achieved(step["label"])
+            if ach == "squeezed":
+                host_squeezed.add((step["cell"], step["repeat"]))
+            elif ach:
+                log("%s r%d place-host achieved=%s -- place-storage will run "
+                    "the full squeeze path" % (step["cell"], step["repeat"],
+                                               ach))
         # self-heal a contaminated cold baseline (see PURGE_GRACE_S comment)
         if step["kind"] == "run" and step["scenario"] == "miss" \
                 and not m["tier_ok"]:
@@ -2049,6 +2094,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                       "structural_tiers": cells[c].get("structural") or [],
                       "capacity_blocked":
                           cells[c].get("capacity_blocked") or [],
+                      "storage_shortcut_repeats":
+                          cells[c].get("storage_shortcut") or [],
                       "measurements": [m for m in cells[c]["measurements"]
                                        if m["scenario"] != "drop"]}
                   for c in cells},
