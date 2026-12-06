@@ -26,8 +26,9 @@ Report layout: organised per scenario (or parameter group); inside
 each group the three benefit classes are sub-sections (TTFT / decode
 TPOT / end-to-end total latency), each a concurrency-rowed matrix;
 cross-unit comparison charts live in their own section at the
-reference (lowest) concurrency.  Default concurrency sweep is
-1/4/16 (--concurrency overrides).  Deterministic SVG charts
+reference (lowest) concurrency.  Default coverage: coding only with
+concurrency sweep 1/2/4/8 (--scenario / --concurrency override).
+Deterministic SVG charts
 (grouped bars, log-axis trend lines) under runs/charts/<stamp>/,
 dark-mode aware.
 
@@ -67,9 +68,12 @@ KVPRESS = ROOT / "kvpress"
 RUNS = ROOT / "runs"
 
 LAYERS = ("device", "host", "storage")
-# default concurrency sweep: single-request latency (1), moderate batch
-# (4) and deep queueing (16); narrow or widen with --concurrency
-DEFAULT_CONCURRENCY = [1, 4, 16]
+# default concurrency sweep: single-request latency (1), small batch (2),
+# moderate batch (4) and shallow queueing (8); narrow or widen with
+# --concurrency.  Default scenario coverage is coding only (--scenario
+# widens, 'all' takes the full six).
+DEFAULT_CONCURRENCY = [1, 2, 4, 8]
+DEFAULT_SCENARIO = "coding"
 SCENARIOS = ("miss",) + LAYERS
 # measured rounds reported in the tier tables (warm/place are informational)
 MEASURED = SCENARIOS
@@ -1872,7 +1876,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "mutually exclusive with --prompt-tokens/"
                          "--decode-tokens; --concurrency may combine "
                          "(default %s).  With NO scenario and NO length/"
-                         "concurrency flags at all: all scenarios, conc "
+                         "concurrency flags at all: coding only, conc "
                          "sweep)"
                          % ",".join(str(x) for x in DEFAULT_CONCURRENCY))
     ap.add_argument("--prompt-tokens", default=None, metavar="LIST",
@@ -1946,7 +1950,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if scen_given or not manual_given:
         args.mode = "scenario"
         ids: List[str] = []
-        for raw in (args.scenario or "all").split(","):
+        for raw in (args.scenario or DEFAULT_SCENARIO).split(","):
             raw = raw.strip()
             if not raw:
                 continue

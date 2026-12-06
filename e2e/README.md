@@ -96,7 +96,7 @@ token，decode = 平均输出 token。
 ```bash
 ./e2e/cache_benefit.py --config ... --scenario coding,agent     # 指定场景
 ./e2e/cache_benefit.py --config ... --scenario all              # 等价于缺省
-./e2e/cache_benefit.py --config ...                             # 缺省 = 六场景 × 并发扫描
+./e2e/cache_benefit.py --config ...                             # 缺省 = coding × 并发 1/2/4/8
 ./e2e/cache_benefit.py --config ... --scenario coding --concurrency 4   # 场景 × 并发组合
 ```
 
@@ -104,10 +104,11 @@ token，decode = 平均输出 token。
 
 - **场景与长度参数互斥**：`--scenario` 与 `--prompt-tokens` / `--decode-tokens`
   同时出现直接报错（场景自带上下文与 decode 长度）；`--concurrency` **可以**
-  与场景组合（缺省并发扫描 **1/4/16**，`--concurrency` 可覆盖）。
-- **缺省即遍历**：命令行既无场景也无长度/并发参数时，按 slide 顺序遍历
-  六场景 × 并发扫描 1/4/16（18 组合、数百轮，小时级），repeats 1，
-  跑完生成按场景组织的报告（三大收益为子分类，见「报告口径与结构」）。
+  与场景组合（缺省并发扫描 **1/2/4/8**，`--concurrency` 可覆盖）。
+- **缺省只跑 coding**：命令行既无场景也无长度/并发参数时，只跑 coding
+  × 并发扫描 1/2/4/8（4 组合，分钟级起步），repeats 1；六场景全遍历需显式
+  `--scenario all`（18 组合、数百轮，小时级）。报告按场景组织
+  （三大收益为子分类，见「报告口径与结构」）。
 - **手动模式**：给了任一长度/并发/输出参数即回到手动扫描（默认 51201 tok
   × 并发扫描 × 8 tok），逗号列表语义与旧版一致。
 - **结构性跳过**：引擎 `server_info.chunked_prefill_size`（detect 实时读取，
