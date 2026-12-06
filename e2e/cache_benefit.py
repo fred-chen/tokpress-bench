@@ -58,6 +58,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -113,6 +114,70 @@ def log(msg: str) -> None:
 def _die(msg: str, code: int = 2) -> None:
     print("[e2e.cache] FATAL: %s" % msg, file=sys.stderr)
     sys.exit(code)
+
+
+def _fmt_dur(secs: float) -> str:
+    """Seconds -> h:mm:ss (or mm:ss under an hour)."""
+    secs = int(max(0.0, secs))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    return "%d:%02d:%02d" % (h, m, s) if h else "%02d:%02d" % (m, s)
+
+
+class Progress:
+    """Ladder progress accounting: completed vs planned steps and rounds,
+    elapsed wall time, and an ETA for what is left.
+
+    Every planned step (wait / control / run) counts toward the step
+    ledger; a run step that never executes (capacity-blocked) is dropped
+    from the round total instead of being counted as done.  The ETA
+    blends the overall pace with a recent-steps window so early fast
+    cells (short contexts) do not keep promising an unrealistic finish
+    time once long-decode cells start dominating.
+    """
+
+    def __init__(self, total_steps: int, total_rounds: int):
+        self.total_steps = total_steps
+        self.total_rounds = total_rounds
+        self.steps_done = 0
+        self.rounds_done = 0
+        self.t0 = time.monotonic()
+        self._marks = deque(maxlen=9)   # cumulative elapsed at each tick
+
+    def skip_round(self) -> None:
+        """A planned run step will never execute: shrink the round total."""
+        self.total_rounds = max(0, self.total_rounds - 1)
+
+    def done(self, is_run: bool) -> None:
+        self.steps_done += 1
+        if is_run:
+            self.rounds_done += 1
+        self._marks.append(self.elapsed())
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.t0
+
+    def eta_seconds(self) -> Optional[float]:
+        left = self.total_steps - self.steps_done
+        if not self.steps_done:
+            return None
+        overall = self.elapsed() / self.steps_done
+        if len(self._marks) >= 3:
+            recent = (self._marks[-1] - self._marks[0]) / (len(self._marks) - 1)
+            pace = 0.5 * overall + 0.5 * recent
+        else:
+            pace = overall
+        return pace * left
+
+    def line(self) -> str:
+        eta = self.eta_seconds()
+        return ("progress %d/%d steps (%d left) · rounds %d/%d · elapsed "
+                "%s · eta %s"
+                % (self.steps_done, self.total_steps,
+                   self.total_steps - self.steps_done,
+                   self.rounds_done, self.total_rounds,
+                   _fmt_dur(self.elapsed()),
+                   "~" + _fmt_dur(eta) if eta is not None else "—"))
 
 
 def split_passthrough(argv: Optional[List[str]]) -> tuple:
@@ -1982,16 +2047,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     # collapse to a drop_cache (no warm recompute, no fillers).
     host_squeezed = set()
 
+    prog = Progress(len(steps), sum(1 for s in steps
+                                    if s["kind"] == "run"))
+    log("plan: %d steps · %d kvpress rounds across %d cells -- every "
+        "round prints a progress line"
+        % (prog.total_steps, prog.total_rounds, len(args.cell_specs)))
+
     for step in steps:
         if step["kind"] == "wait":
             log("%s: wait %ds (%s)"
                 % (step["cell"], step["seconds"], step["reason"]))
             time.sleep(step["seconds"])
+            prog.done(False)
             continue
         blocked = cells[step["cell"]].get("capacity_blocked") or []
         if step["kind"] == "run" and step["scenario"] in blocked:
             log("%s: skipping %s hit round (placement gate refused)"
                 % (step["cell"], step["scenario"]))
+            prog.skip_round()
+            prog.done(False)
             continue
         if (step["kind"] == "run" and step["scenario"] == "place-storage"
                 and (step["cell"], step["repeat"]) in host_squeezed):
@@ -2006,6 +2080,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             cells[step["cell"]].setdefault(
                 "storage_shortcut", []).append(step["repeat"])
             time.sleep(PRE_SETTLE_S)
+            prog.done(True)
             continue
         try:
             m = measure_step(step)
@@ -2017,6 +2092,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "hit round skipped, row degrades to n/a (capacity). "
                 "gate said: %s" % (step["cell"], layer,
                                    str(exc).replace("\n", " ")[:200]))
+            prog.done(True)
+            log(prog.line())
             continue
         if step["kind"] == "run" and step["scenario"] == "place-host":
             ach = _place_achieved(step["label"])
@@ -2064,6 +2141,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                    _f0(m["decode_tokens_per_s"]),
                    ",".join(m["tiers"]) or "-",
                    "" if m["tier_ok"] else " ⚠"))
+        prog.done(step["kind"] == "run")
+        if step["kind"] == "run":
+            log(prog.line())
+
+    log("ladder finished: %d/%d steps · %d/%d rounds · total elapsed %s"
+        % (prog.steps_done, prog.total_steps, prog.rounds_done,
+           prog.total_rounds, _fmt_dur(prog.elapsed())))
 
     for cell in cells:
         cells[cell]["aggregate"] = aggregate(cells[cell]["measurements"])
