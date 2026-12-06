@@ -25,7 +25,9 @@ Round protocol per (length, concurrency, decode) cell, per repeat:
 Report layout: organised per scenario (or parameter group); inside
 each group the three benefit classes are sub-sections (TTFT / decode
 TPOT / end-to-end total latency), each a concurrency-rowed matrix;
-cross-unit comparison charts live in their own section at the
+cross-unit comparison charts facet by scenario and show every swept
+concurrency (grouped bars plus speedup-vs-concurrency polylines);
+secondary cross-charts (TPOT / throughput / length trend) use the
 reference (lowest) concurrency.  Default coverage: coding only with
 concurrency sweep 1/2/4/8 (--scenario / --concurrency override).
 Deterministic SVG charts
@@ -745,6 +747,201 @@ def svg_grouped_bars(cats: List[str], series: List[Tuple[str, List]],
     return "".join(p)
 
 
+def svg_panel_bars(panels: List[Tuple[str, List[str],
+                                      List[Tuple[str, List]]]],
+                   ylog: bool, fmt, title: str = "",
+                   w: int = 1080) -> str:
+    """Faceted grouped bars: one panel per scenario/unit, categories =
+    concurrency clusters, series = tiers.  One shared Y scale and legend;
+    panels tile up to 3 per row so two scenarios sit side by side.  Bar
+    value labels render only while they still fit the bar width."""
+    allv = [v for _hd, _cs, sers in panels
+            for _n, vs in sers for v in vs if v]
+    if not allv or not panels:
+        return ""
+    cols = min(len(panels), 3)
+    prow = (len(panels) + cols - 1) // cols
+    ml, mr, mt, mb = 58, 14, 46, 10
+    gap, ph, head_h, xlab = 26.0, 200.0, 20.0, 28.0
+    h = int(mt + prow * (head_h + ph + xlab + 6) + mb)
+    panel_w = (w - ml - mr - gap * (cols - 1)) / cols
+    Y0, ticks = _y_scale(allv, ylog, 0.0, ph,
+                         (0, max(allv) * (1.0 if ylog else 1.18)))
+    p = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
+         'style="width:100%%;max-width:%dpx;height:auto;font-family:%s">'
+         '<style>%s</style>' % (w, h, w, CHART_FONT, CHART_STYLE)]
+    if title:
+        p.append('<text x="%d" y="22" font-size="13" class="sub" '
+                 'fill="#57606a">%s</text>' % (ml, _esc(title)))
+    lx = w - mr
+    for name, _vs in reversed(panels[0][2]):
+        tw = 16 + 7 * len(name) + 18
+        lx -= tw
+        p.append('<rect x="%.1f" y="10" width="12" height="12" rx="2" '
+                 'fill="%s"/>' % (lx, CHART_COLORS.get(name, "#57606A")))
+        p.append('<text x="%.1f" y="20" font-size="12" class="main" '
+                 'fill="#1c1e21">%s</text>' % (lx + 16, _esc(name)))
+    for idx, (hd, cats, sers) in enumerate(panels):
+        r_, c_ = divmod(idx, cols)
+        px = ml + c_ * (panel_w + gap)
+        pt = mt + head_h + r_ * (head_h + ph + xlab + 6)
+        p.append('<text x="%.1f" y="%.1f" font-size="12" class="main" '
+                 'fill="#1c1e21">%s</text>' % (px, pt - 7, _esc(hd)))
+        for tv, lbl in ticks:
+            yy = Y0(tv)
+            if -0.5 <= yy <= ph + 0.5:
+                p.append('<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" '
+                         'class="grid" stroke="#d0d7de" stroke-width="1"/>'
+                         % (px, pt + yy, px + panel_w, pt + yy))
+                if c_ == 0:
+                    p.append('<text x="%d" y="%.1f" font-size="11" '
+                             'text-anchor="end" class="sub" fill="#57606a">'
+                             '%s</text>' % (ml - 8, pt + yy + 4, _esc(lbl)))
+        p.append('<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" '
+                 'class="axis" stroke="#8b949e" stroke-width="1.5"/>'
+                 % (px, pt + ph, px + panel_w, pt + ph))
+        gw = panel_w / float(len(cats))
+        bw = gw * 0.8 / len(sers)
+        show_lbl = bw >= 12
+        for i, cat in enumerate(cats):
+            gx = px + i * gw + gw * 0.10
+            for j, (name, vs) in enumerate(sers):
+                v = vs[i] if i < len(vs) else None
+                if not v:
+                    continue
+                y = pt + Y0(v)
+                p.append('<rect x="%.1f" y="%.1f" width="%.1f" '
+                         'height="%.1f" rx="2" fill="%s"><title>%s · %s: '
+                         '%s</title></rect>'
+                         % (gx + j * bw, y, max(bw - 2.5, 2.0),
+                            pt + ph - y, CHART_COLORS.get(name, "#57606A"),
+                            _esc(hd), _esc(name), _esc(fmt(v))))
+                if show_lbl:
+                    p.append('<text x="%.1f" y="%.1f" font-size="9" '
+                             'text-anchor="middle" class="sub" '
+                             'fill="#57606a">%s</text>'
+                             % (gx + j * bw + (bw - 2.5) / 2, y - 3,
+                                _esc(fmt(v))))
+            p.append('<text x="%.1f" y="%.1f" font-size="11" '
+                     'text-anchor="middle" class="main" fill="#1c1e21">'
+                     'c%s</text>' % (px + i * gw + gw / 2, pt + ph + 17,
+                                      _esc(str(cat))))
+    p.append("</svg>")
+    return "".join(p)
+
+
+def svg_panel_lines(panels: List[Tuple[str, List,
+                                       List[Tuple[str, List]]]],
+                    ylog: bool, fmt, title: str = "",
+                    w: int = 1080) -> str:
+    """Faceted polylines: one panel per scenario/unit, x = concurrency,
+    one line per tier series.  Shared Y scale + legend; None values split
+    a line into segments; point labels alternate heights so sibling series
+    stay readable where lines converge."""
+    allv = [v for _hd, _cs, sers in panels
+            for _n, vs in sers for v in vs if v]
+    if not allv or not panels:
+        return ""
+    if max(len(cs) for _h, cs, _s in panels) < 2:
+        return ""
+    cols = min(len(panels), 3)
+    prow = (len(panels) + cols - 1) // cols
+    ml, mr, mt, mb = 58, 14, 46, 10
+    gap, ph, head_h, xlab = 26.0, 200.0, 20.0, 28.0
+    h = int(mt + prow * (head_h + ph + xlab + 6) + mb)
+    panel_w = (w - ml - mr - gap * (cols - 1)) / cols
+    Y0, ticks = _y_scale(allv, ylog, 0.0, ph,
+                         (0, max(allv) * (1.0 if ylog else 1.18)))
+    p = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
+         'style="width:100%%;max-width:%dpx;height:auto;font-family:%s">'
+         '<style>%s</style>' % (w, h, w, CHART_FONT, CHART_STYLE)]
+    if title:
+        p.append('<text x="%d" y="22" font-size="13" class="sub" '
+                 'fill="#57606a">%s</text>' % (ml, _esc(title)))
+    lx = w - mr
+    for name, _vs in reversed(panels[0][2]):
+        tw = 16 + 7 * len(name) + 18
+        lx -= tw
+        p.append('<rect x="%.1f" y="10" width="12" height="12" rx="2" '
+                 'fill="%s"/>' % (lx, CHART_COLORS.get(name, "#57606A")))
+        p.append('<text x="%.1f" y="20" font-size="12" class="main" '
+                 'fill="#1c1e21">%s</text>' % (lx + 16, _esc(name)))
+    for idx, (hd, cats, sers) in enumerate(panels):
+        r_, c_ = divmod(idx, cols)
+        px = ml + c_ * (panel_w + gap)
+        pt = mt + head_h + r_ * (head_h + ph + xlab + 6)
+        p.append('<text x="%.1f" y="%.1f" font-size="12" class="main" '
+                 'fill="#1c1e21">%s</text>' % (px, pt - 7, _esc(hd)))
+        for tv, lbl in ticks:
+            yy = Y0(tv)
+            if -0.5 <= yy <= ph + 0.5:
+                p.append('<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" '
+                         'class="grid" stroke="#d0d7de" stroke-width="1"/>'
+                         % (px, pt + yy, px + panel_w, pt + yy))
+                if c_ == 0:
+                    p.append('<text x="%d" y="%.1f" font-size="11" '
+                             'text-anchor="end" class="sub" fill="#57606a">'
+                             '%s</text>' % (ml - 8, pt + yy + 4, _esc(lbl)))
+        p.append('<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" '
+                 'class="axis" stroke="#8b949e" stroke-width="1.5"/>'
+                 % (px, pt + ph, px + panel_w, pt + ph))
+        n = len(cats)
+        pad = 26.0
+        xs = ([px + panel_w / 2] if n == 1 else
+              [px + pad + i * (panel_w - 2 * pad) / (n - 1)
+               for i in range(n)])
+        for j, (name, vs) in enumerate(sers):
+            color = CHART_COLORS.get(name, "#57606A")
+            seg: List[str] = []
+            for i in range(n):
+                v = vs[i] if i < len(vs) else None
+                if v:
+                    x, y = xs[i], pt + Y0(v)
+                    seg.append("%.1f,%.1f" % (x, y))
+                    p.append('<circle cx="%.1f" cy="%.1f" r="3.2" '
+                             'fill="%s"><title>%s · %s · c%s: %s</title>'
+                             '</circle>'
+                             % (x, y, color, _esc(hd), _esc(name),
+                                _esc(str(cats[i])), _esc(fmt(v))))
+                    continue
+                if len(seg) > 1:
+                    p.append('<polyline points="%s" fill="none" '
+                             'stroke="%s" stroke-width="2.2"/>'
+                             % (" ".join(seg), color))
+                seg = []
+            if len(seg) > 1:
+                p.append('<polyline points="%s" fill="none" '
+                         'stroke="%s" stroke-width="2.2"/>'
+                         % (" ".join(seg), color))
+        if n <= 8:
+            # per-concurrency label slots: stacked top-down so converging
+            # lines never overlap; labels take their series colour
+            for i in range(n):
+                col = []
+                for name, vs in sers:
+                    v = vs[i] if i < len(vs) else None
+                    if v:
+                        col.append((Y0(v), name, v))
+                col.sort()
+                prev = None
+                for yy, name, v in col:
+                    ly = pt + yy - 9
+                    if prev is not None and ly < prev + 11.0:
+                        ly = prev + 11.0
+                    p.append('<text x="%.1f" y="%.1f" font-size="9.5" '
+                             'text-anchor="middle" class="sub" fill="%s">'
+                             '%s</text>'
+                             % (xs[i], ly, CHART_COLORS.get(name, "#57606A"),
+                                _esc(fmt(v))))
+                    prev = ly
+        for i, cat in enumerate(cats):
+            p.append('<text x="%.1f" y="%.1f" font-size="11" '
+                     'text-anchor="middle" class="main" fill="#1c1e21">'
+                     'c%s</text>' % (xs[i], pt + ph + 17, _esc(str(cat))))
+    p.append("</svg>")
+    return "".join(p)
+
+
 def svg_lines(xcats: List[str], series: List[Tuple[str, List]], ylog: bool,
               title: str = "", w: int = 1080, h: int = 380) -> str:
     vals = [v for _n, vs in series for v in vs if v]
@@ -841,15 +1038,12 @@ def _chart_rows(args, cells, order):
     return shown, rows
 
 
-def _sweep_slug(scen: Optional[str], length: int, decode: int) -> str:
-    base = scen or ("len%dxd%d" % (length, decode))
-    return re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-") or "cell"
-
-
 def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
     """Deterministic SVG charts for this run -> {relpath: svg text}.
-    Cross-unit charts use the reference (lowest) concurrency; units spanning
-    several concurrencies also get per-unit sweep charts.  Charts without
+    Benefit charts (TTFT bars/speedup, total-latency speedup) facet per
+    scenario and cover every swept concurrency when >1 concurrency ran;
+    single-concurrency runs keep the flat cross-unit layout.  Secondary
+    cross-charts use the reference (lowest) concurrency.  Charts without
     data are omitted (the renderer embeds only the keys present)."""
     shown, rows = _chart_rows(args, cells, order)
     out: Dict[str, str] = {}
@@ -877,19 +1071,63 @@ def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
             series.append((l, vals))
         return series
 
-    # 1) TTFT grouped bars (log axis: spans 100ms..20s)
-    series = [("recompute", ser("ttft"))] + \
-             [(l, ser("ttft", l)) for l in shown]
-    svg = svg_grouped_bars(cats, series, True, _fmt_s,
-                           "TTFT 按单元 × 层（对数轴）")
+    # scenario facets shared by every panel chart; multi = sweep of >1
+    # concurrency (single concurrency keeps the flat cross-unit layout)
+    groups: Dict[tuple, List[dict]] = {}
+    for r in rows:
+        groups.setdefault(r["group"], []).append(r)
+    multi = len({r["conc"] for r in rows}) > 1
+    facets: List[Tuple[str, List[dict]]] = []
+    for gkey, rs in groups.items():
+        sc, length, decode = gkey
+        glabel = (args.scenario_labels.get(sc, sc) if sc
+                  else "len %d tok×d%d" % (length, decode))
+        facets.append((glabel, sorted(rs, key=lambda r: r["conc"])))
+
+    def fcats(rs):
+        return [r["conc"] for r in rs]
+
+    def fser(key, rs, layer=None):
+        vals = []
+        for r in rs:
+            src = r["rec"] if layer is None else r["layers"].get(layer)
+            vals.append(src.get(key) if src else None)
+        return vals
+
+    # 1) TTFT bars: facet per scenario, one cluster per concurrency
+    if multi:
+        panels = [(gl, fcats(rs),
+                   [("recompute", fser("ttft", rs))] +
+                   [(l, fser("ttft", rs, l)) for l in shown])
+                  for gl, rs in facets]
+        svg = svg_panel_bars(panels, True, _fmt_s,
+                             "TTFT 按场景分面 × 并发聚柱 × 层（对数轴）")
+    else:
+        series = [("recompute", ser("ttft"))] + \
+                 [(l, ser("ttft", l)) for l in shown]
+        svg = svg_grouped_bars(cats, series, True, _fmt_s,
+                               "TTFT 按单元 × 层（对数轴）")
     if svg:
         out["ttft-bars.svg"] = svg
-    # 2) TTFT speedup bars (linear)
-    series = [(l, ser("spx", l)) for l in shown]
-    svg = svg_grouped_bars(cats, series, False, _fmt_x,
-                           "TTFT 加速倍数 vs 重算（×）")
-    if svg:
-        out["ttft-speedup-bars.svg"] = svg
+    # 2) TTFT speedup bars + 2b) speedup-vs-concurrency polylines
+    if multi:
+        panels = [(gl, fcats(rs),
+                   [(l, fser("spx", rs, l)) for l in shown])
+                  for gl, rs in facets]
+        svg = svg_panel_bars(panels, False, _fmt_x,
+                             "TTFT 加速倍数 vs 重算 · 场景分面 × 并发")
+        if svg:
+            out["ttft-speedup-bars.svg"] = svg
+        svg = svg_panel_lines(panels, False, _fmt_x,
+                              "TTFT 加速倍数随并发走势（每层一条折线）")
+        if svg:
+            out["ttft-speedup-vs-conc.svg"] = svg
+    else:
+        series = [(l, ser("spx", l)) for l in shown]
+        svg = svg_grouped_bars(cats, series, False, _fmt_x,
+                               "TTFT 加速倍数 vs 重算（×）")
+        if svg:
+            out["ttft-speedup-bars.svg"] = svg
     # 3) TTFT trend vs context length (log lines, x sorted by length)
     rows_s = sorted(rows_ref, key=lambda r: r["sort"])
     cats_s = [r["label"] for r in rows_s]
@@ -905,11 +1143,22 @@ def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
                            "TPOT 每输出 token 耗时（ms）——层间应基本持平")
     if svg:
         out["tpot-bars.svg"] = svg
-    # 5) end-to-end total-latency speedup bars
-    svg = svg_grouped_bars(cats, totx(rows_ref), False, _fmt_x,
-                           "端到端总时延加速 vs 重算（×）")
-    if svg:
-        out["total-bars.svg"] = svg
+    # 5) end-to-end total-latency speedup bars + 5b) vs-concurrency lines
+    if multi:
+        panels = [(gl, fcats(rs), totx(rs)) for gl, rs in facets]
+        svg = svg_panel_bars(panels, False, _fmt_x,
+                             "端到端总时延加速 vs 重算 · 场景分面 × 并发")
+        if svg:
+            out["total-bars.svg"] = svg
+        svg = svg_panel_lines(panels, False, _fmt_x,
+                              "端到端总时延加速随并发走势（每层一条折线）")
+        if svg:
+            out["total-speedup-vs-conc.svg"] = svg
+    else:
+        svg = svg_grouped_bars(cats, totx(rows_ref), False, _fmt_x,
+                               "端到端总时延加速 vs 重算（×）")
+        if svg:
+            out["total-bars.svg"] = svg
     # 6) wall-caliber decode throughput bars
     series = [("recompute", ser("dtps"))] + \
              [(l, ser("dtps", l)) for l in shown]
@@ -923,30 +1172,8 @@ def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
                            "端到端 prefill 吞吐（prompt tok/s，wall 口径）")
     if svg:
         out["prefill-tps-bars.svg"] = svg
-    # 7) per-unit concurrency sweeps (only when >1 concurrency present)
-    groups: Dict[tuple, List[dict]] = {}
-    for r in rows:
-        groups.setdefault(r["group"], []).append(r)
-    for gkey, rs in groups.items():
-        if len(rs) < 2:
-            continue
-        rs = sorted(rs, key=lambda r: r["conc"])
-        sc, length, decode = gkey
-        glabel = (args.scenario_labels.get(sc, sc) if sc
-                  else "len %d tok×d%d" % (length, decode))
-        slug = _sweep_slug(sc, length, decode)
-        cats = ["c%d" % r["conc"] for r in rs]
-        series = [("recompute", [r["rec"].get("ttft") for r in rs])] + \
-                 [(l, [(r["layers"].get(l) or {}).get("ttft")
-                       for r in rs]) for l in shown]
-        svg = svg_grouped_bars(cats, series, True, _fmt_s,
-                               "TTFT 并发扫描 · %s（对数轴）" % glabel)
-        if svg:
-            out["sweep-%s-ttft.svg" % slug] = svg
-        svg = svg_grouped_bars(cats, totx(rs), False, _fmt_x,
-                               "总时延加速并发扫描 · %s" % glabel)
-        if svg:
-            out["sweep-%s-total.svg" % slug] = svg
+    # 7) per-unit concurrency sweeps: superseded by the scenario-facet
+    #    panels above (every concurrency is on every main chart now).
     return {"charts/%s/%s" % (stamp, k): v for k, v in out.items()}
 
 
@@ -1013,6 +1240,7 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
             gorder.append(key)
         groups[key].append((cell, conc, decode))
     ref_conc = min(c for _g in groups.values() for _cl, c, _dd in _g)
+    all_conc = sorted({c for _g in groups.values() for _cl, c, _dd in _g})
 
     # ---- derived summary stats (over every cell) --------------------------
     per_x: Dict[str, List[float]] = {l: [] for l in shown}
@@ -1053,9 +1281,15 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
         return "%.2f×" % lo if lo == hi else "%.2f–%.2f×" % (lo, hi)
 
     def _cross(keys_alt):
-        """Cross-unit comparison block (reference concurrency)."""
-        A("跨%s对比（参考并发 %d，每请求最干净视图；完整并发扫描见下方各"
-          "小节）。" % (unit, ref_conc))
+        """Cross-unit comparison block: scenario facets × all concurrencies
+        when sweeping, flat reference-concurrency view otherwise."""
+        if len(all_conc) > 1:
+            A("跨%s对比（覆盖全部并发 %s：每个%s一个分面，分面内柱组/折线"
+              "按并发排布——场景差异看分面间，并发走势看分面内；TPOT、吞吐"
+              "与长度走势图取参考并发 %d 行）。"
+              % (unit, "/".join(str(c) for c in all_conc), unit, ref_conc))
+        else:
+            A("跨%s对比（并发 %d，每请求最干净视图）。" % (unit, ref_conc))
         A("")
         for key, alt in keys_alt:
             rp = "charts/%s/%s" % (stamp, key)
@@ -1143,8 +1377,10 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     A("## 2. 一、TTFT 收益分析")
     A("")
     _cross((("ttft-bars.svg",
-             "图：TTFT 分组柱状图（对数轴）——重算 vs 各层命中"),
-            ("ttft-speedup-bars.svg", "图：TTFT 加速倍数 vs 重算"),
+             "图：TTFT · 场景分面 × 并发聚柱 × 层（对数轴）"),
+            ("ttft-speedup-bars.svg", "图：TTFT 加速倍数 · 场景 × 并发"),
+            ("ttft-speedup-vs-conc.svg",
+             "图：TTFT 加速倍数随并发走势（每层一条折线）"),
             ("ttft-trend.svg", "图：TTFT 随上下文长度走势（对数轴）"),
             ("prefill-tps-bars.svg",
              "图：端到端 prefill 吞吐（wall 口径）")))
@@ -1198,11 +1434,6 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
             A("| %d | %s | %s |"
               % (conc, _f0(mps) if mps else "—", " | ".join(row_cells)))
         A("")
-        slug = _sweep_slug(scen, length, decode)
-        rp = "charts/%s/sweep-%s-ttft.svg" % (stamp, slug)
-        if rp in charts:
-            A("![图：TTFT 并发扫描（对数轴）](%s)" % rp)
-            A("")
         for cell, conc, _decode in members:
             for line in verdict_lines(cells[cell]["benefits"]):
                 A("- **并发 %d** — %s" % (conc, line))
@@ -1286,7 +1517,9 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     # ---- 4. 端到端总收益 ----------------------------------------------------
     A("## 4. 三、端到端总收益分析")
     A("")
-    _cross((("total-bars.svg", "图：端到端总时延加速 vs 重算"),))
+    _cross((("total-bars.svg", "图：端到端总时延加速 · 场景分面 × 并发"),
+            ("total-speedup-vs-conc.svg",
+             "图：端到端总时延加速随并发走势（每层一条折线）")))
     for gi, gkey in enumerate(gorder, 1):
         members, label = _ghead(gi, gkey, 4)
         A("总时延 = 单请求端到端时延（服务端 `latency_ms.mean`，≈ TTFT + "
@@ -1312,11 +1545,6 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
             A("| %d | %s | %s |"
               % (conc, "%.1f" % mlat if mlat else "—", " | ".join(row_cells)))
         A("")
-        slug = _sweep_slug(gkey[0], gkey[1], gkey[2])
-        rp = "charts/%s/sweep-%s-total.svg" % (stamp, slug)
-        if rp in charts:
-            A("![图：端到端总时延加速并发扫描](%s)" % rp)
-            A("")
         if g_latx:
             lo, hi = min(g_latx), max(g_latx)
             A("- 结论：总时延加速 %s。收益占整请求的比例由 prefill 占比"
@@ -1362,8 +1590,9 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
       "大；decode 越长首段节省占比越小，两个 × 向 1 收敛；纯解码速度各层同"
       "速（TPOT≈恒定）。")
     A("- 图表：`runs/charts/%s/*.svg` 由本报告数据确定性生成（纯 SVG，无外"
-      "部依赖，暗色自适应）；并发扫描图仅在并发数 >1 时生成；跨%s对比图取"
-      "参考并发（最低并发）行。" % (stamp, unit))
+      "部依赖，暗色自适应）；多并发时 TTFT/总时延主图按「每场景一个分面、分"
+      "面内按并发聚柱/走线」组织，收益随并发的变化另有折线图；TPOT、吞吐与"
+      "长度走势图取参考并发（最低并发）行。" % (stamp,))
     A("- 数据文件：`runs/` 下同戳 `.json`（结构化全量，schema /4）与每轮 "
       "`.analysis.json`（逐请求明细 + tier 证据）。")
     A("")
