@@ -1377,7 +1377,9 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
              if m["scenario"] != "drop"]
     pref = _common_prefix(names)
     if pref:
-        A("文件名公共前缀 `%s` 已省略；place-* 行为挤层冷跑（其 TTFT 非测"
+        A("文件名公共前缀 `%s`、行内已给出的组合/轮/repeat、以及本轮结束"
+          "时刻的日期（=运行戳）均已省略；点文件名直接打开该轮 analysis 回"
+          "执（本页由 runs/ 目录提供）。place-* 行为挤层冷跑（其 TTFT 非测"
           "量数据，tier 为冷值属预期）。" % pref)
         A("")
     A("| 组合 | 轮 | repeat | 归属 tier | cached/输入 tok | TTFT (ms) "
@@ -1388,13 +1390,19 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
             if m["scenario"] == "drop":
                 continue
             nm = Path(m["analysis_path"]).name
-            A("| %s | %s | %d | %s%s | %s/%s | %s | `%s` |"
+            shown = nm[len(pref):] if pref else nm
+            marker = "-r%d-" % m["repeat"]
+            cut = shown.find(marker)
+            if cut != -1:
+                shown = shown[cut + len(marker):]
+            # run date is implied by the stamp header: keep HHMMSS only
+            shown = re.sub(r"\d{8}-(\d{6})", r"\1", shown)
+            A("| %s | %s | %d | %s%s | %s/%s | %s | [`%s`](./%s) |"
               % (cell, m["scenario"], m["repeat"],
                  ",".join(m["tiers"]) or "-",
                  "" if m["tier_ok"] else " ⚠",
                  m["cached_total"], m["prompt_tokens"],
-                 _dash(m["ttft_mean_ms"]),
-                 nm[len(pref):] if pref else nm))
+                 _dash(m["ttft_mean_ms"]), shown, nm))
     A("")
     gates = [m for cell, _sc, _l, _c, _d in order
              for m in cells[cell]["measurements"]
@@ -1445,6 +1453,8 @@ def md_to_html(md: str) -> str:
         esc = html_mod.escape(text, quote=False)
         esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
         esc = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", esc)
+        esc = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)",
+                     r'<a href="\2">\1</a>', esc)
         return esc
 
     for line in md.splitlines():
@@ -1517,7 +1527,10 @@ th { background: #eef2f8; }
 tbody tr:nth-child(even) { background: #f3f5f8; }
 code { background: #eef1f4; border-radius: 4px; padding: 1px 5px;
        font: 0.85em ui-monospace, 'SF Mono', Menlo, monospace;
-       word-break: break-all; }
+       overflow-wrap: anywhere; }
+td:last-child code { white-space: nowrap; }
+a { color: #2f6feb; text-decoration: none; }
+a:hover { text-decoration: underline; }
 ul { padding-left: 22px; }
 .chart { border: 1px solid #d0d7de; border-radius: 8px; background: #fff;
         padding: 6px; }
@@ -1532,6 +1545,7 @@ ul { padding-left: 22px; }
   th { background: #1d2733; } th, td { border-color: #30363d; }
   tbody tr:nth-child(even) { background: #151b23; }
   code { background: #21262d; } .meta { color: #8b949e; }
+  a { color: #58a6ff; }
   .chart { border-color: #30363d; background: #0d1117; }
 }
 """
