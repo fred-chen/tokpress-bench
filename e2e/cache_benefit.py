@@ -27,7 +27,7 @@ each group the three benefit classes are sub-sections (TTFT / decode
 TPOT / end-to-end total latency), each a concurrency-rowed matrix;
 cross-unit comparison charts live in their own section at the
 reference (lowest) concurrency.  Default concurrency sweep is
-1/2/4/8/16/32 (--concurrency narrows it).  Deterministic SVG charts
+1/4/16 (--concurrency overrides).  Deterministic SVG charts
 (grouped bars, log-axis trend lines) under runs/charts/<stamp>/,
 dark-mode aware.
 
@@ -66,9 +66,9 @@ KVPRESS = ROOT / "kvpress"
 RUNS = ROOT / "runs"
 
 LAYERS = ("device", "host", "storage")
-# default concurrency sweep: per-request latency (1) up to deep queueing
-# (32); narrow with --concurrency for quick runs
-DEFAULT_CONCURRENCY = [1, 2, 4, 8, 16, 32]
+# default concurrency sweep: single-request latency (1), moderate batch
+# (4) and deep queueing (16); narrow or widen with --concurrency
+DEFAULT_CONCURRENCY = [1, 4, 16]
 SCENARIOS = ("miss",) + LAYERS
 # measured rounds reported in the tier tables (warm/place are informational)
 MEASURED = SCENARIOS
@@ -1262,8 +1262,10 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
       "冷跑同批数据得 recompute 基线 → 以 `--cache-layer X` 把同一前缀挤入"
       "第 X 层（放置轮，本身是冷跑，不计入结果）→ 紧随其后的不带任何 flag "
       "的测量轮读取命中；device 命中另有紧邻预热轮。所有 TTFT 均来自测量轮。"
-      "并发扫描 = 同一组数据以 num_requests=1/2/4/8/16/32 各跑一遍（可用 "
-      "`--concurrency` 收窄）。")
+      "并发扫描 = 同一组数据以 num_requests=%s 各跑一遍（缺省 %s，"
+      "`--concurrency` 可覆盖）。"
+      % ("/".join(str(x) for x in args.concurrency_list),
+         "/".join(str(x) for x in DEFAULT_CONCURRENCY)))
     A("- 三类指标：TTFT = 首 token 时延（`ttft_ms.mean`）；TPOT = 每输出 "
       "token 耗时（`tpot_ms.mean`）；总时延 = 单请求端到端（`latency_ms."
       "mean`）；prefill/decode tok/s = prompt/completion ÷ wall（服务端实"
