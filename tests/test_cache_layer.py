@@ -192,6 +192,33 @@ def test_cache_layer_host_budget_gate_refuses(workdir, dataset):
         srv.stop()
 
 
+def test_cache_layer_storage_transits_tiny_host(workdir, dataset):
+    # storage target: L2 is a conveyor, not a residency tier. A host far
+    # too small to hold warm+fillers must NOT trigger the residency refusal
+    # (that gate exists only for --cache-layer host); pages flow through L2
+    # into L3 under write_back, which backs up before freeing.
+    srv = MockEngine("sglang", ["--device-capacity", "128",
+                                "--host-capacity", "40",
+                                "--write-policy", "write_back"])
+    try:
+        config = _experiment(workdir / "e.toml", dataset, srv.endpoint,
+                             "cl-transit")
+        proc = _run(workdir, "run", "--config", str(config), "--cache-layer",
+                    "storage", "--filler-chunk", "32")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        doc = json.loads(sorted(
+            workdir.glob("runs/kvpress-cache-layer-cl-transit-*.json"
+                         ))[-1].read_text())
+        assert doc.get("host_transit") is True
+        assert any("TRANSIT" in w for w in doc["warnings"])
+        assert not any("cannot absorb" in w for w in doc["warnings"])
+        assert doc["method"] == "eviction-fill+drop_cache"
+        assert doc["drop_cache"]["ok"] is True
+        assert doc["achieved"] == "dropped"
+    finally:
+        srv.stop()
+
+
 def test_run_cache_layer_storage_uses_drop_cache(workdir, dataset,
                                                  small_sglang):
     config = _experiment(workdir / "e.toml", dataset, small_sglang.endpoint,

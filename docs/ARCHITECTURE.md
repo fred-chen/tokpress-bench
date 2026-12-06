@@ -129,9 +129,16 @@ reserve_tokens/reason`；具体公式留在 adaptor，驱动层不出现引擎�
   warm 窗口之外的 dataset 行（不需要也无法枚举引擎里 warm 的完整集合）；整行
   已缓存的行跳过，部分命中照常计入。验证是严格 host 判定
   （`device==0 且 host>0`）；落到 L3 记 `past_host`。
-- **storage**：不灌 filler，走 control 的 `drop_cache`（SGLang `/flush_cache`
-  在 PD router 上广播全部 worker；device+host 失效、L3 存活）。vLLM 无
-  storage 层，能力门直接拒绝。
+- **storage**：按 `hicache_write_policy` 分流。write_through：备份在 warm
+  请求完成时已在途，直接 `drop_cache`（SGLang `/flush_cache` 在 PD router 上
+  广播全部 worker；device+host 失效、L3 存活）。write_back：先按 host 方式
+  挤出（写回 ack 链接 L3 备份），备份落盘后再 drop——drop 的耐心随写入量
+  放大（flush 门禁在 `ongoing_backup>0` 时拒绝，重试至预算耗尽）。**L2 对
+  storage 目标是中转（conveyor）不是驻留层**：write_back 驱逐 L2 前先写
+  L3，因此 host 容不下 warm+fillers 也放行（回执 `host_transit: true` +
+  warning）；L2 驻留容量门禁只对 `--cache-layer host` 生效（驻留是它的
+  语义本身）。storage 的真实上限是 L3 容量，由下一次无 flag 回放的 tier
+  列证明，不在此处臆测。vLLM 无 storage 层，能力门直接拒绝。
 
 SGLang 验证走 `cached_tokens_details`；vLLM 没有层级，只比较
 `kv_offload_load_bytes_total` 增量。HBM 里会留下 filler，这是淘汰式挤出的固有

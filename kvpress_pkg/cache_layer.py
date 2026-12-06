@@ -19,6 +19,10 @@ implements the placement itself:
                 eviction happens -- and the write-back ack chains the L3
                 backup then -- so kvpress squeezes like ``host`` first, waits
                 for the backups, and only then drops device+host.
+                The host tier is TRANSIT for storage placement: L2 need not
+                be able to hold the whole warm set (overflowing pages are
+                written back to L3 before the host frees them), so the L2
+                residency gate exists ONLY for ``--cache-layer host``.
 
 ``device`` (the default) leaves the run untouched.
 """
@@ -266,7 +270,8 @@ def _settle_device_gauges(experiment, detection, adaptor, tbase, api_key,
 
 def _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
                   api_key, insecure, row_count, row_len, offset, num_requests,
-                  warm_tokens, stamp, base_label, warnings, verbose) -> None:
+                  warm_tokens, stamp, base_label, warnings, verbose,
+                  target: str = "host") -> None:
     run_cfg = experiment["run"]
     doc["method"] = "eviction-fill"
     state = _settle_device_gauges(experiment, detection, adaptor, tbase, api_key,
@@ -295,25 +300,43 @@ def _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
     if not state.estimated and state.host_total and \
             state.host_used + plan.target_tokens + warm_tokens > \
             state.host_total:
-        # write_through makes every filler token land in L2 at insert time
-        # and the warm copy is the OLDEST host entry (written before the
-        # fillers, never refreshed by device hits): any host overflow at all
-        # evicts the target first. This is arithmetic, not a race -- refuse
-        # instead of guaranteeing an L3 landing the user did not ask for.
-        raise SystemExit(
+        if target == "storage":
+            # Residency is not the goal here: the host tier is a conveyor.
+            # Under write_back an L2 eviction writes the page to the storage
+            # backend BEFORE freeing it, so warm and filler pages flow
+            # through L2 into L3 regardless of how small L2 is.  The only
+            # real ceiling is L3 capacity -- proven by the next replay's
+            # tier column, not guessable here.
+            warnings.append(
+                "host tier is TRANSIT for storage placement: host_used %s + "
+                "fillers %s + warm %s > host_total %s; pages flow through L2 "
+                "into L3 (write_back backs up before freeing). No L2 "
+                "residency is required; L3 capacity is the only ceiling and "
+                "the next run WITHOUT --cache-layer proves the landing tier."
+                % (state.host_used, plan.target_tokens, warm_tokens,
+                   state.host_total))
+            doc["host_transit"] = True
+        else:
+            # write_through makes every filler token land in L2 at insert
+            # time and the warm copy is the OLDEST host entry (written
+            # before the fillers, never refreshed by device hits): any host
+            # overflow at all evicts the target first. This is arithmetic,
+            # not a race -- refuse instead of guaranteeing an L3 landing the
+            # user did not ask for.
+            raise SystemExit(
             "host tier cannot absorb the squeeze: host_used %s + fillers %s "
             "+ warm %s > host_total %s. Start from a clean cache (default "
             "preflush was %s) or size L2 larger (--hicache-size / "
             "--hicache-ratio > device pool + warm); on a write_through "
             "deployment there is no smaller squeeze that also evicts the "
             "warm rows. --no-cache-preflush does not lift this gate."
-            % (state.host_used, plan.target_tokens, warm_tokens,
-               state.host_total,
-               "skipped (--no-cache-preflush)"
-               if run_cfg.get("cache_preflush") is False
-               else ("a pre-run drop_cache ran but the host still does not "
-                     "fit" if run_cfg.get("preflush_audit")
-                     else "not applicable")))
+                % (state.host_used, plan.target_tokens, warm_tokens,
+                   state.host_total,
+                   "skipped (--no-cache-preflush)"
+                   if run_cfg.get("cache_preflush") is False
+                   else ("a pre-run drop_cache ran but the host still does "
+                         "not fit" if run_cfg.get("preflush_audit")
+                         else "not applicable")))
     if plan.target_tokens <= 0:
         doc["achieved"] = "nothing-to-squeeze"
         warnings.append("device cache is empty; nothing to squeeze")
@@ -357,7 +380,7 @@ def _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
                           min(chunk, plan.target_tokens - allocated))
         per_request -= per_request % plan.block_size
         per_request = max(plan.block_size, per_request)
-        if host_churn_budget is not None and \
+        if host_churn_budget is not None and target != "storage" and \
                 served_total + per_request > host_churn_budget:
             warnings.append(
                 "stopped fillers at %d/%d target tokens: the host tier "
@@ -500,7 +523,7 @@ def _squeeze_to_storage(experiment, detection, adaptor, doc, endpoint, tbase,
     _squeeze_host(experiment, detection, adaptor, doc, endpoint, tbase,
                   api_key, insecure, row_count, row_len, offset,
                   num_requests, warm_tokens, stamp, base_label, warnings,
-                  verbose)
+                  verbose, target="storage")
     doc["method"] = "eviction-fill+drop_cache"
     achieved = doc.get("achieved")
     if achieved in (None, "failed"):
@@ -514,23 +537,32 @@ def _squeeze_to_storage(experiment, detection, adaptor, doc, endpoint, tbase,
             "write_back: the squeeze was partial; any warm copy still in "
             "the device tier will be destroyed by drop_cache without ever "
             "reaching L3 (the next replay's tier column will show it)")
-    _log("waiting %.0fs for eviction-triggered L3 backups to land"
-         % SETTLE_BACKUP_S, verbose)
-    time.sleep(SETTLE_BACKUP_S)
+    # Backup patience scales with volume: the flush gate refuses while
+    # ongoing_backup > 0, so retry drops until this budget runs out.  Large
+    # transits (millions of tokens) need minutes, not the 3x5s default;
+    # small placements break out on the first successful drop anyway.
+    served = int((doc.get("filler") or {}).get("served_tokens") or 0)
+    budget_s = max(SETTLE_BACKUP_S + DROP_MAX_ATTEMPTS * DROP_RETRY_S,
+                   min(900.0, (warm_tokens + served) / 2000.0))
+    _log("waiting up to %.0fs for eviction-triggered L3 backups to land"
+         % budget_s, verbose)
+    deadline = time.time() + budget_s
+    time.sleep(min(SETTLE_BACKUP_S, budget_s))
     audit = None
     attempt = 0
-    for attempt in range(1, DROP_MAX_ATTEMPTS + 1):
+    while True:
+        attempt += 1
         audit = run_control(endpoint, "drop_cache", api_key=api_key,
                             insecure=insecure)
-        if audit.get("ok"):
+        if audit.get("ok") or time.time() >= deadline:
             break
-        if attempt < DROP_MAX_ATTEMPTS:
-            # the flush gate refuses while ongoing_backup > 0; give the
-            # still-writing L3 backups a moment and retry.
-            _log("drop_cache refused (attempt %d/%d): %s; retrying in %.0fs"
-                 % (attempt, DROP_MAX_ATTEMPTS, audit.get("error"),
-                    DROP_RETRY_S), verbose)
-            time.sleep(DROP_RETRY_S)
+        # the flush gate refuses while ongoing_backup > 0; give the
+        # still-writing L3 backups a moment and retry.
+        _log("drop_cache refused (attempt %d): %s; retrying in %.0fs "
+             "(backup budget %.0fs left)"
+             % (attempt, audit.get("error"), DROP_RETRY_S,
+                max(0.0, deadline - time.time())), verbose)
+        time.sleep(DROP_RETRY_S)
     doc["drop_cache"] = {
         "ok": bool(audit.get("ok")),
         "route": audit.get("route"),
@@ -540,8 +572,9 @@ def _squeeze_to_storage(experiment, detection, adaptor, doc, endpoint, tbase,
     }
     if not audit.get("ok"):
         doc["achieved"] = "failed"
-        warnings.append("drop_cache failed after %d attempts: %s"
-                        % (attempt, audit.get("error")))
+        warnings.append("drop_cache failed after %d attempts within %.0fs "
+                        "backup budget: %s"
+                        % (attempt, budget_s, audit.get("error")))
         return
     doc["achieved"] = "dropped"
     warnings.append("write_back: the warm KV was evicted to host (the "

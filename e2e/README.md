@@ -123,11 +123,12 @@ token，decode = 平均输出 token。
   768-token 尾块（8960）两次复现全量匹配（疑小尾节点并入备份链）。
   含义：结构性跳过（aligned<chunk 必 miss）正确；阈值之上贴近 chunk 的
   prompt 命中是部分覆盖（末 chunk 始终重算），阶梯 TTFT 是真实值。
-- **容量门禁降级**：引擎 cache-layer 预算门禁拒绝放置时（warm+fillers+
-  write-through 残留 > host 总量；实测 ai4090 conc 8×56k 的 storage 放置
-  1.52M > 1.31M），命中轮跳过、行标 `n/a（容量门禁）` 并附脚注——门禁
-  是引擎在容量上说真话，工具优雅降级而非中断；降 `--concurrency` 或
-  上下文可解锁该层。
+- **容量门禁降级**：host 放置是**驻留语义**（warm+fillers 必须容得下），
+  引擎预算门禁拒绝时（如 ai4090 host_total 1.31M 上 conc 8×56k）该层命中
+  轮跳过、行标 `—（容量门禁）`——优雅降级而非中断；降 `--concurrency`
+  可解锁。storage 放置是 **L2 中转语义**（kvpress 2026-12-06 起 host 容量
+  不再拒绝，页流经过 L2 进 L3），其上限是 L3 容量，由归属门禁的 tier
+  实测证明。
 - **运行时长**：decode 长度参与每一轮（miss/warm/device/place/命中都解码），
   sci 的 5,000 token × 8 并发 × 7 轮是小时级 cell；做全遍历前先用
   `--dry-plan` 看步数、按场景子集拆分。

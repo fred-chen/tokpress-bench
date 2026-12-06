@@ -1265,9 +1265,10 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
       "匹配（2026-12-05 探针实测：8128→0 命中、8960→全中、≥10240 匹配至最"
       "后一个 prefill chunk 之前，见 runs/probe-chunk-gate*.log），故跳过"
       "其放置/命中轮；device 层按页匹配，不受影响。")
-    A("- 容量门禁 “—”：并发×上下文过大时引擎 cache-layer 预算门禁拒绝放置"
-      "（warm + fillers + 写穿残留 > host 总量），该层未测；并发越高越容易"
-      "触发（如 56k 上下文 ≥8 并发）。")
+    A("- 容量门禁 “—”：host 放置是驻留语义，warm+fillers+残留 > host 总"
+      "量时引擎预算门禁拒绝，该层未测，降并发可解锁。storage 放置是 L2 中"
+      "转语义（write_back 先备份到 L3 再释放 L2 页），不受 host 容量门禁"
+      "约束；其上限是 L3 容量，由归属 tier 实测证明。")
     A("- 吞吐收敛：命中轮 wall 少整段重算，prefill × 与 decode × 同时被放"
       "大；decode 越长首段节省占比越小，两个 × 向 1 收敛；纯解码速度各层同"
       "速（TPOT≈恒定）。")
