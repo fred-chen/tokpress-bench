@@ -89,10 +89,13 @@ def test_build_steps_shape_and_unique_labels():
     assert len(measures) == 3 * 3          # profiles x concurrency
     labels = [s["label"] for s in steps if s.get("label")]
     assert len(labels) == len(set(labels)), "labels must be unique"
-    # every cell is prefixed by its own cold reset
+    # each execution unit starts with its own cold reset (control carries
+    # the settle/grace the executor applies before the first warm step)
     kinds = [s["kind"] for s in steps]
     assert kinds.count("control") == kinds.count("measure") == 9
-    assert kinds.count("wait") == 2 * kinds.count("measure")
+    assert "wait" not in kinds
+    ctrl = [s for s in steps if s["kind"] == "control"][0]
+    assert ctrl["grace"] == 15 and ctrl["settle"] == 5
 
 
 def test_build_steps_chunks_the_warm_phase():
@@ -102,6 +105,9 @@ def test_build_steps_chunks_the_warm_phase():
     # K(l2)=31 at C=64 -> 8 + 8 + 8 + 7
     assert [s["n"] for s in warms] == [8, 8, 8, 7]
     assert [s["offset"] for s in warms] == [0, 8, 16, 24]
+    # each warm chunk knows its row floor: rows below it are warm by now,
+    # a hit at row >= floor inside the chunk is impossible after a purge
+    assert [s["warm"] for s in warms] == [0, 8, 16, 24]
     assert steps[-1]["kind"] == "measure" and steps[-1]["n"] == 64
 
 
@@ -110,6 +116,7 @@ def test_build_steps_repeats_redo_the_whole_cell():
     two = cs.build_steps(_plan_args(concurrency=[4], profiles=["hbm"],
                                     repeats=2), "s")
     assert len(two) == 2 * len(one)
+    # repeat 2 re-issues its own cold reset + warm + measure, not a re-measure
     # repeats re-run the cold reset too (no warm-state reuse)
     assert [s["kind"] for s in two].count("control") == 2
     labels = [s["label"] for s in two if s.get("label")]
@@ -165,11 +172,154 @@ def test_parse_measurement_reads_samples_and_attributions(tmp_path,
     monkeypatch.setattr(cs, "ROOT", tmp_path)
     m = cs.parse_measurement(ap, warm=1)
     assert m["ttft_mean_ms"] == 300.0
+    assert m["false_hits"] == []           # row 1 is cold and IS a miss
     assert m["decode_tps_mean"] == pytest.approx(75.0)   # mean(100, 50)
     assert m["agg_tps"] == pytest.approx(7080.0)
     assert m["tier_counts"] == {"device": 1, "miss": 1}
     assert m["tier_tokens"]["device"] == 56000
     assert m["requests"] == 2
+
+
+def test_parse_measurement_flags_false_hits(tmp_path, monkeypatch):
+    """Rows at/after the warm floor that report a tier are contamination;
+    a warm round (warm=0) flags ANY hit."""
+    analysis = {
+        "run": {"summary": {"requests": 4}, "result_path": None},
+        "attributions": [
+            {"tier": "device", "cached_tokens": 10, "device": 10, "host": 0,
+             "storage": 0},
+            {"tier": "host", "cached_tokens": 10, "device": 0, "host": 10,
+             "storage": 0},
+            {"tier": "storage", "cached_tokens": 10, "device": 0, "host": 0,
+             "storage": 10},
+            {"tier": "miss", "cached_tokens": 0, "device": 0, "host": 0,
+             "storage": 0},
+        ],
+    }
+    ap = tmp_path / "kvpress-y.analysis.json"
+    ap.write_text(json.dumps(analysis), encoding="utf-8")
+    monkeypatch.setattr(cs, "ROOT", tmp_path)
+    # warm=1: rows 1..3 are cold rows; 1 and 2 hit => false; row 3 missed ok
+    assert cs.parse_measurement(ap, warm=1)["false_hits"] == [1, 2]
+    # warm=0 (a warm round): every hit is impossible after a purge
+    assert cs.parse_measurement(ap, warm=0)["false_hits"] == [0, 1, 2]
+    # warm=4: the wave is entirely warm by design; nothing is "cold"
+    assert cs.parse_measurement(ap, warm=4)["false_hits"] == []
+
+
+def _fake_main_args(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
+    monkeypatch.setattr(cs.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(cs, "probe_capacities", lambda ep, **kw: (
+        dict(CAPS, device_tokens=float(CAPS["device_tokens"])), "fake"))
+    out = tmp_path / "out"
+    out.mkdir()
+    return out
+
+
+def _mk_meas(requests, false_hits=None, tiers=None):
+    n = requests
+    return {"requests": n, "ok": n, "ttft_mean_ms": 300.0,
+            "ttft_p50_ms": 300.0, "ttft_p95_ms": 400.0, "ttft_max_ms": 400.0,
+            "wall_mean_ms": 9000.0, "wall_p50_ms": 9000.0,
+            "wall_p95_ms": 10000.0, "tpot_mean_ms": 12.0,
+            "decode_tps_mean": 80.0, "decode_tps_wall": 80.0,
+            "prefill_tps_wall": 7000.0, "agg_tps": 7080.0,
+            "per_req_wall_mean": 9000.0, "per_req_ttft_mean": 300.0,
+            "wall_s": 12.0, "rps": 0.5, "prompt_tokens_total": n * PER_REQ,
+            "cached_tokens_total": 0, "cache_hit_token_rate": 0.0,
+            "tiers": tiers or ["miss"] * n,
+            "false_hits": list(false_hits or []),
+            "tier_counts": cs._count(tiers or ["miss"] * n),
+            "tier_tokens": {"device": 0, "host": 0, "storage": 0},
+            "samples": n, "warnings": [],
+            "analysis_path": "runs/kvpress-fake.analysis.json",
+            "result_path": None}
+
+
+def test_main_clean_run_offline(tmp_path, monkeypatch):
+    """Whole main() with run_step faked: one unit, no contamination."""
+    _fake_main_args(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_run(args, step):
+        calls.append(step["kind"])
+        if step["kind"] == "control":
+            return {}
+        if step["kind"] == "warm":
+            return _mk_meas(step["n"])
+        return _mk_meas(step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+                  "--concurrency", "8"])
+    assert rc == 0
+    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
+                     .read_text(encoding="utf-8"))
+    cell = next(iter(doc["cells"].values()))
+    assert cell["hits"] == 0 and cell["false_hits"] == []
+    assert cell["measure"]["requests"] == 8
+    # control -> warm -> warm -> measure (K=8 at C=8, chunk 8 => one warm)
+    assert calls == ["control", "warm", "measure"]
+
+
+def test_executor_retries_contaminated_measure(tmp_path, monkeypatch):
+    """A hit on a cold row triggers re-purge + whole-unit re-run; the clean
+    second wave is what lands in the report, with the retry recorded."""
+    _fake_main_args(tmp_path, monkeypatch)
+    seen = {"measure": 0, "control": 0}
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            seen["control"] += 1
+            return {}
+        if step["kind"] == "warm":
+            return _mk_meas(step["n"])
+        seen["measure"] += 1
+        if seen["measure"] == 1:
+            return _mk_meas(step["n"], false_hits=[7],
+                            tiers=["miss"] * 7 + ["host"])
+        return _mk_meas(step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "l2",
+                  "--concurrency", "8", "--capacity", "l2=4"])
+    assert rc == 0
+    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
+                     .read_text(encoding="utf-8"))
+    cell = next(iter(doc["cells"].values()))
+    assert seen["control"] == 2 and seen["measure"] == 2
+    assert cell["false_hits"] == []          # the clean wave is kept
+    assert cell["hits"] == 0
+
+
+def test_executor_reports_unfixable_contamination(tmp_path, monkeypatch):
+    """After MAX_ATTEMPTS the contaminated wave is still reported, flagged,
+    and --strict exits 3."""
+    _fake_main_args(tmp_path, monkeypatch)
+    tries = {"measure": 0}
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            return {}
+        if step["kind"] == "warm":
+            return _mk_meas(step["n"])
+        tries["measure"] += 1
+        return _mk_meas(step["n"], false_hits=[7],
+                        tiers=["miss"] * 7 + ["device"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "l2",
+                  "--concurrency", "8", "--capacity", "l2=4", "--strict"])
+    assert rc == 3
+    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
+                     .read_text(encoding="utf-8"))
+    cell = next(iter(doc["cells"].values()))
+    assert tries["measure"] == 3             # 1 try + 2 repair retries
+    assert cell["false_hits"] == [7]
+    assert cell["contaminated"] >= 1
 
 
 # ----------------------------------------------------------------- report ---

@@ -263,13 +263,13 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
                 tag = "cap-%s-%s-%s" % (stamp, profile, scenario)
                 for rep in range(max(1, int(args.repeats))):
                     sfx = "" if rep == 0 else "-r%d" % rep
-                    steps.append({"kind": "wait", "cell": cell,
-                                  "seconds": args.settle, "rounds": 0})
+                    # one execution unit: cold reset -> warm -> measure.
+                    # the executor re-runs the WHOLE unit when either phase
+                    # proves the purge was incomplete (false hits).
                     steps.append({"kind": "control", "cell": cell,
                                   "label": "%s-c%d%s" % (tag, conc, sfx),
+                                  "settle": args.settle, "grace": args.grace,
                                   "rounds": 0})
-                    steps.append({"kind": "wait", "cell": cell,
-                                  "seconds": args.grace, "rounds": 0})
                     off = 0
                     chunk = max(1, int(args.warm_chunk))
                     while off < k:
@@ -277,7 +277,8 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
                         steps.append({"kind": "warm", "cell": cell,
                                       "label": "%s-c%d-w%d%s"
                                                % (tag, conc, off, sfx),
-                                      "offset": off, "n": n, "rounds": 0})
+                                      "offset": off, "n": n, "warm": off,
+                                      "rounds": 0})
                         off += n
                     steps.append({"kind": "measure", "cell": cell,
                                   "rep": rep,
@@ -368,7 +369,15 @@ def parse_cell(cell: str) -> Tuple[str, str, int, int, int]:
 
 
 def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
-    """Per-request metrics + tier evidence out of one kvpress analysis."""
+    """Per-request metrics + tier evidence out of one kvpress analysis.
+
+    ``false_hits`` is the contamination signal: requests at row >= warm
+    (never touched after the cold reset) that the server nonetheless
+    attributed to a cache tier.  warm rounds pass warm=0 so every hit in
+    them counts -- a warm round must recompute by construction, a hit
+    there proves a stale replica survived the purge.  attributions are
+    built in sample order (analysis.analyze_samples), so index == row.
+    """
     doc = json.loads(path.read_text(encoding="utf-8"))
     run = doc.get("run") or {}
     summary = run.get("summary") or {}
@@ -386,9 +395,9 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
                 samples = []
     ok_samples = [s for s in samples if s.get("ok")]
     tiers = [a.get("tier") for a in attribs]
-    tier_of = {}
-    for i, a in enumerate(attribs):
-        tier_of[i] = a.get("tier")
+    floor = int(warm or 0)
+    false_hits = [i for i, t in enumerate(tiers)
+                  if i >= floor and t not in (None, "miss")]
     hit_tokens = {tier: sum(int(a.get(tier) or 0) for a in attribs)
                   for tier in LAYER_ORDER}
     ttft = summary.get("ttft_ms") or {}
@@ -430,6 +439,7 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
         "cached_tokens_total": summary.get("cached_tokens_total"),
         "cache_hit_token_rate": summary.get("cache_hit_token_rate"),
         "tiers": tiers,
+        "false_hits": false_hits,
         "tier_counts": _count(tiers),
         "tier_tokens": hit_tokens,
         "samples": len(samples),
@@ -474,6 +484,8 @@ def summarise_cell(cell: str, profile: str, scenario: str, conc: int,
                    measure: Dict[str, Any]) -> Dict[str, Any]:
     hits = _hits(measure, profile)
     beyond = _beyond(measure, profile)
+    contam = sum(1 for m in runs if m.get("false_hits")) \
+        + (1 if measure.get("false_hits") else 0)
     return {
         "cell": cell,
         "scenario": scenario,
@@ -485,6 +497,8 @@ def summarise_cell(cell: str, profile: str, scenario: str, conc: int,
         "hits": hits,
         "nohit": max(0, int(measure.get("requests") or 0) - hits),
         "beyond": beyond,
+        "false_hits": list(measure.get("false_hits") or []),
+        "contaminated": contam,
         "all_served": hits >= int(measure.get("requests") or 0) > 0,
     }
 
@@ -616,17 +630,26 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
             row.append(cb._fmt_i(m.get("agg_tps")))
         A(lines, "| %s |" % " | ".join(row))
     A(lines, "")
-    A(lines, "「命中」= 逐请求 tier 归属落在该档允许层内的请求数；越界的命中"
-      "（hbm 档却报 host 等）以 ⚠ 标注——说明预热数超出容量推算。")
+    A(lines, "「命中」= 逐请求 tier 归属落在该档允许层内的请求数。**⚠ 的两种"
+      "含义**：(a) 越界命中——hbm 档却报 host 等，说明预热数超出容量推算；"
+      "(b) 假命中——第 K 行之后本应无副本的请求报了命中（或预热轮命中），"
+      "说明冷重置不彻底，自愈重试后仍污染。两类都会使该格指标偏乐观，"
+      "详见 §6 的 false_hits。")
     A(lines, "")
 
     # ---- 5. method --------------------------------------------------------
     A(lines, "## 5. 五、方法与口径")
     A(lines, "")
-    A(lines, "- 每格流程：`drop_cache --include-storage` 清空三层 → settle "
-      "%ss → grace %ss → 预热前 K 个前缀（每块 ≤%d 行，**prefill-only**："
+    A(lines, "- 每格流程：`drop_cache --include-storage` 清空三层 → grace "
+      "%ss → 预热前 K 个前缀（每块 ≤%d 行，**prefill-only**："
       "`--decode-tokens 1`，命中只依赖前缀 KV）→ 并发 C 测量轮。"
-      % (args.settle, args.grace, args.warm_chunk))
+      % (args.grace, args.warm_chunk))
+    A(lines, "- 冷重置自愈：L3 清空是异步的且有竞态（实测 purge 返回 200 后 "
+      "仍可能 <30s 复活键）。协议内置两处**不可能命中**的信号：预热轮的每一行"
+      "都是 purge 后首碰（理应全 miss）、测量轮的第 K 行之后从未被发送过"
+      "（理应全 miss）。任何一处报了命中 ⇒ purge 不完整：等 30s 让在飞备份"
+      "落地 → 再 purge → 再等 grace → 整格重跑（上限 2 次）；仍污染则该格"
+      "带 false_hits 证据进报告并标 ⚠。")
     A(lines, "- 工作集：测量轮用 `--dataset-offset 0 --num-requests C`，"
       "**第 i 个请求用数据集第 i 行**，因此是 C 个不同前缀，不是同一前缀"
       "发 C 次——只有这样才能撑出容量压力。")
@@ -655,8 +678,10 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                                              PROFILES[c["profile"]]["label"],
                                              c["conc"])):
         m = cell["measure"]
-        A(lines, "| %s | %d | %s | %d/%d | %s | %s | %s | %s | %s | `%s` |"
-          % (PROFILES[cell["profile"]]["label"], cell["conc"],
+        A(lines, "| %s%s | %d | %s | %d/%d | %s | %s | %s | %s | %s | `%s` |"
+          % (PROFILES[cell["profile"]]["label"],
+             " ⚠" if cell.get("beyond") or cell.get("false_hits") else "",
+             cell["conc"],
              "—" if cell["warm_target"] is None else cell["warm_target"],
              cell["hits"], m.get("requests") or 0,
              _f1(m.get("ttft_mean_ms")), _f1(m.get("ttft_p95_ms")),
@@ -671,6 +696,16 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
           "指标偏乐观，勿直接引用（--strict 下脚本退出 3）。"
           % "、".join("%s/c%d" % (PROFILES[c["profile"]]["label"], c["conc"])
                       for c in bad))
+        A(lines, "")
+    dirty = [c for c in cells if c.get("false_hits")]
+    if dirty:
+        A(lines, "⚠ **假命中（冷重置不彻底）**：%s —— 第 K 行之后仍出现"
+          "命中，自愈重试后依旧；这些格的重算占比被低估，勿直接引用。"
+          % "、".join("%s/c%d（行 %s）" % (PROFILES[c["profile"]]["label"],
+                                          c["conc"],
+                                          ",".join(map(str,
+                                                      c["false_hits"][:4])))
+                      for c in dirty))
         A(lines, "")
     return "\n".join(lines)
 
@@ -1152,8 +1187,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "unbounded L3 profile)")
     ap.add_argument("--settle", type=int, default=5,
                     help="seconds to wait before the cold reset (default 5)")
-    ap.add_argument("--grace", type=int, default=15,
-                    help="seconds to wait after the cold reset (default 15)")
+    ap.add_argument("--grace", type=int, default=30,
+                    help="seconds to wait after the cold reset (default 30;"
+                         " the 12-04 probe found <30s is not reliably cold)")
     ap.add_argument("--repeats", type=int, default=1,
                     help="measured waves per cell; median across repeats "
                          "(default 1)")
@@ -1242,29 +1278,97 @@ def main(argv: Optional[List[str]] = None) -> int:
             cell_order.append(cell)
         return per_cell[cell]
 
-    for step in steps:
-        cell = step["cell"]
-        bucket = _bucket(cell)
-        if step["kind"] == "measure":
-            bucket["warm"] = step.get("warm")
-            meas = run_step(args, step)
-            bucket["measures"].append(meas)
+    MAX_ATTEMPTS = 3            # 1 planned try + 2 purge-repair retries
+
+    def _repair_wait(unit: Dict[str, Any]) -> None:
+        """Self-heal a false-hit unit: the L3 purge is async and can lose
+        races (12-04 lesson: keys resurrect <30s after a purge 200, or when
+        a previous wave's backup lands after remove_all).  Let in-flight
+        backups settle, purge again, wait the grace out, re-run the unit."""
+        log("  false hits: waiting 30s for in-flight backups to settle")
+        time.sleep(30)
+        run_step(args, unit["control"])
+        log("  grace %ss before retry" % unit["control"]["grace"])
+        time.sleep(float(unit["control"]["grace"]))
+
+    def _execute_unit(unit: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Cold reset -> warm chunks -> measure.  A hit where a hit is
+        impossible (warm round, or measured row >= warm) means the cache
+        was not actually cold: redo the whole unit.  Returns the measure."""
+        bucket = _bucket(unit["cell"])
+        measure = None
+        for attempt in range(MAX_ATTEMPTS):
+            if attempt:
+                _repair_wait(unit)
+            else:
+                run_step(args, unit["control"])
+                log("  grace %ss" % unit["control"]["grace"])
+                time.sleep(float(unit["control"]["grace"]))
+                prog.done(False)          # the planned control step
+            warm_ok = True
+            measure = None
+            for ws in unit["warms"]:
+                meas = run_step(args, ws)
+                prog.done(True)
+                bucket["warm_runs"].append({
+                    "n": ws["n"], "offset": ws["offset"],
+                    "ttft_mean_ms": meas.get("ttft_mean_ms"),
+                    "requests": meas.get("requests"),
+                    "tier_counts": meas.get("tier_counts"),
+                    "false_hits": meas.get("false_hits"),
+                    "analysis_path": meas.get("analysis_path"),
+                })
+                log(prog.line())
+                if meas.get("false_hits"):
+                    log("  warm chunk %s reported %d hit(s) after a cold "
+                        "reset (rows %s)" % (ws["label"],
+                                             len(meas["false_hits"]),
+                                             meas["false_hits"][:8]))
+                    warm_ok = False
+                    break
+            if not warm_ok:
+                if attempt + 1 < MAX_ATTEMPTS:
+                    continue
+                log("  warm phase still contaminated after %d tries; "
+                    "results for %s carry the false_hits evidence"
+                    % (MAX_ATTEMPTS, unit["cell"]))
+                return None
+            meas = run_step(args, unit["measure"])
             prog.done(True)
-            log(prog.line())
-        elif step["kind"] == "warm":
-            meas = run_step(args, step)
-            bucket["warm_runs"].append({
-                "n": step["n"], "offset": step["offset"],
-                "ttft_mean_ms": meas.get("ttft_mean_ms"),
-                "requests": meas.get("requests"),
-                "tier_counts": meas.get("tier_counts"),
-                "analysis_path": meas.get("analysis_path"),
-            })
-            prog.done(False)
-            log(prog.line())
-        else:
-            run_step(args, step)
-            prog.done(False)
+            measure = meas
+            if meas.get("false_hits"):
+                log("  cold rows %s hit a cache tier in %s"
+                    % (meas["false_hits"][:8], unit["cell"]))
+                if attempt + 1 < MAX_ATTEMPTS:
+                    continue
+                log("  still contaminated after %d tries; %s is marked"
+                    % (MAX_ATTEMPTS, unit["cell"]))
+            bucket["contaminated_attempts"] = attempt
+            bucket["measures"].append(meas)
+            return measure
+        return measure
+
+    i = 0
+    while i < len(steps):
+        step = steps[i]
+        if step["kind"] != "control":
+            prog.done(step["kind"] == "measure")
+            i += 1
+            continue
+        unit = {"cell": step["cell"], "control": step, "warms": [],
+                "measure": None}
+        j = i + 1
+        while j < len(steps) and steps[j]["kind"] != "control":
+            if steps[j]["kind"] == "warm":
+                unit["warms"].append(steps[j])
+            else:
+                unit["measure"] = steps[j]
+            j += 1
+        if unit["measure"] is not None:
+            bucket = _bucket(unit["cell"])
+            bucket["warm"] = unit["measure"].get("warm")
+            _execute_unit(unit)
+        i = j
 
     ordered = []
     for cell in cell_order:
@@ -1279,9 +1383,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     out_json = write_bundle(args, stamp, ordered)
     log("capacity sweep finished: %d cells · elapsed %s"
         % (len(ordered), cb._fmt_dur(prog.elapsed())))
-    bad = [c for c in ordered if c["beyond"]]
+    bad = [c for c in ordered if c["beyond"] or c.get("false_hits")]
     if args.strict and bad:
-        log("STRICT: %d cell(s) hit a tier deeper than allowed: %s"
+        log("STRICT: %d cell(s) breached the protocol (deeper-tier hits "
+            "or false hits on cold rows): %s"
             % (len(bad), "、".join(c["cell"] for c in bad)))
         return 3
     return 0
