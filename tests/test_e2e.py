@@ -97,7 +97,11 @@ def test_decode_report_has_tpot_and_throughput(workdir, dataset,
     assert "aggregate TPS (decode, wall)" in proc.stdout
     assert "aggregate TPS (prefill, wall)" in proc.stdout
     assert "decode tokens" in proc.stdout
-    assert "TPOT ms | TPS" in proc.stdout  # per-request columns
+    assert "TPOT ms | decode tok/s" in proc.stdout  # per-request columns
+    assert "prefill ms (TTFT)" in proc.stdout
+    assert "prefill tok/s" in proc.stdout
+    assert "decode ms" in proc.stdout
+    assert "wall ms" in proc.stdout
     assert "total/avg" in proc.stdout      # per-request summary row
     analysis_files = sorted(workdir.glob("runs/kvpress-e2e-decode-*.analysis.json"))
     analysis = json.loads(analysis_files[-1].read_text())

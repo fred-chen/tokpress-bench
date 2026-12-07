@@ -93,6 +93,27 @@ def _metric_rows(metrics: Dict[str, Any]) -> List[List[Any]]:
     return rows
 
 
+def _prefill_tps(sample: Dict[str, Any]) -> Any:
+    """Phase rate: server-confirmed prompt tokens ÷ TTFT (on hits this is the
+    load-back path, so the number legitimately soars)."""
+    prompt = sample.get("prompt_tokens_server")
+    ttft = sample.get("ttft_ms")
+    if (sample.get("ok") and isinstance(prompt, (int, float)) and prompt > 0
+            and isinstance(ttft, (int, float)) and ttft > 0):
+        return round(prompt * 1000.0 / ttft, 1)
+    return None
+
+
+def _decode_ms(sample: Dict[str, Any]) -> Any:
+    """Decode phase wall time: end-to-end wall minus TTFT."""
+    lat = sample.get("latency_ms")
+    ttft = sample.get("ttft_ms")
+    if (sample.get("ok") and isinstance(lat, (int, float))
+            and isinstance(ttft, (int, float))):
+        return round(lat - ttft, 1)
+    return None
+
+
 def render_markdown(analysis: Dict[str, Any],
                     samples: Sequence[Dict[str, Any]] = ()) -> str:
     """Minimal console report: TTFT/latency, cache tiers, per-request.
@@ -203,8 +224,10 @@ def render_markdown(analysis: Dict[str, Any],
             "ok" if sample.get("ok") else "FAILED",
             prompt,
             sample.get("ttft_ms"),
+            _prefill_tps(sample),
             tpot,
             sample.get("output_tokens_per_s"),
+            _decode_ms(sample),
             sample.get("latency_ms"),
             sample.get("completion_tokens"),
             capacity("device"),
@@ -221,6 +244,11 @@ def render_markdown(analysis: Dict[str, Any],
                     if isinstance(s.get(key), (int, float))]
             return round(sum(vals) / len(vals), 3) if vals else None
 
+        def _avg_fn(fn) -> Any:
+            vals = [fn(s) for s in ok_samples]
+            vals = [v for v in vals if v is not None]
+            return round(sum(vals) / len(vals), 1) if vals else None
+
         def _total(key: str) -> Any:
             vals = [s.get(key) for s in ok_samples
                     if isinstance(s.get(key), (int, float))]
@@ -228,18 +256,24 @@ def render_markdown(analysis: Dict[str, Any],
 
         sample_rows.append([
             "total/avg", "-", "-", _total("prompt_tokens_server"),
-            _avg("ttft_ms"), _avg("tpot_ms"),
-            _avg("output_tokens_per_s"), _avg("latency_ms"),
+            _avg("ttft_ms"), _avg_fn(_prefill_tps),
+            _avg("tpot_ms"), _avg("output_tokens_per_s"),
+            _avg_fn(_decode_ms), _avg("latency_ms"),
             _total("completion_tokens"),
             _total("device"), _total("host"), _total("storage"),
             "-", "-",
         ])
     lines.append("#### Per-request")
     lines.append(_table(
-        ("#", "row", "status", "prompt (target/server)", "TTFT ms",
-         "TPOT ms", "TPS", "latency ms", "completion", "device", "host",
+        ("#", "row", "status", "prompt (target/server)",
+         "prefill ms (TTFT)", "prefill tok/s", "TPOT ms", "decode tok/s",
+         "decode ms", "wall ms", "completion", "device", "host",
          "storage", "tier", "error"),
-        sample_rows or [["-"] * 14]))
+        sample_rows or [["-"] * 16]))
+    lines.append("")
+    lines.append("prefill tok/s = prompt (server) ÷ TTFT — phase rate; on hits "
+                 "this is the load-back path. decode tok/s = 1000 ÷ TPOT. "
+                 "decode ms = wall − TTFT. wall = request send → stream end.")
     lines.append("")
 
     lines.append("files:")
