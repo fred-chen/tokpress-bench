@@ -142,6 +142,75 @@ token，decode = 平均输出 token。
   sci 的 5,000 token × 8 并发 × 7 轮是小时级 cell；做全遍历前先用
   `--dry-plan` 看步数、按场景子集拆分。
 
+## #2 `capacity_sweep.py` — 容量阶梯（层级组合 × 并发，每请求指标怎么塌）
+
+回答的问题：HBM 容量有限。并发请求各带**不同**前缀时，工作集一旦超过
+HBM 能装的前缀数，超出的请求在真实部署里三层都没有副本、只能整段重算；
+每请求平均 TTFT 陡升、端到端变长、decode 被队列拖慢。加上 host（L2）能
+多撑几档，再加 storage（L3）更好。本脚本把「能撑多少并发」测出来，并把
+TTFT / decode 速度 / 端到端时间三条曲线画成随并发变化的趋势图。
+
+**怎么模拟三种部署**（黑盒、只有一个引擎、不重启）：用**预热多少个不同
+前缀 K** 表达每档的可服务上限，其余完全相同：
+
+| 档 | K | 可命中层 |
+|---|---|---|
+| `hbm` 仅 HBM | HBM 容量 ÷ 每请求 KV | device |
+| `l2` HBM+L2 | (HBM + host 池) ÷ 每请求 KV | device / host |
+| `l3` HBM+L2+L3 | 不限（storage 不上报总量；可用 `--warm-cap` 封顶） | device / host / storage |
+
+容量来自一次只读 `kvpress detect`：`server_info.max_total_num_tokens`
+（HBM）、`/metrics sglang:hicache_host_total_tokens`（L2）；按 `--safety`
+（默认 0.9）折算后除以每请求 KV（前缀 + decode）。`--capacity hbm=N,l2=N,l3=N`
+可覆盖（例如换引擎/换前缀长度时手算）。
+
+每格流程：`drop_cache --include-storage` 清三层 → settle 5s → grace 15s →
+**预热前 K 个前缀**（每块 ≤ `--warm-chunk` 行）→ **并发 C 测量轮**。
+测量轮用 `--dataset-offset 0 --num-requests C`，第 i 个请求用数据集第 i 行
+（`tokspress` 的行偏移语义），因此是 C 个**不同**前缀：
+
+- `i < K` → 命中（tier 由逐请求 `attributions[].tier` 服务端自报）；
+- `i ≥ K` → 这些行**从未被发送过** ⇒ 三层皆无副本 ⇒ 真重算。
+
+这就是真实部署在同一并发下的样子（装得下的命中、装不下的重算），三档的
+差别只落在 K 上。因为每格都从冷重置起步、命中来自本轮预热、且逐请求 tier
+是服务端证据，**不会误命中**；若某格命中了比该档更深的层（hbm 档却报
+host 等），报告标 ⚠ 并以 `--strict` 退出 3（说明 K 超出真实容量，该格
+指标偏乐观）。
+
+```bash
+./e2e/capacity_sweep.py --config experiments/ttft-benefit-ai4090.toml   # 缺省
+./e2e/capacity_sweep.py --config ... --dry-plan                        # 只打印计划（离线、无引擎流量）
+./e2e/capacity_sweep.py --config ... --concurrency 1,2,4,8,16,32,64    # 显式并发梯
+./e2e/capacity_sweep.py --config ... --profiles hbm,l2                 # 只跑两档
+./e2e/capacity_sweep.py --config ... --capacity hbm=10,l2=31           # 手算 K
+./e2e/capacity_sweep.py --config ... --warm-cap 32                     # 给 L3 档封顶，省时间
+./e2e/capacity_sweep.py --render-only runs/e2e-capacity-<stamp>.json   # 离线重渲染
+```
+
+规则与注意：
+
+- **缺省覆盖**：`--scenario coding`（前缀 56,000 tok + decode 700 tok），
+  并发 **1/2/4/8/16/32/64**，三档部署全跑 ⇒ 21 格。数据集行数必须 ≥ 最大
+  并发（当前 `rows128` 数据集足够到 64；要更大得先 `tokspress dataset make`）。
+- **运行时长**：容量阶梯的代价主要在预热（每格 K 个全新前缀的冷 prefill）。
+  缺省满跑约 **1 小时量级**（`--dry-plan` 会给出 token 估算与步数）；先
+  `--concurrency 1,4,16,64` 或 `--warm-cap` 收敛，再做全量。
+- **`--repeats N` 是整格重复**（重复冷重置 → 预热 → 测量，不是复用暖态），
+  多轮取中位；复用暖态的重复会把「冷请求」变成命中，结果不可用。
+- **报表独立**：`runs/e2e-capacity-<stamp>.{md,html,json}` +
+  `runs/charts-capacity/<stamp>/*.svg`，中心页 `runs/capacity-index.html`；
+  与 `cache_benefit.py` 的 `runs/index.html` 是**两份报表**，各自互链。
+- **报告结构**：§0 速览（每档能全服务到多少并发 + 容量推算 + 一句结论）、
+  §1 TTFT、§2 decode 速度、§3 端到端完成时间、§4 可服务并发与吞吐、
+  §5 方法与口径、§6 证据链（逐格 tier 归属 + 文件）。趋势图一场景一分面，
+  分面内三档三条线；`hits-vs-conc.svg` 另附「理想全命中」参考线。
+- **共享口径**：SVG 图表原语、markdown→HTML 外壳、场景表与 `Progress`
+  直接复用 `cache_benefit.py`（同一文件路径 import），两份报告视觉一致；
+  本脚本不改动 #1 的任何行为。
+- 与 #1 互补：#1 固定工作集、逐层**强制放置**测「命中相对重算的收益」；
+  #2 不强制放置，用**容量**表达层级组合，测「不同层级组合下并发能撑多远」。
+
 ## 环境前提（首跑教训，2026-12-04）
 
 1. **device 命中归属依赖 cache-report**：服务端未开

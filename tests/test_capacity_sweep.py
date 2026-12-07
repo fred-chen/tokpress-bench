@@ -1,0 +1,313 @@
+"""Tests for e2e/capacity_sweep.py (offline: no engine, no subprocess)."""
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+MODULE = ROOT / "e2e" / "capacity_sweep.py"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("capacity_sweep", MODULE)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["capacity_sweep"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+cs = _load()
+
+CAPS = {"device_tokens": 656768.0, "host_tokens": 1313600.0,
+        "storage_tokens": None, "engine": "sglang", "version": "0.5.20"}
+PER_REQ = 56700
+
+
+# --------------------------------------------------------------- capacity --
+def test_warm_target_derates_and_floors():
+    assert cs.warm_target("hbm", 64, CAPS, PER_REQ, 0.9) == 10
+    # device+host is one cumulative budget: 1.97M tok * .9 / 56700 = 31.3
+    assert cs.warm_target("l2", 64, CAPS, PER_REQ, 0.9) == 31
+    # L3 reports no total => unbounded
+    assert cs.warm_target("l3", 64, CAPS, PER_REQ, 0.9) is None
+    # a smaller safety factor shrinks the budget proportionally
+    assert cs.warm_target("hbm", 64, CAPS, PER_REQ, 0.45) == 5
+
+
+def test_warm_target_unknown_capacity_is_unbounded():
+    caps = {"device_tokens": None, "host_tokens": None, "storage_tokens": None}
+    assert cs.warm_target("hbm", 8, caps, PER_REQ, 0.9) is None
+
+
+class _Ns:
+    pass
+
+
+def _args(**kw):
+    a = _Ns()
+    a.capacity = kw.get("capacity")
+    a.warm_cap = kw.get("warm_cap")
+    a.caps = kw.get("caps", CAPS)
+    a.per_request_tokens = kw.get("per_request_tokens", PER_REQ)
+    a.safety = kw.get("safety", 0.9)
+    return a
+
+
+def test_resolve_warm_clamps_to_concurrency_and_cap():
+    assert cs.resolve_warm(_args(), "l2", 8) == 8          # capacity > C
+    assert cs.resolve_warm(_args(), "l2", 64) == 31
+    assert cs.resolve_warm(_args(warm_cap=6), "l2", 64) == 6
+    # unbounded profile is bounded by the wave size itself
+    assert cs.resolve_warm(_args(), "l3", 32) == 32
+    assert cs.resolve_warm(_args(capacity={"hbm": 3}), "hbm", 64) == 3
+
+
+# ------------------------------------------------------------------ plan ----
+def _plan_args(**kw):
+    a = _args(**kw)
+    a.config = Path("experiments/ttft-benefit-ai4090.toml")
+    a.endpoint = "http://ai4090:30000"
+    a.model = "m"
+    a.dataset = "datasets/x.ids"
+    a.api_key = None
+    a.scenario_ids = kw.get("scenario_ids", ["coding"])
+    a.profiles = kw.get("profiles", ["hbm", "l2", "l3"])
+    a.concurrency = kw.get("concurrency", [1, 2, 4])
+    a.warm_chunk = kw.get("warm_chunk", 8)
+    a.repeats = kw.get("repeats", 1)
+    a.settle = kw.get("settle", 5)
+    a.grace = kw.get("grace", 15)
+    return a
+
+
+def test_build_steps_shape_and_unique_labels():
+    args = _plan_args()
+    steps = cs.build_steps(args, "20261208-000000")
+    measures = [s for s in steps if s["kind"] == "measure"]
+    assert len(measures) == 3 * 3          # profiles x concurrency
+    labels = [s["label"] for s in steps if s.get("label")]
+    assert len(labels) == len(set(labels)), "labels must be unique"
+    # every cell is prefixed by its own cold reset
+    kinds = [s["kind"] for s in steps]
+    assert kinds.count("control") == kinds.count("measure") == 9
+    assert kinds.count("wait") == 2 * kinds.count("measure")
+
+
+def test_build_steps_chunks_the_warm_phase():
+    args = _plan_args(concurrency=[64], profiles=["l2"], warm_chunk=8)
+    steps = cs.build_steps(args, "s")
+    warms = [s for s in steps if s["kind"] == "warm"]
+    # K(l2)=31 at C=64 -> 8 + 8 + 8 + 7
+    assert [s["n"] for s in warms] == [8, 8, 8, 7]
+    assert [s["offset"] for s in warms] == [0, 8, 16, 24]
+    assert steps[-1]["kind"] == "measure" and steps[-1]["n"] == 64
+
+
+def test_build_steps_repeats_redo_the_whole_cell():
+    one = cs.build_steps(_plan_args(concurrency=[4], profiles=["hbm"]), "s")
+    two = cs.build_steps(_plan_args(concurrency=[4], profiles=["hbm"],
+                                    repeats=2), "s")
+    assert len(two) == 2 * len(one)
+    # repeats re-run the cold reset too (no warm-state reuse)
+    assert [s["kind"] for s in two].count("control") == 2
+    labels = [s["label"] for s in two if s.get("label")]
+    assert len(labels) == len(set(labels))
+
+
+# ------------------------------------------------------------ measurement ---
+def test_hits_and_beyond_classify_tiers():
+    m = {"tier_counts": {"device": 3, "host": 2, "storage": 1, "miss": 4},
+         "requests": 10}
+    assert cs._hits(m, "hbm") == 3
+    assert cs._hits(m, "l2") == 5
+    assert cs._hits(m, "l3") == 6
+    assert cs._beyond(m, "hbm") == 3      # host+storage were unreachable
+    assert cs._beyond(m, "l2") == 1
+    assert cs._beyond(m, "l3") == 0
+
+
+def test_parse_measurement_reads_samples_and_attributions(tmp_path,
+                                                          monkeypatch):
+    result = {
+        "schema": "tokpress.result/1",
+        "samples": [
+            {"index": 0, "ok": True, "ttft_ms": 200.0, "latency_ms": 8000.0,
+             "tpot_ms": 10.0, "output_tokens_per_s": 100.0},
+            {"index": 1, "ok": True, "ttft_ms": 400.0, "latency_ms": 9000.0,
+             "tpot_ms": 20.0, "output_tokens_per_s": 50.0},
+        ],
+    }
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "tokpress-x.json").write_text(
+        json.dumps(result), encoding="utf-8")
+    analysis = {
+        "run": {"summary": {"requests": 2, "ok": 2,
+                            "ttft_ms": {"mean": 300.0, "p50": 300.0,
+                                        "p95": 390.0, "max": 400.0},
+                            "latency_ms": {"mean": 8500.0, "p50": 8500.0,
+                                           "p95": 8950.0},
+                            "tpot_ms": {"mean": 15.0},
+                            "prefill_tokens_per_s": 7000.0,
+                            "completion_tokens_per_s": 80.0},
+               "result_path": "runs/tokpress-x.json"},
+        "attributions": [
+            {"tier": "device", "cached_tokens": 56000, "device": 56000,
+             "host": 0, "storage": 0},
+            {"tier": "miss", "cached_tokens": 0, "device": 0, "host": 0,
+             "storage": 0},
+        ],
+        "warnings": ["w"],
+    }
+    ap = tmp_path / "kvpress-x.analysis.json"
+    ap.write_text(json.dumps(analysis), encoding="utf-8")
+    monkeypatch.setattr(cs, "ROOT", tmp_path)
+    m = cs.parse_measurement(ap, warm=1)
+    assert m["ttft_mean_ms"] == 300.0
+    assert m["decode_tps_mean"] == pytest.approx(75.0)   # mean(100, 50)
+    assert m["agg_tps"] == pytest.approx(7080.0)
+    assert m["tier_counts"] == {"device": 1, "miss": 1}
+    assert m["tier_tokens"]["device"] == 56000
+    assert m["requests"] == 2
+
+
+# ----------------------------------------------------------------- report ---
+def _cells():
+    cells = []
+    for profile in ("hbm", "l2", "l3"):
+        for conc in (1, 8, 64):
+            hits = {"hbm": 1, "l2": 1, "l3": 1}[profile] if conc == 1 else \
+                {"hbm": 10, "l2": 31, "l3": 64}[profile]
+            cells.append({
+                "cell": "coding-%s-len56000xc%dxd700" % (profile, conc),
+                "scenario": "coding", "profile": profile, "conc": conc,
+                "warm_target": conc if profile == "l3" else
+                min(hits, conc),
+                "warm_runs": [], "hits": hits, "nohit": max(0, conc - hits),
+                "beyond": 0, "all_served": hits >= conc,
+                "measure": {"requests": conc, "ok": conc,
+                            "ttft_mean_ms": 220.0 if hits >= conc else 21000.0,
+                            "ttft_p95_ms": 260.0 if hits >= conc else 40000.0,
+                            "wall_mean_ms": 8000.0 if hits >= conc else 50000.0,
+                            "decode_tps_mean": 80.0, "agg_tps": 150.0,
+                            "tier_counts": {"device": hits}
+                            if hits else {},
+                            "analysis_path": "runs/x.analysis.json"},
+            })
+    return cells
+
+
+def _render_args():
+    a = _args()
+    a.config = Path("experiments/x.toml")
+    a.endpoint = "http://ai4090:30000"
+    a.capacity_source = "cached detect (x)"
+    a.scenario_ids = ["coding"]
+    a.scenario_labels = {"coding": "编程 (Coding)"}
+    a.scenario_prompt, a.scenario_decode = 56000, 700
+    a.profiles = ["hbm", "l2", "l3"]
+    a.concurrency = [1, 8, 64]
+    a.settle, a.grace, a.warm_chunk = 5, 15, 8
+    a.warm_cap = None
+    return a
+
+
+def test_render_markdown_has_verdict_and_tables(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    cells = _cells()
+    charts = cs.write_charts(args, "S", cells)
+    assert "charts-capacity/S/ttft-vs-conc.svg" in charts
+    assert (tmp_path / "charts-capacity" / "S" / "hits-vs-conc.svg").is_file()
+    md = cs.render_markdown(args, "S", cells, charts)
+    assert "## 0. 速览" in md
+    assert "结论：" in md
+    assert "仅 HBM" in md and "HBM + L2 + L3" in md
+    assert "## 1. 一、TTFT 随并发" in md
+    assert "## 3. 三、端到端完成时间随并发" in md
+    assert "## 6. 六、证据链" in md
+    assert "charts-capacity/S/ttft-vs-conc.svg" in md
+    # the verdict names the largest fully-served concurrency per profile
+    assert "c8" in md and "c64" in md
+
+
+def test_write_index_lists_capacity_runs(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    doc = {"stamp": "S1", "concurrency": [1, 8],
+           "scenarios": {"coding": {"label": "编程 (Coding)"}},
+           "cells": {"a": {}}}
+    (tmp_path / "e2e-capacity-S1.json").write_text(json.dumps(doc),
+                                                   encoding="utf-8")
+    path = cs.write_index("S1")
+    html = path.read_text(encoding="utf-8")
+    assert "S1" in html and "e2e-capacity-S1.html" in html
+    assert "capacity-index.html" in str(path)
+
+
+def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    cells = _cells()
+    doc = {"schema": cs.SCHEMA, "stamp": "S9",
+           "config": "experiments/x.toml", "endpoint": "http://ai4090:30000",
+           "engine": "sglang", "capacities": CAPS,
+           "capacity_source": "saved", "per_request_tokens": PER_REQ,
+           "safety": 0.9, "settle": 5, "grace": 15, "warm_chunk": 8,
+           "warm_cap": None, "capacity_override": None,
+           "scenarios": {"coding": {"label": "编程 (Coding)", "prompt": 56000,
+                                    "decode": 700}},
+           "concurrency": args.concurrency, "profiles": args.profiles,
+           "cells": {c["cell"]: c for c in cells}}
+    jp = tmp_path / "e2e-capacity-S9.json"
+    jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    assert cs.render_only(jp) == 0
+    md = (tmp_path / "e2e-capacity-S9.md").read_text(encoding="utf-8")
+    assert "## 0. 速览" in md
+    html = (tmp_path / "e2e-capacity-S9.html").read_text(encoding="utf-8")
+    assert "<svg" in html          # charts inlined, not just linked
+    assert (tmp_path / "capacity-index.html").is_file()
+
+
+# -------------------------------------------------------------------- cli ---
+def test_resolve_scenarios_aliases_and_all():
+    assert cs._resolve_scenarios(None) == ["coding"]
+    assert cs._resolve_scenarios("编程,math") == ["coding", "math"]
+    assert len(cs._resolve_scenarios("all")) == 6
+    with pytest.raises(SystemExit):
+        cs._resolve_scenarios("nope")
+
+
+def test_parse_capacity_accepts_pairs_and_rejects_junk():
+    assert cs._parse_capacity("hbm=8,l2=20") == {"hbm": 8, "l2": 20}
+    assert cs._parse_capacity(None) is None
+    with pytest.raises(SystemExit):
+        cs._parse_capacity("hbm")
+    with pytest.raises(SystemExit):
+        cs._parse_capacity("zzz=1")
+
+
+def test_dry_plan_runs_offline(monkeypatch, capsys, tmp_path):
+    """--dry-plan must not touch the engine: probe is forced offline."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    (tmp_path / "kvpress-run-x.analysis.json").write_text(json.dumps({
+        "detection": {"engine": "sglang", "endpoint": "http://ai4090:30000",
+                      "server_info": {"max_total_num_tokens": 656768},
+                      "metrics": {"sglang:hicache_host_total_tokens": 1313600},
+                      "version": "0.5.20"},
+    }), encoding="utf-8")
+
+    def _boom(*a, **k):
+        raise AssertionError("dry-plan must not run kvpress")
+
+    monkeypatch.setattr(cs.subprocess, "run", _boom)
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                  "--concurrency", "1,8"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "dry-plan:" in out and "warm=" in out
+    assert "仅 HBM" in out
