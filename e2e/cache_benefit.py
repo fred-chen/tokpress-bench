@@ -2242,7 +2242,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "docstring for the round protocol)")
     ap.add_argument("--config", required=False, type=Path,
                     help="experiment TOML (same file `kvpress run` takes; "
-                         "dataset/endpoint base — swept points override it)")
+                         "dataset/endpoint base; swept points override it)")
     ap.add_argument("--scenario", default=None, metavar="LIST",
                     help="scenario simulation: comma list of coding,agent,"
                          "chat,math,doc,sci (Chinese labels/aliases ok, "

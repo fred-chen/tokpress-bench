@@ -2109,21 +2109,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--dry-plan", action="store_true",
                     help="print the plan and stop; no engine traffic")
     ap.add_argument("--no-tiers", action="store_true",
-                    help="忽略部署形态：不折算 K、不预热，每格 = 冷重置 + 一次"
-                         "并发波（C 个互不相同的前缀），只统计 场景×并发 的"
-                         "TTFT / decode 速度 / 端到端 / 命中数。用来在你自己改"
-                         "引擎参数（开关 hicache、换 hicache-size、关 L3）前后"
-                         "各跑一条曲线，再用 --compare 合并成一张报表")
+                    help="ignore the deployment topology: no capacity maths "
+                         "and no warm phase, every cell is a cold reset plus "
+                         "one wave of C distinct prefixes, reporting only "
+                         "scenario x concurrency TTFT / decode speed / wall "
+                         "time / hit count.  Run the same grid before and "
+                         "after changing engine settings (hicache on/off, "
+                         "hicache-size, L3 off), then merge with --compare")
     ap.add_argument("--run-label", default=None, metavar="NAME",
-                    help="给本次运行起名（如 hicache-on / l3-off），--compare "
-                         "合并时作为曲线名；缺省用时间戳")
+                    help="name this run (e.g. hicache-on / l3-off); used as "
+                         "its series name in --compare reports (default: the "
+                         "timestamp)")
     ap.add_argument("--compare", type=Path, nargs="+", default=None,
                     metavar="JSON",
-                    help="把多次运行（含 --no-tiers 直跑）的 JSON 合并成一张对"
-                         "比报表并写入报表中心；与实跑互斥，只读文件不发请求")
+                    help="merge several saved runs (including --no-tiers "
+                         "ones) into one comparison report in the report "
+                         "centre; read-only, sends no engine traffic, and "
+                         "cannot be combined with running a sweep")
     ap.add_argument("--baseline", default=None, metavar="NAME",
-                    help="--compare 时以哪个系列为 Δ 基准（系列名或时间戳，"
-                         "缺省取第一个输入文件）")
+                    help="series --compare computes deltas against (series "
+                         "name or stamp; default: the first input file)")
     ap.add_argument("--render-only", type=Path, default=None, metavar="JSON",
                     help="re-render a saved run's report offline")
     args = ap.parse_args(argv)
