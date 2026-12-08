@@ -1308,8 +1308,13 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         tok = args.caps.get("%s_tokens" % tier)
         log("#   %-8s %s tokens" % (tier, "unbounded (backend does not report)"
                                     if tok is None else _thousands(tok)))
-    log("# coverage   : %s" % ("scenario" if args.mode == "scenario"
-                               else "manual (--prompt-tokens/--decode-tokens)"))
+    log("# coverage   : %s" % (
+        "scenario（长度取自场景表）" if args.mode == "scenario" else
+        "manual（%s；长度 %s）" % (
+            "显式给出长度" if (args.prompt_tokens or args.decode_tokens)
+            else "仅给 --concurrency，长度退回默认",
+            " ".join(str(w["prompt"]) + "x" + str(w["decode"])
+                     for w in args.workloads.values()))))
     top_c = max(args.concurrency)
     for wid, wl in args.workloads.items():
         pr = wl["prompt"] + wl["decode"]
