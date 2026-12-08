@@ -1067,3 +1067,22 @@ def test_legacy_runs_are_described_as_unchained(tmp_path, monkeypatch):
                  "naive_waves": 3}
     md = cs.render_markdown(args, "S", _cells(), {})
     assert "执行策略：**链式复用**" in md and "本场复用账" in md
+
+
+def test_chain_ids_match_the_chain_that_owns_them():
+    """Labels embed the chain id; an inherited wave must carry its OWN
+    chain's id, or two chains could write the same analysis filename."""
+    args = _plan_args(concurrency=[16, 64], profiles=["hbm", "l2"])
+    chains = cs.plan_chains(args, "s")
+    assert len(chains) == 3
+    steps = cs._flatten(chains)
+    for ch in chains:
+        own = [s["label"] for s in steps if s.get("chain") == ch["id"]]
+        assert own, ch["id"]
+        for lbl in own:
+            assert "-%s-" % ch["id"] in lbl, lbl      # id agrees with the label
+    labels = [s["label"] for s in steps]
+    assert len(labels) == len(set(labels)), "chain ids must not collide"
+    # the inherited wave of ch0 keeps ch0's prefix, not ch1's
+    w16 = chains[0]["waves"][1]
+    assert w16["inherited"] and w16["step"]["label"].count("ch1") == 0

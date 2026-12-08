@@ -371,20 +371,30 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
             return {"kind": "measure", "cell": cells[0], "cells": list(cells),
                     "chain": cid, "k": k, "c": conc, "warm": k,
                     "workload": wid, "rep": 0, "rounds": 1,
-                    "label": "%s-%s-c%d%s" % (tag, cid, conc, suffix),
+                    # K in the label: one chain can hold two waves at the
+                    # same concurrency (a cold-tail cell then a fully served
+                    # sibling), and identical labels would make the second
+                    # overwrite the first run's analysis files
+                    "label": "%s-%s-c%dk%d%s"
+                             % (tag, cid, conc, k, suffix),
                     "n": conc, "offset": 0}
 
         cur: Optional[Dict[str, Any]] = None
         m = 0
         for (k, conc), shared in sorted(jobs.items(),
                                         key=lambda kv: (kv[0][1], kv[0][0])):
-            cid = "ch%d" % len(chains)
             if cur is None or k < m:
+                # a new chain: the id must come from the chain count, and it
+                # is stamped into every label of THIS chain only (an earlier
+                # draft recomputed it per job, so inherited waves were
+                # labelled with the NEXT chain's id and could collide)
+                cid = "ch%d" % len(chains)
                 cur = {"id": cid, "workload": wid, "purge": _purge(cid),
                        "warms": [], "waves": [], "warm_rows": 0, "max_k": 0}
                 chains.append(cur)
                 m = low = 0
             else:
+                cid = cur["id"]
                 low = m
             for off, n in _chunks(low, k, chunk):
                 cur["warms"].append(_warm(cid, off, n, k))
