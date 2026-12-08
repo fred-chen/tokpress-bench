@@ -634,6 +634,55 @@ def test_report_tables_are_faceted_per_workload(tmp_path, monkeypatch):
     assert "| 工作负载 | 部署 |" in md              # §0 grows the column
 
 
+def test_progress_line_counts_rounds_and_waves_honestly(tmp_path, monkeypatch,
+                                                        capsys):
+    """'rounds' is every step that sends requests (warm chunks included) and
+    measured waves get their own counter -- a line must never read 21/21
+    while a third of the plan has run."""
+    _fake_main_args(tmp_path, monkeypatch)
+
+    def fake_run(args, step):
+        return {} if step["kind"] == "control" else _mk_meas(step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    capsys.readouterr()
+    cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+             "--concurrency", "8"])
+    out = capsys.readouterr().out
+    # 1 control + 1 warm chunk + 1 wave = 3 steps, 2 of them send requests
+    assert "rounds 2/2" in out
+    assert "测量波 1/1" in out
+    assert "测量波 0/1" in out          # the warm chunk logs before any wave
+
+
+def test_retry_grows_every_total(tmp_path, monkeypatch, capsys):
+    """A re-run unit executes steps the plan never counted; the ledger must
+    grow with it instead of showing 6/3 steps or waves 22/21."""
+    _fake_main_args(tmp_path, monkeypatch)
+    seen = {"measure": 0}
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            return {}
+        if step["kind"] == "warm":
+            return _mk_meas(step["n"])
+        seen["measure"] += 1
+        if seen["measure"] == 1:
+            return _mk_meas(step["n"], false_hits=[7],
+                            tiers=["miss"] * 7 + ["host"])
+        return _mk_meas(step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    capsys.readouterr()
+    cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+             "--concurrency", "8"])
+    out = capsys.readouterr().out
+    assert "测量波 1/2" in out        # the discarded wave widened the plan
+    assert "测量波 2/2" in out
+    assert "rounds 4/4" in out        # (warm+wave) x 2 attempts
+    assert "0 left" in out and "-1 left" not in out
+
+
 # ------------------------------------------------- unmatchable prefixes ----
 GEO = dict(CAPS, chunked_prefill_size=8192.0, page_size=64.0)
 

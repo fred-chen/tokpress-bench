@@ -1556,8 +1556,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         % (len(cells), len(steps),
            sum(1 for s in steps if s["kind"] == "measure"),
            len(args.profiles)))
+    # steps = every planned action (cold reset + warm chunks + waves);
+    # rounds = the subset that actually sends requests (warm chunks count:
+    # they are real prefills, not bookkeeping).  Measured waves are counted
+    # separately below -- conflating them made the line read "rounds 21/21"
+    # while only a third of the plan had run.
     prog = cb.Progress(len(steps),
-                       sum(1 for s in steps if s["kind"] == "measure"))
+                       sum(1 for x in steps if x["kind"] in ("warm",
+                                                             "measure")))
+    state = {"waves": 0,
+             "waves_total": sum(1 for x in steps if x["kind"] == "measure")}
+
+    def _pline() -> str:
+        return "%s · 测量波 %d/%d" % (prog.line(), state["waves"],
+                                     state["waves_total"])
+
+    def _account_retry(unit: Dict[str, Any]) -> None:
+        """A re-run unit executes steps the plan never counted: grow every
+        total so the ledger stays honest instead of showing 6/3 steps or
+        waves 22/21."""
+        prog.total_steps += 1 + len(unit["warms"]) + 1
+        prog.total_rounds += len(unit["warms"]) + 1
+        state["waves_total"] += 1
     per_cell: Dict[str, Dict[str, Any]] = {}
     cell_order: List[str] = []
 
@@ -1581,6 +1601,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         log("  false hits: waiting 30s for in-flight backups to settle")
         time.sleep(30)
         run_step(args, unit["control"])
+        prog.done(False)
         log("  grace %ss before retry" % unit["control"]["grace"])
         time.sleep(float(unit["control"]["grace"]))
 
@@ -1592,6 +1613,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         measure = None
         for attempt in range(MAX_ATTEMPTS):
             if attempt:
+                _account_retry(unit)
                 _repair_wait(unit)
             else:
                 run_step(args, unit["control"])
@@ -1611,7 +1633,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "false_hits": meas.get("false_hits"),
                     "analysis_path": meas.get("analysis_path"),
                 })
-                log(prog.line())
+                log(_pline())
                 if (meas.get("requests") and not args.allow_unproven
                         and int(meas.get("unproven") or 0)
                         == int(meas["requests"])):
@@ -1640,6 +1662,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return None
             meas = run_step(args, unit["measure"])
             prog.done(True)
+            state["waves"] += 1          # executed waves: a discarded retry
+            log(_pline())                # still consumed engine time
             measure = meas
             if meas.get("false_hits"):
                 log("  cold rows %s hit a cache tier in %s"
