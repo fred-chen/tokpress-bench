@@ -307,6 +307,53 @@ def detect_main(args: argparse.Namespace) -> int:
         if isinstance(value, (list, tuple)):
             value = ", ".join(value) or "-"
         print("  %-18s %s" % (key + ":", value))
+    cache = detection.cache or {}
+    print("cache tiers:")
+
+    def _tok(value):
+        return "{:,}".format(int(value)) if isinstance(
+            value, (int, float)) else "--"
+
+    extras = []
+    if cache.get("device_used_tokens") is not None:
+        extras.append("used %s" % _tok(cache["device_used_tokens"]))
+    if cache.get("device_free_tokens") is not None:
+        extras.append("free %s" % _tok(cache["device_free_tokens"]))
+    print("  device  %s tok%s" % (_tok(cache.get("device_tokens")),
+                                  ("  [" + ", ".join(extras) + "]")
+                                  if extras else ""))
+    host_bits = []
+    if cache.get("host_used_tokens") is not None:
+        host_bits.append("used %s" % _tok(cache["host_used_tokens"]))
+    if cache.get("hicache_ratio"):
+        host_bits.append("hicache_ratio %s" % cache["hicache_ratio"])
+    if cache.get("hicache_size_gib"):
+        host_bits.append("hicache_size %s GiB" % cache["hicache_size_gib"])
+    if cache.get("write_policy"):
+        host_bits.append(cache["write_policy"])
+    if cache.get("host_tokens") is not None:
+        print("  host    %s tok%s" % (_tok(cache["host_tokens"]),
+                                      ("  [" + ", ".join(host_bits) + "]")
+                                      if host_bits else ""))
+    else:
+        print("  host    --  no L2 pool reported "
+              "(enable_hierarchical_cache=%s)"
+              % str(bool(cache.get("hierarchical_cache"))).lower())
+    backend = cache.get("storage_backend")
+    if backend:
+        print("  l3      %s  attached  %s" % (
+            backend,
+            _tok(cache["storage_total_tokens"]) + " tok reported"
+            if cache.get("storage_total_tokens") is not None else
+            "no total reported (bounded by the backend's own config)"))
+        for key, value in (cache.get("storage_config") or {}).items():
+            print("          %-24s %s" % (key, value))
+    else:
+        print("  l3      --  no storage backend attached")
+    if cache.get("page_size") or cache.get("chunked_prefill_size"):
+        print("  match   page_size %s, chunked_prefill_size %s (a prefix hit "
+              "covers chunk*(ceil(aligned/chunk)-1) tok)"
+              % (cache.get("page_size"), cache.get("chunked_prefill_size")))
     print("evidence:")
     for line in detection.evidence:
         print("  - %s" % line)

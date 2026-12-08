@@ -337,6 +337,17 @@ class Handler(BaseHTTPRequestHandler):
                 "hicache_storage_backend": (
                     None if CFG.get("no_storage_backend")
                     else "MockMooncake"),
+                # what a real backend publishes as its own config; the
+                # access_key is here so the redaction test has something to
+                # catch
+                "hicache_storage_backend_extra_config": (
+                    None if CFG.get("no_storage_backend") else json.dumps({
+                        "global_segment_size": "16gb",
+                        "enable_ssd_offload": True,
+                        "ssd_offload_path": "/tmp/mock-ssd",
+                        "protocol": "tcp",
+                        "master_server_address": "127.0.0.1:50051",
+                        "access_key": "AKIA-MUST-NOT-LEAK"})),
                 "enable_metrics": not CFG.get("no_metrics", False),
                 "enable_cache_report": not CFG.get("no_cache_report", False),
             })

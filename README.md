@@ -20,6 +20,41 @@ Deterministic token-id benchmarking and KV-cache control for SGLang / vLLM.
 ./run-tests.sh          # 240 tests, ~9s (falls back to serial without xdist)
 ```
 
+## What `detect` says about the cache tiers
+
+`kvpress detect` sizes every tier in **tokens** (what a capacity sweep divides
+by) and names the L3 backend, because "L3" means nothing without knowing what
+it is (mooncake with SSD offload is effectively unbounded; a file backend is
+bounded by the disk):
+
+```
+cache tiers:
+  device  656,768 tok  [used 0, free 2,176]
+  host    1,313,600 tok  [used 1,306,496, hicache_ratio 2.0, write_back]
+  l3      mooncake  attached  no total reported (bounded by the backend's own config)
+          enable_ssd_offload       True
+          global_segment_size      16gb
+          master_server_address    127.0.0.1:50051
+          protocol                 tcp
+          ssd_offload_path         /home/fred/mooncake_ssd_offload
+  match   page_size 64, chunked_prefill_size 8192 (a prefix hit covers chunk*(ceil(aligned/chunk)-1) tok)
+```
+
+On an engine started without L2/L3 the same section says so instead of guessing:
+
+```
+  device  798,848 tok  [used 0, free 2,656]
+  host    --  no L2 pool reported (enable_hierarchical_cache=false)
+  l3      --  no storage backend attached
+```
+
+Notes: `--` means the engine publishes nothing, never zero.  HiCache storage
+backends publish **no token total**, so `storage_total_tokens` stays `null` and
+the backend's own config is echoed instead (credential-looking keys come back
+as `<redacted>`).  The same block is machine-readable under `cache` in
+`kvpress detect --json`, and `e2e/capacity_sweep.py` reads it (falling back to
+raw `server_info` / `/metrics` for detections written before it existed).
+
 ## Layout
 
 | path | what |

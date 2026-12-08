@@ -209,6 +209,62 @@ class SGLangAdaptor(Adaptor):
             block_size=int(info.get("page_size") or 1),
         )
 
+    def cache_tiers(self, probe: Dict[str, Any]) -> Dict[str, Any]:
+        """Tier sizes and the L3 identity, from /server_info + /metrics.
+
+        Only device and host publish a size: an HiCache storage backend
+        reports no total (mooncake is bounded by its cluster's segment config
+        plus SSD offload, not by anything the engine will say), so
+        `storage_total_tokens` stays None and the caller reads the backend's
+        own config instead.
+        """
+        out = super().cache_tiers(probe)
+        info = probe.get("server_info") or {}
+        metrics = probe.get("metrics") or {}
+
+        def num(key: str) -> Optional[int]:
+            value = metrics.get(key)
+            if isinstance(value, (int, float)):
+                return int(value)
+            return None
+
+        device = info.get("max_total_num_tokens")
+        if not isinstance(device, (int, float)):
+            device = num("sglang:max_total_num_tokens")
+        backend = str(info.get("hicache_storage_backend") or "").strip()
+        out.update({
+            "device_tokens": int(device) if isinstance(device, (int, float))
+            else None,
+            "device_used_tokens": num("sglang:kv_used_tokens"),
+            "device_free_tokens": num("sglang:kv_available_tokens"),
+            "host_tokens": num("sglang:hicache_host_total_tokens"),
+            "host_used_tokens": num("sglang:hicache_host_used_tokens"),
+            "hicache_ratio": info.get("hicache_ratio"),
+            "hicache_size_gib": info.get("hicache_size"),
+            "storage_backend": backend or None,
+            "storage_attached": bool(backend),
+            "storage_total_tokens": num(
+                "sglang:hicache_storage_total_tokens"),
+            "write_policy": (str(info.get("hicache_write_policy"))
+                             if info.get("hicache_write_policy") else None),
+            "page_size": info.get("page_size"),
+            "chunked_prefill_size": info.get("chunked_prefill_size"),
+            "hierarchical_cache": bool(info.get("enable_hierarchical_cache")),
+        })
+        raw = info.get("hicache_storage_backend_extra_config")
+        conf: Dict[str, Any] = {}
+        if isinstance(raw, dict):
+            conf = raw
+        elif isinstance(raw, str) and raw.strip() not in ("", "null"):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    conf = parsed
+            except ValueError:
+                conf = {}
+        out["storage_config"] = self.public_config(conf)
+        return out
+
     def write_policy(self, probe: Dict[str, Any]) -> Optional[str]:
         info = probe.get("server_info") or {}
         value = info.get("hicache_write_policy")

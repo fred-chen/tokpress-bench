@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from kvpress_pkg.detect import DetectionError, detect, probe_endpoint
@@ -96,3 +98,45 @@ class TestLoadProbe:
         finally:
             busy.stop()
             old.stop()
+
+
+def test_detect_reports_tier_sizes_and_the_l3_backend(sglang_server, capsys):
+    """`detect` must answer "how much fits in each tier, and what IS the L3"
+    -- the numbers a capacity sweep divides by, and the backend identity
+    (mooncake vs nixl vs file) with the settings that bound it."""
+    cache = probe_endpoint(sglang_server.endpoint).cache
+    assert cache["device_tokens"] and cache["host_tokens"]
+    assert cache["storage_backend"] == "MockMooncake"
+    assert cache["storage_attached"] is True
+    # a backend that publishes no size stays None -- a made-up number would
+    # become a made-up warm count downstream
+    assert cache["storage_total_tokens"] is None
+    assert cache["storage_config"]["global_segment_size"] == "16gb"
+    assert cache["storage_config"]["enable_ssd_offload"] is True
+    assert cache["layers"] == ["device", "host", "storage"]
+    # credentials in the backend config never leave the process
+    assert cache["storage_config"]["access_key"] == "<redacted>"
+    assert "AKIA-MUST-NOT-LEAK" not in json.dumps(cache)
+
+    from kvpress_pkg.cli import main
+    assert main(["detect", "--endpoint", sglang_server.endpoint]) == 0
+    out = capsys.readouterr().out
+    assert "cache tiers:" in out
+    assert "l3      MockMooncake  attached" in out
+    assert "global_segment_size" in out and "16gb" in out
+    assert "no total reported" in out
+    assert "AKIA-MUST-NOT-LEAK" not in out
+    assert "chunked_prefill_size" in out          # hit granularity is printed
+
+
+def test_detect_on_a_plain_engine_says_so(sglang_plain, capsys):
+    cache = probe_endpoint(sglang_plain.endpoint).cache
+    assert cache["storage_backend"] is None
+    assert cache["storage_attached"] is False
+    assert cache["storage_config"] == {}
+    assert "storage" not in cache["layers"]
+    from kvpress_pkg.cli import main
+    main(["detect", "--endpoint", sglang_plain.endpoint])
+    out = capsys.readouterr().out
+    assert "l3      --  no storage backend attached" in out
+    assert "host" in out                          # L2 line still printed

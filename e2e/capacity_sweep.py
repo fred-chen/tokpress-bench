@@ -281,21 +281,39 @@ def probe_capacities(endpoint: str, *, offline: bool = False,
 
     server_info = doc.get("server_info") or {}
     metrics = doc.get("metrics") or {}
-    device = _num(server_info.get("max_total_num_tokens"))
-    host = _metric(metrics, "hicache_host_total_tokens")
-    storage = _metric(metrics, "hicache_storage_total_tokens")
+    # kvpress already resolves the tiers (adaptor.cache_tiers): same metric
+    # names, plus the semantics of a storage backend that reports no total.
+    # Older detects (and the mock) predate the block, so keep the fallback.
+    cache = doc.get("cache") or {}
+
+    def _pick(primary, fallback):
+        return primary if primary is not None else fallback
+
+    # kvpress already resolves the tiers (Adaptor.cache_tiers): the same metric
+    # names, plus the semantics of a storage backend that reports no total.
+    # Detections written before that block (and the mock engine) fall back to
+    # reading server_info / metrics here.
+    device = _pick(_num(cache.get("device_tokens")),
+                   _num(server_info.get("max_total_num_tokens")))
+    host = _pick(_num(cache.get("host_tokens")),
+                 _metric(metrics, "hicache_host_total_tokens"))
+    storage = _pick(_num(cache.get("storage_total_tokens")),
+                    _metric(metrics, "hicache_storage_total_tokens"))
     # Which tiers this engine actually HAS.  A plain engine (no --enable-
-    # hierarchical-cache, no mooncake backend) reports neither, and there the
+    # hierarchical-cache, no storage backend) reports neither, and there the
     # sweep must neither clear L3 nor offer an L2 line -- on 2026-12-09 a run
     # against an a100 endpoint without L2/L3 died on the L3 clear returning 400.
-    layers = ["device"]
-    if ((server_info.get("enable_hierarchical_cache")
-         and ((server_info.get("hicache_size") or 0) > 0
-              or (server_info.get("hicache_ratio") or 0) > 0))
-            or (host or 0) > 0):
-        layers.append("host")
-    if server_info.get("hicache_storage_backend") or (storage or 0) > 0:
-        layers.append("storage")
+    if cache.get("layers"):
+        layers = list(cache["layers"])
+    else:
+        layers = ["device"]
+        if ((server_info.get("enable_hierarchical_cache")
+             and ((server_info.get("hicache_size") or 0) > 0
+                  or (server_info.get("hicache_ratio") or 0) > 0))
+                or (host or 0) > 0):
+            layers.append("host")
+        if server_info.get("hicache_storage_backend") or (storage or 0) > 0:
+            layers.append("storage")
     caps = {"cache_layers": layers,
             "device_tokens": device, "host_tokens": host,
             "storage_tokens": storage,

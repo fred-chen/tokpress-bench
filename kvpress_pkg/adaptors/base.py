@@ -302,6 +302,45 @@ class Adaptor:
         """Route that clears an attached L3 storage backend, if any."""
         return None
 
+    # -- cache tier sizes ---------------------------------------------------
+    # What each tier can HOLD (in tokens) and what L3 actually is.  A capacity
+    # sweep needs this to say how many prefixes fit; `*_tokens` are sizes, the
+    # `*_used_tokens` are the instantaneous readings that show whether the tier
+    # is the bottleneck right now.  An engine that publishes nothing gets None,
+    # never a guess: "unknown" must stay distinguishable from "zero".
+    def cache_tiers(self, probe: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "device_tokens": None, "device_used_tokens": None,
+            "device_free_tokens": None,
+            "host_tokens": None, "host_used_tokens": None,
+            "storage_backend": None, "storage_attached": False,
+            "storage_total_tokens": None, "storage_used_tokens": None,
+            "storage_config": {},
+            "write_policy": None, "page_size": None,
+            "chunked_prefill_size": None,
+        }
+
+    #: config keys that may carry credentials, by backend
+    SECRET_KEY_RE = "key|secret|token|password|passwd|credential|authorization"
+
+    @classmethod
+    def public_config(cls, conf: Dict[str, Any]) -> Dict[str, Any]:
+        """Storage-backend settings safe to print (and to keep in a report).
+
+        Backend extra config is a free-form document and some backends put
+        object-store credentials in it, so echo the plumbing (addresses, ports,
+        sizes, paths, policies) and drop anything that smells like a secret.
+        """
+        import re as _re
+        secret = _re.compile(cls.SECRET_KEY_RE, _re.I)
+        out: Dict[str, Any] = {}
+        for key, value in (conf or {}).items():
+            if secret.search(str(key)):
+                out[str(key)] = "<redacted>"
+            elif isinstance(value, (str, int, float, bool)) or value is None:
+                out[str(key)] = value
+        return dict(sorted(out.items()))
+
     # -- mooncake direct access -------------------------------------------
     def mooncake_targets(self, probe: Dict[str, Any]
                          ) -> Optional[MooncakeTargets]:

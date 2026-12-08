@@ -2085,3 +2085,29 @@ def test_the_grace_floor_is_still_requested(tmp_path, monkeypatch):
     assert cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
                     "--concurrency", "1", "--grace", "30"]) == 0
     assert 30.0 in slept or 30 in slept
+
+
+def test_probe_prefers_the_cache_block_the_engine_resolved(tmp_path,
+                                                           monkeypatch):
+    """kvpress resolves tier sizes once (adaptor.cache_tiers).  The sweep reads
+    that block instead of re-guessing from raw metrics, and only falls back for
+    detections written before it existed."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    (tmp_path / "kvpress-new.analysis.json").write_text(json.dumps({
+        "detection": {
+            "endpoint": "http://e:1", "engine": "sglang", "version": "0.5.22",
+            "cache": {"layers": ["device", "host"],
+                      "device_tokens": 111000, "host_tokens": 222000,
+                      "storage_total_tokens": None},
+            # deliberately different: if the fallback ran, these would show up
+            "server_info": {"max_total_num_tokens": 999, "page_size": 16,
+                            "chunked_prefill_size": 256},
+            "metrics": {"hicache_host_total_tokens": 888}}}),
+        encoding="utf-8")
+    caps, source = cs.probe_capacities("http://e:1", offline=True)
+    assert caps["device_tokens"] == 111000.0
+    assert caps["host_tokens"] == 222000.0
+    assert caps["cache_layers"] == ["device", "host"]
+    # geometry still comes from server_info (the block keeps a copy, but the
+    # raw fields are authoritative for page/chunk sizes)
+    assert caps["chunked_prefill_size"] == 256.0

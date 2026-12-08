@@ -43,6 +43,8 @@ class Detection:
     server_info: Dict[str, Any] = field(default_factory=dict)
     metrics: Dict[str, Any] = field(default_factory=dict)
     capabilities: Dict[str, Any] = field(default_factory=dict)
+    # tier sizes in tokens + the L3 backend identity (see Adaptor.cache_tiers)
+    cache: Dict[str, Any] = field(default_factory=dict)
     probed_at: str = ""
     control_probed: bool = False
     request_api: str = "completions"   # tokspress transport for this engine
@@ -66,6 +68,7 @@ class Detection:
             "server_info": self.server_info,
             "metrics": self.metrics,
             "capabilities": self.capabilities,
+            "cache": self.cache,
             "probed_at": self.probed_at,
             "control_probed": self.control_probed,
             "request_api": self.request_api,
@@ -243,6 +246,10 @@ def probe_endpoint(endpoint: str, api_key: str = "", insecure: bool = False,
     probe_view["request_api"] = detection.request_api
     caps: Capabilities = adaptor.capabilities(probe_view)
     detection.capabilities = caps.to_json()
+    detection.cache = adaptor.cache_tiers(probe_view)
+    # the layer list belongs with the sizes: a reader asking "how much fits in
+    # L2" needs both the tier set and its capacity in one place
+    detection.cache["layers"] = list(caps.cache_layers)
     return detection
 
 
