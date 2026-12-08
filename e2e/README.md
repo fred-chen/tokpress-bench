@@ -257,13 +257,18 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
   `--concurrency 1,4,16,64` 或 `--warm-cap` 收敛，再做全量。
 - **`--repeats N` 是整格重复**（重复冷重置 → 预热 → 测量，不是复用暖态），
   多轮取中位；复用暖态的重复会把「冷请求」变成命中，结果不可用。
-- **报表并列**：`runs/e2e-capacity-<stamp>.{md,html,json}` +
-  `runs/charts-capacity/<stamp>/*.svg`，中心页 `runs/capacity-index.html`。
-  与 `cache_benefit.py` 的 `runs/index.html` 是**同一台 http.server
-  （根目录 `runs/`、默认 8388）上并列的两个系列**：两个中心页与所有独立
-  报告页顶部共享同一组切换按钮（缓存收益阶梯 ⇄ 容量阶梯），`index.html`
-  还有一行指针实时汇总磁盘上的容量运行；共享件在 `e2e/report_series.py`
-  （两边都不 import 对方）。`--serve` 复用已在跑的报表服务器。
+- **三层导航，缺省自动起服务器**：`runs/` 由同一台 http.server 服务
+  （默认 8388），两个脚本**跑完都自动启动或复用**它并打印全部可访问地址
+  （`--no-serve` 关闭）。页面分三层：
+  | 层 | 文件 | 内容 |
+  |---|---|---|
+  | 首页 `/` | `index.html` | **按 e2e 脚本类型分类**，每个系列一张卡片：测什么、哪个脚本产出、共几次运行、最近一次的 stamp/endpoint/并发/负载/格数，以及进入中心页与直连最新明细（HTML/md/json） |
+  | 系列中心 | `cache-benefit.html` · `capacity-index.html` | 该系列最近一次完整内联 + 全部历史表 |
+  | 单份报告 | `e2e-<series>-<stamp>.html` | 单次运行的图表与证据链 |
+  三层之间顶部共享同一组按钮（报告首页 · 缓存收益阶梯 · 容量阶梯，当前
+  项高亮）。新增第三个 e2e 脚本只需在 `e2e/report_series.py` 的 `SERIES`
+  加一条，首页卡片与切换按钮自动出现。共享件都在 `report_series.py`，
+  两个脚本互不 import。
 - **报告结构**：§0 速览（每档能全服务到多少并发 + 容量推算 + 一句结论）、
   §1 TTFT、§2 decode 速度、§3 端到端完成时间、§4 可服务并发与吞吐、
   §5 方法与口径、§6 证据链（逐格 tier 归属 + 文件）。趋势图一场景一分面，

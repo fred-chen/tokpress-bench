@@ -1917,7 +1917,7 @@ def emit_html(stamp: str, args, md: str, out_md: Path, out_json: Path,
         '<div class="banner">'
         '<a href="%s" download>下载 Markdown 报告</a>'
         '<a href="%s" download>下载 JSON 数据</a>'
-        '<a href="./index.html">返回报告中心（最近一次 + 历史列表）</a>'
+        '<a href="./cache-benefit.html">返回本系列中心（缓存收益阶梯）</a>'
         '</div>'
         '<div class="meta">本页面与下载链接由 <code>http.server</code> 从 '
         '<code>runs/</code> 目录提供服务；直接以文件打开时相对链接同样有效。'
@@ -1988,11 +1988,12 @@ def collect_history(runs_dir: Path) -> List[Dict[str, Any]]:
 
 def emit_index(runs_dir: Path, current_md: Optional[Path] = None,
                current_json: Optional[Path] = None) -> Path:
-    """runs/index.html -- the report center http.server serves at `/`:
-    the latest run rendered inline, then a history table linking every
-    past run (view HTML/MD, download MD/JSON).  A switcher bar links the
-    parallel capacity-sweep centre (report_series), so both e2e reports
-    are first-class citizens of the same server."""
+    """runs/cache-benefit.html -- this series' centre: the latest run inline,
+    then a history table linking every past run (view HTML/MD, download
+    MD/JSON).  Also refreshes runs/index.html, the portal http.server serves
+    at `/` that lists every e2e report series (report_series.portal), so a
+    third script only needs a SERIES entry to appear here and in the
+    switcher."""
     hist = collect_history(runs_dir)
     latest_md = current_md if (current_md and current_md.is_file()) else None
     if latest_md is None:
@@ -2070,8 +2071,9 @@ def emit_index(runs_dir: Path, current_md: Optional[Path] = None,
               report_series.capacity_pointer(runs_dir),
               len(hist), time.strftime("%Y-%m-%d %H:%M:%S"),
               html_mod.escape(latest_stamp), banner, body, len(hist), table))
-    path = runs_dir / "index.html"
+    path = runs_dir / "cache-benefit.html"
     path.write_text(doc, encoding="utf-8")
+    report_series.portal(runs_dir, HTML_CSS)
     return path
 
 

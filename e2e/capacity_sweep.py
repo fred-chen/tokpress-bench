@@ -1054,16 +1054,18 @@ def emit_html(stamp: str, md: str, out_md: Path,
 
 
 def write_index(stamp: str) -> Path:
-    """runs/capacity-index.html -- the capacity series' report centre, a
-    first-class sibling of cache_benefit's index.html on the same server:
-    switcher bar, latest sweep inlined, full history table."""
-    return rs.write_center(
+    """runs/capacity-index.html -- this series' centre (switcher bar, latest
+    sweep inlined, full history table), plus a refresh of the portal at
+    runs/index.html that lists every e2e report series."""
+    centre = rs.write_center(
         RUNS, css=cb.HTML_CSS, title="e2e 容量阶梯 · 报告中心",
         heading="e2e 容量阶梯 · 报告中心",
         intro="层级组合 × 并发：每请求 TTFT / decode 速度 / 端到端时间随"
               "并发的塌方曲线（并列系列：缓存收益阶梯）",
         active="capacity", current_stamp=stamp,
         inline=lambda html_body: cb._inline_chart_imgs(html_body, stamp))
+    rs.portal(RUNS, cb.HTML_CSS)
+    return centre
 
 
 def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
@@ -1103,6 +1105,7 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
     log("[capacity] report : %s" % out_md.with_suffix(".html"))
     log("[capacity] data   : %s" % out_json)
     log("[capacity] centre : %s" % index)
+    log("[capacity] portal : %s" % (RUNS / rs.HOME_FILE))
     return out_json
 
 
@@ -1335,7 +1338,7 @@ def serve_report(stamp: str, args) -> Optional[int]:
     page answers from the shared runs/ root, so an already-running report
     server is reused and both centres come up on one port."""
     return cb.serve_report(RUNS, "e2e-capacity-%s.html" % stamp,
-                           args.serve_port, bool(args.serve))
+                           args.serve_port, not args.no_serve)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1396,9 +1399,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="do not abort when a warm round comes back entirely"
                          " 'unavailable' (engine gave no cache fields: the "
                          "sweep would have no hit evidence at all)")
-    ap.add_argument("--serve", action="store_true",
-                    help="serve runs/ over HTTP after the sweep (reuses the "
-                         "cache_benefit report server when it is up)")
+    ap.add_argument("--no-serve", action="store_true",
+                    help="skip starting/reusing the report server (by "
+                         "default the sweep ends by serving runs/ and "
+                         "printing the URLs, like cache_benefit.py)")
     ap.add_argument("--serve-port", type=int, default=cb.REPORT_SERVER_PORT,
                     help="http.server port over runs/ (default %d, shared "
                          "with the cache-benefit series)"

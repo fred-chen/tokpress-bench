@@ -11,20 +11,119 @@ import html as html_mod
 import json
 import time
 
+HOME_FILE = "index.html"
+
 SERIES: List[Dict[str, str]] = [
-    {"key": "cache-benefit", "label": "缓存收益阶梯", "index": "index.html",
-     "desc": "逐层强制放置：TTFT 与端到端 tok/s 相对重算的收益"},
-    {"key": "capacity", "label": "容量阶梯", "index": "capacity-index.html",
-     "desc": "层级组合 × 并发：每请求指标随并发的塌方曲线"},
+    {"key": "cache-benefit", "label": "缓存收益阶梯",
+     "index": "cache-benefit.html", "prefix": "e2e-cache-benefit-",
+     "desc": "逐层强制放置（device / host / storage）：每层相对重算与相对"
+             "上一层的 TTFT、端到端 prefill/decode tok/s 收益。",
+     "script": "e2e/cache_benefit.py"},
+    {"key": "capacity", "label": "容量阶梯",
+     "index": "capacity-index.html", "prefix": "e2e-capacity-",
+     "desc": "层级组合 × 并发：仅 HBM / +L2 / +L3 各能撑住多少并发，越界后"
+             "每请求 TTFT、decode 速度、端到端时间怎么塌。",
+     "script": "e2e/capacity_sweep.py"},
 ]
 
 CAPACITY_PREFIX = "e2e-capacity-"
 
 
+def _scan(runs_dir: Path, prefixes: List[str]) -> List[Dict[str, Any]]:
+    """Runs of one series on disk, newest first, from their JSON payloads
+    (unreadable JSON degrades to a bare row so the files stay linked)."""
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+    for prefix in prefixes:
+        for jp in sorted(runs_dir.glob(prefix + "*.json"), reverse=True):
+            stamp = jp.stem[len(prefix):]
+            if stamp in seen:
+                continue
+            seen.add(stamp)
+            try:
+                d = json.loads(jp.read_text(encoding="utf-8"))
+            except Exception:                        # noqa: BLE001
+                d = {}
+            wls = d.get("workloads") or d.get("scenarios") or {}
+            out.append({
+                "stamp": stamp,
+                "endpoint": d.get("endpoint") or "—",
+                "runs_md": jp.with_suffix(".md"),
+                "runs_html": jp.with_suffix(".html"),
+                "runs_json": jp,
+                "detail": "并发 %s · %d 负载 · %d 格" % (
+                    "/".join(str(c) for c in d.get("concurrency") or []) or "—",
+                    len(wls), len(d.get("cells") or {})),
+            })
+    out.sort(key=lambda r: r["stamp"], reverse=True)
+    return out
+
+
+def collect_benefit(runs_dir: Path) -> List[Dict[str, Any]]:
+    return _scan(runs_dir, ["e2e-cache-benefit-", "e2e-ttft-benefit-"])
+
+
+def collect_capacity_runs(runs_dir: Path) -> List[Dict[str, Any]]:
+    return _scan(runs_dir, [CAPACITY_PREFIX])
+
+
+def portal(runs_dir: Path, css: str) -> Path:
+    """The landing page at `/` (index.html): one card per e2e report
+    series -- what it measures, which script writes it, how many runs exist
+    and a direct link to the newest one.  Adding a third e2e script means
+    adding one SERIES entry; this page and the switcher pick it up."""
+    cards = []
+    for entry in SERIES:
+        runs = (_scan(runs_dir, [entry["prefix"]])
+                if entry["prefix"] != CAPACITY_PREFIX
+                else collect_capacity_runs(runs_dir))
+        if entry["prefix"] == "e2e-cache-benefit-":
+            runs = collect_benefit(runs_dir)
+        latest = runs[0] if runs else None
+        body = ("<div class='meta'>暂无运行 · 跑一次 <code>%s</code> 就会出现在这里</div>"
+                % html_mod.escape(entry["script"]) if not latest else
+                "<div class='meta'>共 %d 次运行 · 最近 <code>%s</code> · <code>%s</code><br>"
+                "%s</div>"
+                % (len(runs), html_mod.escape(latest["stamp"]),
+                   html_mod.escape(str(latest["endpoint"])),
+                   html_mod.escape(latest["detail"])))
+        links = ("<div class='banner'><a href='./%s'>进入%s中心</a></div>"
+                 % (html_mod.escape(entry["index"]),
+                    html_mod.escape(entry["label"])))
+        if latest and latest["runs_html"].is_file():
+            links += ("<div class='meta'>最新明细：<a href='./%s'>HTML</a>"
+                      " · <a href='./%s' download>md</a> · "
+                      "<a href='./%s' download>json</a></div>"
+                      % (html_mod.escape(latest["runs_html"].name),
+                         html_mod.escape(latest["runs_md"].name),
+                         html_mod.escape(latest["runs_json"].name)))
+        cards.append("<div class='card'><h2>%s</h2>%s%s</div>"
+                     % (html_mod.escape(entry["label"]),
+                        html_mod.escape(entry["desc"]), body + links))
+    doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
+           "<meta name=viewport content='width=device-width,initial-scale=1'>"
+           "<title>e2e 报告首页</title><style>%s"
+           ".card{border:1px solid #d0d7de;border-radius:12px;padding:6px "
+           "18px 14px;margin:18px 0;background:#fff}"
+           ".card h2{margin-top:14px;border-left:4px solid #2f6feb;"
+           "padding-left:10px}"
+           "@media (prefers-color-scheme:dark){.card{border-color:#30363d;"
+           "background:#111826}}</style></head>"
+           "<body><h1>e2e 报告首页</h1>"
+           '<div class="meta">同一台 http.server（根目录 <code>runs/</code>）'
+           "上的 %d 类报告，点击进入各自中心页查看明细与历史 · 生成于 %s"
+           "</div>%s</body></html>"
+           % (css, len(SERIES), time.strftime("%Y-%m-%d %H:%M:%S"),
+              "".join(cards)))
+    path = runs_dir / HOME_FILE
+    path.write_text(doc, encoding="utf-8")
+    return path
+
+
 def switcher_bar(active: str) -> str:
     """Top-of-page pill bar linking every report series; the active series
     renders as a highlighted, non-clickable pill."""
-    pills = []
+    pills = ['<a class="home" href="./index.html">报告首页</a>']
     for s in SERIES:
         if s["key"] == active:
             pills.append('<span class="on">%s</span>'

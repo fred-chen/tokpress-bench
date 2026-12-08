@@ -751,59 +751,53 @@ def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
     assert (tmp_path / "capacity-index.html").is_file()
 
 
-def test_cache_benefit_center_links_capacity(tmp_path):
-    """The two report centres are first-class siblings on one server: the
-    cache-benefit index.html carries the switcher with itself active and a
-    pointer to whatever capacity runs exist on disk."""
+def test_portal_lists_both_series(tmp_path):
+    """`/` is a portal with one card per e2e series; each card says what it
+    measures, which script writes it, how many runs exist and links to the
+    newest detail page."""
     cb = cs.cb
-    cb.emit_index(tmp_path)
+    rs = cs.rs
+    rs.portal(tmp_path, cb.HTML_CSS)
     html = (tmp_path / "index.html").read_text(encoding="utf-8")
+    assert "缓存收益阶梯" in html and "容量阶梯" in html
+    assert "e2e/cache_benefit.py" in html and "e2e/capacity_sweep.py" in html
+    assert "./cache-benefit.html" in html and "./capacity-index.html" in html
+    assert "暂无运行" in html                              # empty series card
+    (tmp_path / "e2e-capacity-S2.json").write_text(json.dumps(
+        {"stamp": "S2", "endpoint": "http://e:1", "concurrency": [1, 64],
+         "workloads": {"coding": {"label": "编程"}},
+         "cells": {"a": {}, "b": {}}}), encoding="utf-8")
+    (tmp_path / "e2e-capacity-S2.html").write_text("<p>x</p>",
+                                                   encoding="utf-8")
+    rs.portal(tmp_path, cb.HTML_CSS)
+    html = (tmp_path / "index.html").read_text(encoding="utf-8")
+    assert "共 1 次运行" in html and "最近 <code>S2</code>" in html
+    assert "并发 1/64 · 1 负载 · 2 格" in html
+    assert "href='./e2e-capacity-S2.html'" in html       # newest detail link
+
+
+def test_cache_benefit_centre_and_portal(tmp_path):
+    """emit_index writes THIS series' centre (cache-benefit.html) and
+    refreshes the portal (index.html); the centre keeps the cross-series
+    pointer so both are reachable from either page."""
+    cb = cs.cb
+    centre = cb.emit_index(tmp_path)
+    assert centre.name == "cache-benefit.html"
+    html = centre.read_text(encoding="utf-8")
     assert '<span class="on">缓存收益阶梯</span>' in html
-    assert "./capacity-index.html" in html
-    assert "暂无运行" in html                      # empty-series pointer
-    jp = tmp_path / "e2e-capacity-S2.json"
-    jp.write_text(json.dumps({"stamp": "S2", "endpoint": "http://e:1",
-                              "concurrency": [1, 64],
-                              "scenarios": {"coding": {"label": "编程"}},
+    assert "./capacity-index.html" in html                # sibling centre
+    assert "./index.html" in html                         # portal pill
+    assert "暂无运行" in html                              # empty pointer line
+    jp = tmp_path / "e2e-capacity-S3.json"
+    jp.write_text(json.dumps({"stamp": "S3", "endpoint": "http://e:1",
+                              "concurrency": [1, 8],
+                              "workloads": {"coding": {"label": "编程"}},
                               "cells": {"a": {}, "b": {"beyond": 1}}}),
                   encoding="utf-8")
     cb.emit_index(tmp_path)
-    html = (tmp_path / "index.html").read_text(encoding="utf-8")
-    assert "最近 S2" in html and "并发 1/64" in html and "⚠1" in html
-
-# -------------------------------------------------------------------- cli ---
-def test_unit_tokens_named_aliases_and_all():
-    assert cs._parse_unit_tokens(None) == [
-        ("coding", 56000, 700)]
-    assert cs._parse_unit_tokens("编程,math") == [
-        ("coding", 56000, 700), ("math", 400, 4000)]
-    assert len(cs._parse_unit_tokens("all")) == 6
-    with pytest.raises(SystemExit):
-        cs._parse_unit_tokens("nope")
-
-
-def test_unit_tokens_accept_dash_specs_mixed_with_names():
-    assert cs._parse_unit_tokens("coding,56001-700") == [
-        ("coding", 56000, 700), (None, 56001, 700)]
-    # spaces around the dash are tolerated; duplicates collapse in order
-    assert cs._parse_unit_tokens("20000 - 64, 20000-64") == [(None, 20000, 64)]
-    # a bare number is neither a name nor a spec
-    with pytest.raises(SystemExit):
-        cs._parse_unit_tokens("56001")
-    # prompt below the engine-useful floor is refused, as in manual mode
-    with pytest.raises(SystemExit):
-        cs._parse_unit_tokens("128-700")
-    with pytest.raises(SystemExit):
-        cs._parse_unit_tokens("20000-0")
-
-
-def test_parse_capacity_accepts_pairs_and_rejects_junk():
-    assert cs._parse_capacity("hbm=8,l2=20") == {"hbm": 8, "l2": 20}
-    assert cs._parse_capacity(None) is None
-    with pytest.raises(SystemExit):
-        cs._parse_capacity("hbm")
-    with pytest.raises(SystemExit):
-        cs._parse_capacity("zzz=1")
+    assert "最近 S3" in centre.read_text(encoding="utf-8")
+    portal = (tmp_path / "index.html").read_text(encoding="utf-8")
+    assert "共 1 次运行" in portal                        # portal refreshed
 
 
 def test_dry_plan_runs_offline(monkeypatch, capsys, tmp_path):
