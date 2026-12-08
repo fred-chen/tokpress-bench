@@ -47,6 +47,7 @@ import subprocess
 import sys
 import time
 from collections import OrderedDict
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -92,9 +93,25 @@ PROFILES: Dict[str, Dict[str, Any]] = {
             "budget": ("device",), "color": "#c9543f"},
     "host": {"label": "HBM + L2(host)", "tiers": ("device", "host"),
              "budget": ("device", "host"), "color": "#2f6feb"},
-    "storage": {"label": "HBM + L2 + L3(storage)",
-                "tiers": ("device", "host", "storage"),
-                "budget": ("device", "host", "storage"), "color": "#2da44e"},
+    # NOT the cumulative ladder: this line answers "what if there were no L2?"
+    # so each extra tier's own benefit is readable.  The engine cannot be made
+    # to skip L2 at run time -- with a host pool present it serves from host
+    # (run 144541: 74 host hits, 0 storage hits) -- so rows the engine served
+    # from host are re-labelled as would-be-L3 hits and their latency comes
+    # from the L3 calibration below.  Everything about that is printed in §5;
+    # the definitive number needs an engine restarted without the host tier.
+    "storage": {"label": "HBM + L3（不含 L2）",
+                "tiers": ("device", "storage"),
+                "modelled": ("host",),
+                "budget": ("device", "storage"), "color": "#2da44e"},
+    # reference line: what the engine actually did, all three tiers present.
+    # Derived from the same waves (never planned on its own), so it costs
+    # nothing and keeps continuity with the runs recorded before the
+    # per-tier split.
+    "all": {"label": "HBM + L2 + L3（引擎现状）",
+            "tiers": ("device", "host", "storage"),
+            "budget": ("device", "host", "storage"), "color": "#57606a",
+            "derived": True},
     # default mode (no --tiers): no capacity emulation at all, one curve
     # engine is currently configured as.  Every tier counts as a hit, so the
     # run makes no claim about WHICH level served it -- it only reports what
@@ -119,8 +136,11 @@ IDEAL_COLOR = "#9aa4b2"
 # chart palette: add the profile labels next to the tier colours the shared
 # chart builders already know (they fall back to grey for unknown names).
 cb.CHART_COLORS.update({PROFILES[p]["label"]: PROFILES[p]["color"]
-                        for p in PROFILE_ORDER})
-cb.CHART_COLORS[PROFILES["live"]["label"]] = PROFILES["live"]["color"]
+                        for p in PROFILES})   # incl. the derived reference line
+# the HBM+L3 line carries a （折算） marker wherever its latencies were
+# modelled; keep it coloured like its unmarked twin
+cb.CHART_COLORS[PROFILES["storage"]["label"] + "（折算）"] = \
+    PROFILES["storage"]["color"]
 cb.CHART_COLORS[IDEAL_LABEL] = IDEAL_COLOR
 
 TIER_PREFIX = ("sglang:", "vllm:")
@@ -166,6 +186,15 @@ def _median(vals: Sequence[float]) -> Optional[float]:
     mid = len(vals) // 2
     return float(vals[mid]) if len(vals) % 2 else \
         (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def _percentile(vals: Sequence[float], pct: float) -> Optional[float]:
+    """Nearest-rank percentile, used only for the modelled distribution."""
+    vals = sorted(v for v in vals if isinstance(v, (int, float)))
+    if not vals:
+        return None
+    idx = min(len(vals) - 1, max(0, int(math.ceil(pct / 100.0 * len(vals))) - 1))
+    return float(vals[idx])
 
 
 def _mean(vals: Sequence[Optional[float]]) -> Optional[float]:
@@ -661,6 +690,9 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
         "cached_tokens_total": summary.get("cached_tokens_total"),
         "cache_hit_token_rate": summary.get("cache_hit_token_rate"),
         "tiers": tiers,
+        # aligned with `tiers` (both in sample order): the raw material for
+        # the "what if this tier did not exist" model
+        "row_ttft": [sp.get("ttft_ms") for sp in samples],
         "false_hits": false_hits,
         "unproven": unproven,
         "tier_counts": _count(tiers),
@@ -684,8 +716,27 @@ def _sorted_tiers(counts: Dict[str, int]) -> List[Tuple[str, int]]:
                                                   kv[0]))
 
 
+def plabel(profile: str, args=None) -> str:
+    """Deployment label.  The HBM+L3 line's latency is a tier-substitution
+    model whenever the engine actually served rows from L2, so the label says
+    so at every place it is printed -- a reader must never have to hunt for
+    the §5 caveat."""
+    lab = PROFILES[profile]["label"]
+    if profile == "storage" and bool(getattr(args, "l3_modelled", False)):
+        return lab + "（折算）"
+    return lab
+
+
+def plabel_doc(doc: Dict[str, Any], profile: str) -> str:
+    return plabel(profile, SimpleNamespace(l3_modelled=bool(
+        (doc or {}).get("l3_modelled"))))
+
+
 def _hits(measure: Dict[str, Any], profile: str) -> int:
-    allowed = PROFILES[profile]["tiers"]
+    # a modelled tier is still a resident copy: under "no L2" those rows would
+    # have landed in L3, so they count as hits -- only their latency changes
+    allowed = tuple(PROFILES[profile]["tiers"]) + tuple(
+        PROFILES[profile].get("modelled") or ())
     return sum(int(measure.get("tier_counts", {}).get(t, 0))
                for t in allowed)
 
@@ -738,6 +789,131 @@ def summarise_cell(cell: str, profile: str, scenario: Optional[str],
     }
 
 
+def _row_pairs(measure: Dict[str, Any]) -> List[Tuple[str, float]]:
+    """(serving tier, TTFT) per request.  `attributions[]` and `samples[]` are
+    both in sample order, so the two lists align by index; if a wave has no
+    per-request latencies the model has nothing to work with."""
+    tiers = measure.get("tiers") or []
+    ttfts = measure.get("row_ttft") or []
+    if len(ttfts) != len(tiers) or not tiers:
+        return []
+    return [(t, x) for t, x in zip(tiers, ttfts)
+            if isinstance(x, (int, float))]
+
+
+def tier_latency_table(measures: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Observed TTFT by serving tier, pooled over the whole run: the raw
+    material for the HBM+L3 model, and the audit trail for it in §5."""
+    pool: Dict[str, List[float]] = {}
+    for m in measures:
+        for tier, ms in _row_pairs(m):
+            pool.setdefault(tier, []).append(float(ms))
+    return {t: {"median_ms": _median(v), "n": len(v)}
+            for t, v in sorted(pool.items())}
+
+
+def calibrate_l3(measures: List[Dict[str, Any]], args,
+                 per_request: int) -> Dict[str, Any]:
+    """How long an L3 restore takes, or None when the run cannot say.
+
+    Priority: measured L3 hits from this very run; else the operator's own
+    `--l3-restore-tps`, with this run's queueing delay added on top of the
+    pure restore time; else nothing -- inventing a restore rate would put a
+    curve on the chart that no measurement supports.
+    """
+    table = tier_latency_table(measures)
+    sto = table.get("storage") or {}
+    if sto.get("n"):
+        return {"ms": sto["median_ms"], "samples": sto["n"],
+                "source": "本场 %d 个 L3 命中样本的 TTFT 中位数（实测）"
+                          % sto["n"],
+                "table": table, "rate": None}
+    rate = getattr(args, "l3_restore_tps", None)
+    if rate:
+        prompt = int(per_request or 0)
+        miss = (table.get("miss") or {}).get("median_ms")
+        prefill = _median([m["prefill_tps_wall"] for m in measures
+                           if isinstance(m.get("prefill_tps_wall"),
+                                         (int, float))])
+        queue = 0.0
+        if miss and prefill and prompt:
+            queue = max(0.0, miss - 1000.0 * prompt / prefill)
+        ms = 1000.0 * prompt / float(rate) + queue
+        return {"ms": ms, "samples": 0,
+                "source": ("`--l3-restore-tps=%s` 换算（%d tok ÷ %s tok/s = "
+                           "%.0f ms）+ 本场排队时延 %.0f ms"
+                           % (_thousands(float(rate)), prompt,
+                              _thousands(float(rate)),
+                              1000.0 * prompt / float(rate), queue)),
+                "table": table, "rate": float(rate)}
+    return {"ms": None, "samples": 0,
+            "source": "本场没有任何 L3 命中样本，也没给 `--l3-restore-tps`："
+                      "L3 恢复时延无从标定", "table": table, "rate": None}
+
+
+def apply_l3_model(row: Dict[str, Any], cal: Dict[str, Any]) -> None:
+    """Rewrite the HBM+L3 row as "no L2 existed": rows the engine served from
+    host would have been restored from L3 instead.  Hit COUNTS do not change
+    (a resident copy stays a resident copy); only the latencies move."""
+    measure = row.get("measure") or {}
+    pairs = _row_pairs(measure)
+    if not pairs:
+        row["l3_note"] = "该波没有逐请求时延证据，无法折算"
+        return
+    if cal.get("ms") is None:
+        row["l3_note"] = cal["source"]
+        # no numbers without a calibration: leave them unmeasured, not guessed
+        m = dict(measure)
+        for key in ("ttft_mean_ms", "ttft_p50_ms", "ttft_p95_ms",
+                    "ttft_max_ms", "wall_mean_ms", "wall_p50_ms",
+                    "wall_p95_ms", "per_req_wall_mean", "per_req_ttft_mean"):
+            m[key] = None
+        row["measure"] = m
+        row["l3_unmodellable"] = True
+        return
+    l3_ms = float(cal["ms"])
+    modelled: List[float] = []
+    shift = 0.0
+    n_sub = 0
+    for tier, ms in pairs:
+        if tier in PROFILES["storage"]["modelled"]:
+            modelled.append(l3_ms)
+            shift += max(0.0, l3_ms - ms)
+            n_sub += 1
+        else:
+            modelled.append(ms)
+    m = dict(measure)
+    m["ttft_mean_ms"] = _mean(modelled)
+    m["ttft_p50_ms"] = _median(modelled)
+    m["ttft_p95_ms"] = _percentile(modelled, 95)
+    m["ttft_max_ms"] = max(modelled)
+    n = max(1, len(modelled))
+    for key in ("wall_mean_ms", "per_req_wall_mean"):
+        if isinstance(measure.get(key), (int, float)):
+            m[key] = measure[key] + shift / n
+    row["measure"] = m
+    row["l3_substituted"] = n_sub
+    row["l3_ms_used"] = l3_ms
+    row["l3_note"] = "%d/%d 行由 host 折算为 L3（%.0f ms/行）" % (
+        n_sub, len(pairs), l3_ms)
+
+
+def reference_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The engine as it really is (all three tiers): the raw measurement the
+    HBM+L3 line was modelled from, kept side by side so the substitution is
+    always visible next to what it replaced."""
+    ref = dict(row)
+    # scenario-mode cells read "coding-storage-len…", manual-mode ones start
+    # with the profile ("storage-len…"), so match the token, not a dash pair
+    # -- an unmatched replace used to leave both rows with the same key and
+    # the payload dict silently kept only one of them.
+    name = re.sub(r"\bstorage\b", "all", row["cell"], count=1)
+    ref["cell"] = name if name != row["cell"] else row["cell"] + "-all"
+    ref["profile"] = "all"
+    ref["reference_of"] = row["cell"]
+    return ref
+
+
 def _reuse_tag(cell: Dict[str, Any]) -> str:
     if cell.get("origin"):
         return "沿用 %s" % cell["origin"]
@@ -771,7 +947,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
       "%s 下，%s（共 %d 种部署）各能撑住多少并发；越界之后每请求平均 "
       "TTFT / decode 速度 / 端到端时间怎么变。"
       % ("/".join(str(c) for c in args.concurrency),
-         "、".join("**%s**" % PROFILES[p]["label"] for p in args.profiles),
+         "、".join("**%s**" % plabel(p, args) for p in args.profiles),
          len(args.profiles)))
     A(lines, "- 工作负载（%s）：%s" % ("场景模式" if args.mode == "scenario"
                                     else "手动模式", wlist))
@@ -793,6 +969,39 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                                         r.get("cells") or 0)
                    for r in runs_hist), kept,
              len(cells) - kept))
+        A(lines, "")
+    if not flat_mode and ({"storage", "all"} & set(args.profiles)):
+        A(lines, "**三条线在哪里分开**（并发越过某层的容量，那一层的收益才谈得上）")
+        A(lines, "")
+        A(lines, "| 负载 | HBM 饱和并发 | +L2 累计饱和并发 | 本网格最大并发 |"
+          " 结论 |")
+        A(lines, "|---|---|---|---|---|")
+        top = max(args.concurrency)
+        for w in list(args.workloads.values()):
+            pr = int(w["prompt"]) + int(w["decode"])
+            dev = args.caps.get("device_tokens")
+            host = args.caps.get("host_tokens")
+            d_rows = int(dev // pr) if dev and pr > 0 else None
+            h_rows = int((dev + host) // pr) if dev and host and pr > 0 \
+                else None
+            if h_rows is None:
+                verdict = "容量未知，无法预判"
+            elif top <= (d_rows or 0):
+                verdict = ("全部落在 HBM 未饱和区 ⇒ 三条线预期**重合**；"
+                           "并发要超过 %d 才看得到任何一层的收益" % d_rows)
+            elif top <= h_rows:
+                verdict = ("越过 HBM 饱和点（%d）但不到 L2 饱和点（%d）⇒ 能看"
+                           "到 L2 的收益；**引擎不会去读 L3**，%s"
+                           % (d_rows, h_rows,
+                              "HBM+L3 线只能折算或留空"
+                              if "storage" in args.profiles else
+                              "本场数据不含 L3 命中"))
+            else:
+                verdict = ("越过 L2 饱和点（%d）⇒ L3 会被真正读到，三条线各有"
+                           "实测依据" % h_rows)
+            A(lines, "| %s | %s | %s | %d | %s |"
+              % (w["label"], "—" if d_rows is None else d_rows,
+                 "—" if h_rows is None else h_rows, top, verdict))
         A(lines, "")
     A(lines, "## 0. 速览：%s" % ("实测汇总（未分层）" if flat_mode else
                                 "每一档能撑住多少并发"))
@@ -820,7 +1029,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
             hits = top["hits"] if top else None
             reqs = top["measure"].get("requests") if top else None
             row = ([wl["label"]] if multi else []) + [
-                PROFILES[profile]["label"], ktxt,
+                plabel(profile, args), ktxt,
                 ("≤ %d" % full) if full else "—",
                 "%d/%s" % (hits, reqs) if top else "—",
                 cb._fmt_s(top["measure"].get("ttft_mean_ms")) if top else "—",
@@ -945,7 +1154,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
             A(lines, "#### %s" % wl["label"])
             A(lines, "")
         A(lines, "| 并发 | %s |"
-          % " | ".join("%s 命中 | 整请求 tok/s" % PROFILES[pp]["label"]
+          % " | ".join("%s 命中 | 整请求 tok/s" % plabel(pp, args)
                        for pp in args.profiles))
         A(lines, "|---" + "|---" * (2 * len(args.profiles)) + "|")
         for conc in args.concurrency:
@@ -1038,6 +1247,21 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
              cost.get("cold_rows", 0), cost.get("naive_cold_rows", 0),
              cost.get("hit_rows", 0), cost.get("waves", 0),
              cost.get("naive_waves", 0), MAX_ATTEMPTS))
+    if "storage" in args.profiles and not flat_mode:
+        cal = getattr(args, "l3_calibration", None) or {}
+        A(lines, "- **`HBM + L3（不含 L2）` 是折算线**：引擎三层全开时不会去读"
+              " L3——host 池还装得下的东西都留在 host 里，本场逐请求归属为 %s。"
+              "所以这条线把\u300c被 host 服务\u300d的行改记为\u300c由 L3 恢复\u300d："
+              "**命中数不变**（副本还在，只是换层放），时延换成标定值。标定：%s"
+              % (", ".join("%s×%d（中位 %s ms）"
+                           % (t, v["n"], _f1(v["median_ms"]))
+                           for t, v in (cal.get("table") or {}).items())
+                 or "无逐请求证据",
+                 cal.get("source") or "未标定（本场没跑过 L3，也没给 "
+                                      "--l3-restore-tps）") + "。")
+        A(lines, "- 这条线的**实测版**只有一条路：把引擎的 host 层关掉重启，用"
+              "默认直跑模式跑同一网格，再用 `--compare` 与本场合并——那才是\u300c没有 "
+              "L2\u300d这个部署被真实测量过。")
     if reused:
         A(lines, "- 同一 `(K,C)` 的格子是**同一个实验**：引擎不认识「部署」，"
           "部署只决定哪些层算命中、哪些算越界。因此一次共享波同时测量它们，"
@@ -1101,9 +1325,10 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
              _f1(cell["measure"].get("ttft_p95_ms")),
              _f1(cell["measure"].get("decode_tps_mean")),
              _f1(cell["measure"].get("wall_mean_ms")),
-             ",".join("%s×%d" % (k, v) for k, v in
-                      _sorted_tiers(cell["measure"].get("tier_counts") or {}))
-             or "-",
+             (",".join("%s×%d" % (k, v) for k, v in
+                       _sorted_tiers(cell["measure"].get("tier_counts") or {}))
+              or "-") + (" ⟵ " + cell["l3_note"]
+                         if cell.get("l3_note") else ""),
              Path(cell["measure"]["analysis_path"]).name))
     A(lines, "")
     unknown = [c for c in cells if c.get("unproven")]
@@ -1199,7 +1424,7 @@ def _metric_block(lines: List[str], args, cells, charts: Dict[str, str],
             A(lines, "#### %s" % wl["label"])
             A(lines, "")
         A(lines, "| 并发 | %s |"
-          % " | ".join("%s（命中/请求）" % PROFILES[pp]["label"]
+          % " | ".join("%s（命中/请求）" % plabel(pp, args)
                        for pp in args.profiles))
         A(lines, "|---" + "|---" * len(args.profiles) + "|")
         for conc in args.concurrency:
@@ -1276,7 +1501,7 @@ def _verdict(cells, args) -> List[str]:
             top = _find(cells, wid, profile, max(args.concurrency))
             if full and full >= max(args.concurrency):
                 parts.append("**%s** 在全部并发下都命中（c%d 仍有 %d/%d）"
-                             % (PROFILES[profile]["label"],
+                             % (plabel(profile, args),
                                 max(args.concurrency), cell["hits"],
                                 cell["measure"].get("requests") or 0))
             elif full:
@@ -1287,10 +1512,10 @@ def _verdict(cells, args) -> List[str]:
                         top["measure"].get("requests") or 0,
                         cb._fmt_s(top["measure"].get("ttft_mean_ms")))
                 parts.append("**%s** 可全服务到 c%d%s"
-                             % (PROFILES[profile]["label"], full, tail))
+                             % (plabel(profile, args), full, tail))
             else:
                 parts.append("**%s** 没有任何并发档全部命中"
-                             % PROFILES[profile]["label"])
+                             % plabel(profile, args))
         if parts:
             out.append(("结论（%s）：" % wl["label"] if multi else "结论：")
                        + "；".join(parts) + "。")
@@ -1306,7 +1531,7 @@ def _series_for(cells, args, key: str, wid: str,
         for conc in concs:
             cell = _find(cells, wid, profile, conc)
             vals.append(None if not cell else cell["measure"].get(key))
-        out.append((PROFILES[profile]["label"], vals))
+        out.append((plabel(profile, args), vals))
     return out
 
 
@@ -1318,7 +1543,7 @@ def _hits_series(cells, args, wid: str,
         for conc in concs:
             cell = _find(cells, wid, profile, conc)
             vals.append(None if not cell else cell["hits"])
-        sers.append((PROFILES[profile]["label"], vals))
+        sers.append((plabel(profile, args), vals))
     sers.append((IDEAL_LABEL, [float(c) for c in concs]))
     return sers
 
@@ -1472,7 +1697,7 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
                     cell.get("scenario"),
                     int((cell.get("measure") or {}).get("prompt_tokens") or 0),
                     0)) + ("" if prof is None
-                           else " · %s" % PROFILES[prof]["label"]),
+                           else " · %s" % plabel_doc(r["doc"], prof)),
                 "runs": {}})
             f["runs"].setdefault(r["name"], {})[int(cell["conc"])] = cell
     # same workload id with different lengths across runs = different grid
@@ -1749,10 +1974,17 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "cost": dict(getattr(args, "cost", None) or {}),
         "flat": bool(getattr(args, "flat", False)),
         "label": (getattr(args, "run_label", None) or ""),
+        "l3_restore_tps": getattr(args, "l3_restore_tps", None),
         "chains": list(getattr(args, "chain_plan", None) or []),
         "unmatchable": dict(getattr(args, "unmatchable", None) or {}),
         "resumed_runs": list(getattr(args, "resume_from", None) or []),
         "kept_cells": int(getattr(args, "kept_cells", 0) or 0),
+        "l3_modelled": bool(getattr(args, "l3_modelled", False)),
+        "l3_calibration": {k: v for k, v in
+                           (getattr(args, "l3_calibration", None) or {}).items()
+                           if k != "table"},
+        "l3_tier_latency": dict((getattr(args, "l3_calibration", None) or {})
+                                .get("table") or {}),
         "charts": list(charts),
         "cells": {c["cell"]: c for c in cells},
     }
@@ -1788,7 +2020,10 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     a.concurrency = doc.get("concurrency") or DEFAULT_CONCURRENCY
     a.profiles = [PROFILE_ALIASES.get(p, p)
                   for p in (doc.get("profiles") or list(PROFILE_ORDER))]
-    a.flat = bool(doc.get("flat")) or a.profiles == ["live"]
+    a.flat = bool(doc.get("flat"))
+    a.l3_modelled = bool(doc.get("l3_modelled"))
+    a.l3_calibration = doc.get("l3_calibration") or {}
+    a.l3_restore_tps = doc.get("l3_restore_tps") or a.profiles == ["live"]
     wls = doc.get("workloads")
     if not wls:                                   # legacy scenario-only JSON
         wls = {}
@@ -1834,6 +2069,9 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
                 break
     a.cost = doc.get("cost") or {}
     a.flat = bool(doc.get("flat"))
+    a.l3_modelled = bool(doc.get("l3_modelled"))
+    a.l3_calibration = doc.get("l3_calibration") or {}
+    a.l3_restore_tps = doc.get("l3_restore_tps")
     a.run_label = doc.get("label") or ""
     a.chain_plan = doc.get("chains") or []
     a.unmatchable = doc.get("unmatchable")
@@ -1938,11 +2176,22 @@ def normalise_doc_profiles(doc: Dict[str, Any]) -> Dict[str, Any]:
     payload to the current keys, so one renderer serves both generations.
     Cell NAMES keep their old text (they are evidence labels); only the
     profile field used for lookups is mapped."""
+    # Payloads written before the per-tier split measured the CUMULATIVE
+    # ladder (HBM+L2+L3) under the name that now means "HBM+L3 without L2".
+    # Their storage-profile rows carry host-served latencies, so they belong
+    # on the reference line, not on the no-L2 line -- relabelling them would
+    # turn a measurement of one deployment into a claim about another.
+    pre_split = "l3_calibration" not in doc
     for c in (doc.get("cells") or {}).values():
         c["profile"] = PROFILE_ALIASES.get(c.get("profile"),
                                           c.get("profile"))
+        if pre_split and c["profile"] == "storage":
+            c["profile"] = "all"
     if doc.get("profiles"):
-        doc["profiles"] = [PROFILE_ALIASES.get(p, p) for p in doc["profiles"]]
+        doc["profiles"] = sorted(
+            {("all" if pre_split and PROFILE_ALIASES.get(p, p) == "storage"
+              else PROFILE_ALIASES.get(p, p)) for p in doc["profiles"]},
+            key=lambda x: (list(PROFILE_ORDER) + ["all", "live"]).index(x))
     return doc
 
 
@@ -2143,7 +2392,7 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         ks = []
         for profile in args.profiles:
             k = None if pr <= 0 else _profile_k(args, profile, top_c, pr)
-            ks.append("%s K=%s" % (PROFILES[profile]["label"],
+            ks.append("%s K=%s" % (plabel(profile, args),
                                    "unbounded" if k is None else k))
         log("#   %-22s prompt %-6d decode %-5d KV %-6d | %s"
             % (wl["label"], wl["prompt"], wl["decode"], pr, " · ".join(ks)))
@@ -2286,6 +2535,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--baseline", default=None, metavar="NAME",
                     help="series --compare computes deltas against (series "
                          "name or stamp; default: the first input file)")
+    ap.add_argument("--l3-restore-tps", type=float, default=None,
+                    metavar="TOKENS_PER_S",
+                    help="token restore rate of the storage tier, used only "
+                         "to model the HBM+L3 (no L2) line when the run "
+                         "itself never read from L3 -- which happens whenever "
+                         "the host pool is big enough to absorb the whole "
+                         "warm set.  Without it, and without observed L3 "
+                         "hits, that line reports no latencies instead of "
+                         "inventing a rate")
     ap.add_argument("--resume", default=None, metavar="RUN",
                     help="continue an existing run (JSON path or stamp) "
                          "instead of repeating it: cells already measured are "
@@ -2617,6 +2875,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         continue
                     break
 
+    if any(parse_cell(c)[1] == "storage" for c in cell_order):
+        args.profiles = [x for x in list(PROFILE_ORDER) + ["all"]
+                         if x in args.profiles or x == "all"]
     args.cost = plan_cost(args, cells, chains)
     args.chain_plan = [{"id": ch["id"], "workload": ch["workload"],
                         "warm_rows": ch["warm_rows"],
@@ -2625,6 +2886,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                                    "inherited": bool(w["inherited"])}
                                   for w in ch["waves"]]}
                        for ch in chains]
+    measures_pool = [m for b in per_cell.values() for m in b["measures"]]
+    cal = calibrate_l3(measures_pool, args, args.per_request_tokens or 0)
+    args.l3_calibration = cal
+    log("[capacity] HBM+L3 折算标定：%s" % cal["source"])
     ordered = []
     for cell in cell_order:
         bucket = per_cell[cell]
@@ -2639,6 +2904,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                              shared_by=bucket.get("shared_by", 1),
                              inherited=bucket.get("inherited"))
         row["rep_kinds"] = list(bucket.get("rep_kinds") or [])
+        if row["profile"] == "storage":
+            # keep the un-modelled reality next to the modelled line
+            ordered.append(reference_row(row))
+            apply_l3_model(row, cal)
+            if row.get("l3_substituted"):
+                args.l3_modelled = True
         ordered.append(row)
     carried: List[Dict[str, Any]] = []
     if getattr(args, "resume_rows", None):

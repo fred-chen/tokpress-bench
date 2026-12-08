@@ -326,6 +326,10 @@ def _fake_main_args(tmp_path, monkeypatch):
     return out
 
 
+TIER_MS = {"device": 100.0, "host": 300.0, "storage": 900.0,
+           "mixed": 600.0, "miss": 5000.0, "unavailable": 5000.0}
+
+
 def _mk_meas(requests, false_hits=None, tiers=None):
     n = requests
     tiers = tiers or ["miss"] * n
@@ -341,6 +345,7 @@ def _mk_meas(requests, false_hits=None, tiers=None):
             "wall_s": 12.0, "rps": 0.5, "prompt_tokens_total": n * PER_REQ,
             "cached_tokens_total": 0, "cache_hit_token_rate": 0.0,
             "tiers": tiers,
+            "row_ttft": [TIER_MS.get(t, 5000.0) for t in tiers],
             "false_hits": list(false_hits or []),
             "unproven": unproven,
             "tier_counts": cs._count(tiers),
@@ -914,7 +919,7 @@ def test_render_markdown_has_verdict_and_tables(tmp_path, monkeypatch):
     md = cs.render_markdown(args, "S", cells, charts)
     assert "## 0. 速览" in md
     assert "结论：" in md
-    assert "仅 HBM" in md and "HBM + L2 + L3" in md
+    assert "仅 HBM" in md and "HBM + L3（不含 L2）" in md
     assert "## 1. 一、TTFT 随并发" in md
     assert "## 3. 三、端到端完成时间随并发" in md
     assert "## 6. 六、证据链" in md
@@ -1545,3 +1550,193 @@ def test_resume_in_flat_mode_fills_a_single_hole(tmp_path, monkeypatch,
     assert "形态：直跑（默认）" in out
     assert "冷尾 8 行" in out                  # the one new wave, own reset
     assert "warm=1 " not in out and "warm=2 " not in out
+
+
+# ------------------------------- per-tier isolation / HBM+L3 model ----
+def _storage_row(tiers, ttfts=None, conc=None):
+    m = _mk_meas(len(tiers), tiers=tiers)
+    m["row_ttft"] = list(ttfts or [TIER_MS.get(t, 5000.0) for t in tiers])
+    return cs.summarise_cell("storage-len16385xc%sxd1"
+                             % (conc or len(tiers)), "storage",
+                             None, len(tiers), len(tiers), [], m,
+                             workload="len16385xd1")
+
+
+def test_l3_calibration_prefers_measured_storage_rows():
+    class A:
+        l3_restore_tps = 10000.0
+    measures = [_mk_meas(3, tiers=["storage", "storage", "host"])["measure"]
+                if False else _mk_meas(3, tiers=["storage", "storage",
+                                                 "host"])]
+    measures[0]["row_ttft"] = [900.0, 1100.0, 300.0]
+    cal = cs.calibrate_l3(measures, A(), 16386)
+    assert cal["ms"] == 1000.0 and cal["samples"] == 2
+    assert "实测" in cal["source"]
+
+
+def test_l3_calibration_falls_back_to_the_operator_rate():
+    class A:
+        l3_restore_tps = 10000.0
+    m = _mk_meas(2, tiers=["host", "miss"])
+    m["row_ttft"] = [300.0, 5000.0]
+    m["prefill_tps_wall"] = 5170.0
+    cal = cs.calibrate_l3([m], A(), 16386)
+    assert cal["ms"] and cal["samples"] == 0
+    assert "--l3-restore-tps" in cal["source"]
+    # 16386 tok at 10k tok/s = 1638.6 ms, plus this wave's queueing offset
+    assert cal["ms"] > 1638.6
+
+
+def test_l3_line_without_any_calibration_blanks_latencies():
+    class A:
+        l3_restore_tps = None
+    m = _mk_meas(2, tiers=["host", "device"])
+    m["row_ttft"] = [300.0, 100.0]
+    cal = cs.calibrate_l3([m], A(), 16386)
+    assert cal["ms"] is None and "无从标定" in cal["source"]
+    row = cs.summarise_cell("storage-len16385xc2xd1", "storage", None, 2, 2,
+                            [], m, workload="len16385xd1")
+    cs.apply_l3_model(row, cal)
+    assert row["l3_unmodellable"] and row["hits"] == 2      # hits still real
+    assert row["measure"]["ttft_mean_ms"] is None           # latency not made up
+
+
+def test_l3_line_substitutes_host_rows_and_keeps_hit_counts():
+    class A:
+        l3_restore_tps = 10000.0
+    m = _mk_meas(3, tiers=["device", "host", "host"])
+    m["row_ttft"] = [100.0, 300.0, 300.0]
+    m["prefill_tps_wall"] = 5170.0
+    cal = cs.calibrate_l3([m], A(), 16386)
+    row = _storage_row(["device", "host", "host"])
+    cs.apply_l3_model(row, cal)
+    l3 = cal["ms"]
+    assert row["l3_substituted"] == 2
+    assert row["hits"] == 3                       # resident rows stay hits
+    assert abs(row["measure"]["ttft_mean_ms"] - (100.0 + 2 * l3) / 3) < 1e-6
+    assert row["measure"]["wall_mean_ms"] > 9000.0    # wall shifted by the delta
+    assert "由 host 折算为 L3" in row["l3_note"]
+
+
+def test_reference_row_keeps_the_unmodelled_measurement():
+    row = _storage_row(["device", "host", "host"])
+    raw_ttft = row["measure"]["ttft_mean_ms"]
+    ref = cs.reference_row(row)
+    assert ref["profile"] == "all"
+    assert ref["cell"] == "all-len16385xc3xd1"
+    cs.apply_l3_model(row, {"ms": 5000.0, "source": "test", "table": {}})
+    assert ref["measure"]["ttft_mean_ms"] == raw_ttft   # untouched
+    assert row["measure"]["ttft_mean_ms"] != raw_ttft
+
+
+def test_run_emits_both_the_modelled_line_and_the_reference(tmp_path,
+                                                           monkeypatch):
+    _resume_args(monkeypatch, tmp_path)
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            return {}
+        tiers = ["device"] + ["host"] * (step["n"] - 1)
+        return _mk_meas(step["n"], tiers=tiers)
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "storage",
+                  "--prompt-tokens", "16385", "--decode-tokens", "1",
+                  "--concurrency", "1,2", "--l3-restore-tps", "10000"])
+    assert rc == 0
+    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
+                     .read_text(encoding="utf-8"))
+    by_profile = {}
+    for row in doc["cells"].values():
+        by_profile.setdefault(row["profile"], []).append(row)
+    assert set(by_profile) == {"storage", "all"}
+    assert doc["l3_modelled"] is True
+    assert doc["l3_calibration"]["samples"] == 0       # rate-calibrated mode
+    # c1's single row is a genuine device hit (identical with or without L2);
+    # only c2 has a host-served row to substitute
+    subs = {r["conc"]: r.get("l3_substituted") for r in by_profile["storage"]}
+    assert subs == {1: 0, 2: 1}
+    md = next(tmp_path.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
+    assert "HBM + L3（不含 L2）（折算）" in md
+    assert "HBM + L2 + L3（引擎现状）" in md
+    assert "是折算线" in md
+    assert "把引擎的 host 层关掉重启" in md
+    assert "⟵" in md                                   # §6 carries the note
+
+
+def test_legacy_cumulative_rows_land_on_the_reference_line(tmp_path,
+                                                           monkeypatch):
+    """Runs written before the per-tier split measured HBM+L2+L3; they must not
+    be relabelled as 'no L2'."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    name = "coding-l3-len56000xc8xd700"
+    doc = {"schema": cs.SCHEMA, "stamp": "OLDL3",
+           "endpoint": "http://e:1", "engine": "sglang", "version": "0.5.20",
+           "profiles": ["hbm", "l2", "l3"],
+           "capacities": {"device_tokens": 656768, "host_tokens": 1313600,
+                          "storage_tokens": None, "engine": "sglang",
+                          "version": "0.5.20"},
+           "capacity_source": "saved", "per_request_tokens": 56700,
+           "safety": 0.9, "settle": 5, "grace": 30, "warm_chunk": 8,
+           "warm_cap": None, "capacity_override": None, "concurrency": [8],
+           "mode": "scenario",
+           "scenarios": {"coding": {"label": "编程", "prompt_tokens": 56000,
+                                    "decode_tokens": 700}},
+           "cells": {name: {
+               "cell": name, "scenario": "coding", "workload": "coding",
+               "profile": "l3", "conc": 8, "warm_target": 8, "hits": 8,
+               "beyond": 0, "false_hits": [], "warm_runs": [],
+               "measure": {"requests": 8, "prompt_tokens": 56000,
+                           "decode_tokens": 700, "ttft_mean_ms": 900.0,
+                           "wall_mean_ms": 9000.0, "decode_tps_mean": 80.0,
+                           "tier_counts": {"device": 3, "host": 5},
+                           "tiers": ["device"] * 3 + ["host"] * 5,
+                           "analysis_path": "runs/x.analysis.json"}}}}
+    jp = tmp_path / "e2e-capacity-OLDL3.json"
+    jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    assert cs.render_only(jp) == 0
+    md = (tmp_path / "e2e-capacity-OLDL3.md").read_text(encoding="utf-8")
+    assert "HBM + L2 + L3（引擎现状）" in md
+    assert "HBM + L3（不含 L2）" not in md           # no claim about no-L2
+    assert "是折算线" not in md and "（折算）" not in md
+
+
+def test_section0_says_where_the_three_lines_can_diverge(tmp_path,
+                                                         monkeypatch):
+    """Where HBM stops and where L2 stops are computed from the engine's own
+    capacities, and the grid is judged against them: 656768/16386 = 40 rows
+    fit in HBM, 1.97M/16386 = 120 rows fit in HBM+L2."""
+    _resume_args(monkeypatch, tmp_path)
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            return {}
+        return _mk_meas(step["n"], tiers=["device"] * step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    for grid, expect in (([1, 2, 4], "三条线预期**重合**"),
+                         ([1, 2, 64], "引擎不会去读 L3")):
+        cap = tmp_path / ("cap-%d" % max(grid))
+        cap.mkdir()
+        monkeypatch.setattr(cs, "RUNS", cap)
+        monkeypatch.setattr(cs.cb, "RUNS", cap)
+        rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers",
+                      "storage", "--prompt-tokens", "16385",
+                      "--decode-tokens", "1", "--concurrency",
+                      ",".join(map(str, grid))])
+        assert rc == 0
+        md = next(cap.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
+        assert "三条线在哪里分开" in md
+        assert "| 40 | 120 | %d |" % max(grid) in md
+        assert expect in md
+
+
+def test_every_deployment_line_has_its_own_colour():
+    """Grey-on-grey charts are a real failure mode here: the shared builder
+    resolves colours by label, so any line added to PROFILES (including the
+    derived reference line, which is never planned) must be registered."""
+    for prof, spec in cs.PROFILES.items():
+        assert cs.cb.CHART_COLORS.get(spec["label"]) == spec["color"], prof
+    assert cs.cb.CHART_COLORS.get(cs.PROFILES["storage"]["label"]
+                                  + "（折算）") == cs.PROFILES["storage"]["color"]
