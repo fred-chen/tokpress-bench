@@ -267,6 +267,9 @@ def _fake_main_args(tmp_path, monkeypatch):
 
 def _mk_meas(requests, false_hits=None, tiers=None):
     n = requests
+    tiers = tiers or ["miss"] * n
+    unproven = sum(1 for t in tiers
+                   if t not in ("device", "host", "storage", "miss"))
     return {"requests": n, "ok": n, "ttft_mean_ms": 300.0,
             "ttft_p50_ms": 300.0, "ttft_p95_ms": 400.0, "ttft_max_ms": 400.0,
             "wall_mean_ms": 9000.0, "wall_p50_ms": 9000.0,
@@ -276,9 +279,10 @@ def _mk_meas(requests, false_hits=None, tiers=None):
             "per_req_wall_mean": 9000.0, "per_req_ttft_mean": 300.0,
             "wall_s": 12.0, "rps": 0.5, "prompt_tokens_total": n * PER_REQ,
             "cached_tokens_total": 0, "cache_hit_token_rate": 0.0,
-            "tiers": tiers or ["miss"] * n,
+            "tiers": tiers,
             "false_hits": list(false_hits or []),
-            "tier_counts": cs._count(tiers or ["miss"] * n),
+            "unproven": unproven,
+            "tier_counts": cs._count(tiers),
             "tier_tokens": {"device": 0, "host": 0, "storage": 0},
             "samples": n, "warnings": [],
             "analysis_path": "runs/kvpress-fake.analysis.json",
@@ -366,6 +370,70 @@ def test_executor_reports_unfixable_contamination(tmp_path, monkeypatch):
     assert tries["measure"] == 3             # 1 try + 2 repair retries
     assert cell["false_hits"] == [7]
     assert cell["contaminated"] >= 1
+
+
+def test_attribution_blind_engine_aborts_at_first_cell(tmp_path, monkeypatch,
+                                                       capsys):
+    """The 022223 lesson: an engine that returns no cache fields makes every
+    attribution 'unavailable'.  Stop at the FIRST warm round (rc 4) instead
+    of burning two hours and shipping an empty report."""
+    _fake_main_args(tmp_path, monkeypatch)
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            return {}
+        return _mk_meas(step["n"], tiers=["unavailable"] * step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    with pytest.raises(SystemExit) as exc:
+        cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+                 "--concurrency", "4"])
+    assert exc.value.code == 4
+    assert "capture_raw" in capsys.readouterr().err
+    assert not list(tmp_path.glob("e2e-capacity-*.json"))   # no empty report
+
+
+def test_allow_unproven_runs_anyway_and_flags_them(tmp_path, monkeypatch):
+    """--allow-unproven keeps the old behaviour: hit counts stay
+    conservative (unavailable is not a hit) and the report says so."""
+    _fake_main_args(tmp_path, monkeypatch)
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            return {}
+        return _mk_meas(step["n"], tiers=["unavailable"] * step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+                  "--concurrency", "4", "--allow-unproven"])
+    assert rc == 0
+    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
+                     .read_text(encoding="utf-8"))
+    assert next(iter(doc["cells"].values()))["unproven"] == 4
+    md = (tmp_path / ("e2e-capacity-%s.md" % doc["stamp"])).read_text(
+        encoding="utf-8")
+    assert "无法证明归属" in md
+
+
+def test_zero_measured_waves_refuses_to_write_a_report(tmp_path, monkeypatch):
+    """If no measure wave ever completes (persistent contamination), exit 5
+    rather than emit the near-empty table the user saw."""
+    _fake_main_args(tmp_path, monkeypatch)
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            return {}
+        if step["kind"] == "warm":
+            return _mk_meas(step["n"], false_hits=[0],
+                            tiers=["device"] * step["n"])
+        return _mk_meas(step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    with pytest.raises(SystemExit) as exc:
+        cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+                 "--concurrency", "2"])
+    assert exc.value.code == 5
+    assert not list(tmp_path.glob("e2e-capacity-*.json"))
 
 
 # ----------------------------------------------------------------- report ---

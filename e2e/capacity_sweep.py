@@ -678,6 +678,10 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     A(lines, "- 模拟的真实含义：真实部署里「装不下的前缀」本来就没有任何副本，"
       "只能重算。本测试里第 K 行之后的行从未被发送过，同样三层皆无副本 ⇒ "
       "重算代价与真实部署一致。三档部署的差别只体现在 K 上。")
+    A(lines, "- **仅 HBM 档的口径下限**：本引擎底下真实存在 L2/L3，高并发"
+      "测量波把 HBM 灌满时会把预热前缀**挤到 host**（真实 HBM-only 部署里"
+      "它们会直接消失、必须重算）。这类「比该档更深的命中」由越界门禁标 ⚠，"
+      "所以仅 HBM 档在高并发处的数字是**偏乐观**的估计，读曲线时以此为方向。")
     A(lines, "- 指标：TTFT / TPOT / latency 取 `summary.*.mean`（逐请求平均，"
       "不是总时延）；decode 速度取逐请求 `output_tokens_per_s` 的均值；"
       "整请求 tok/s = prompt+completion ÷ wall（服务端实测）。")
@@ -1035,6 +1039,7 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     a.warm_chunk = doc.get("warm_chunk") or 8
     a.warm_cap = doc.get("warm_cap")
     a.capacity = doc.get("capacity_override")
+    a.allow_unproven = False
     return a
 
 
@@ -1198,6 +1203,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--strict", action="store_true",
                     help="exit 3 when a cell hit a tier deeper than its "
                          "profile allows")
+    ap.add_argument("--allow-unproven", action="store_true",
+                    help="do not abort when a warm round comes back entirely"
+                         " 'unavailable' (engine gave no cache fields: the "
+                         "sweep would have no hit evidence at all)")
     ap.add_argument("--serve", action="store_true",
                     help="serve runs/ over HTTP after the sweep (reuses the "
                          "cache_benefit report server when it is up)")
@@ -1328,6 +1337,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "analysis_path": meas.get("analysis_path"),
                 })
                 log(prog.line())
+                if (meas.get("requests") and not args.allow_unproven
+                        and int(meas.get("unproven") or 0)
+                        == int(meas["requests"])):
+                    _die(
+                        "预热门（冷重置后首碰）全部归属 unavailable —— 引擎"
+                        "没有回传缓存字段，整场测试的命中证据都会失明。\n"
+                        "检查：① 实验 TOML 的 [run] capture_raw 必须是 "
+                        "\"first\"（本脚本刻意不覆盖它，传 --capture-raw none "
+                        "是致命的）；② 引擎侧需暴露 cached_tokens_details。\n"
+                        "第 1 格就停，是为了不再白烧两小时。确认无误后重跑；"
+                        "确实要忽略此门禁则加 --allow-unproven。\n"
+                        "context: %s" % ws["label"], 4)
                 if meas.get("false_hits"):
                     log("  warm chunk %s reported %d hit(s) after a cold "
                         "reset (rows %s)" % (ws["label"],
@@ -1389,6 +1410,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                                       bucket["scenario"], bucket["conc"],
                                       bucket["warm"], bucket["warm_runs"],
                                       merged))
+    if not ordered:
+        _die("没有任何测量波完成（0 格）：中止，不产出空报告。\n"
+             "线索见上方日志（预热门归属/门禁/引擎拒绝）。数据文件仍在 "
+             "runs/kvpress-cap-%s-*.analysis.json。" % stamp, 5)
     out_json = write_bundle(args, stamp, ordered)
     serve_report(stamp, args)
     log("capacity sweep finished: %d cells · elapsed %s"
