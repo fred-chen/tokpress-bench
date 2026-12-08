@@ -2111,6 +2111,13 @@ def serve_report(runs_dir: Path, page_name: str, want_port: int,
     walking a few ports up on collision.  Returns the serving port."""
     if not enabled:
         return None
+    def _urls(port: int) -> List[str]:
+        """Printable links.  Both paths (fresh server and reuse) must print
+        them: the earlier version only did it after starting a server, so a
+        run that reused a live one ended with just a port number."""
+        return ["http://%s:%d/%s" % (h, port, page_name)
+                for h in ["127.0.0.1"] + lan_ips()]
+
     port = want_port
     if _port_open(port):
         try:                                # ours already running? reuse
@@ -2119,6 +2126,7 @@ def serve_report(runs_dir: Path, page_name: str, want_port: int,
                          timeout=1.5) as resp:
                 if resp.status == 200:
                     log("reusing report server on port %d" % port)
+                    _print_urls(_urls, port)
                     return port
         except Exception:
             pass                            # port busy with something else
@@ -2147,9 +2155,14 @@ def serve_report(runs_dir: Path, page_name: str, want_port: int,
         return None
     log("report server pid %d on 0.0.0.0:%d (runs/report-server.log)"
         % (proc.pid, port))
-    for host in ["127.0.0.1"] + lan_ips():
-        log("  view: http://%s:%d/%s" % (host, port, page_name))
+    _print_urls(_urls, port)
     return port
+
+
+def _print_urls(urls_fn, port: int) -> None:
+    for url in urls_fn(port):
+        log("  view: %s" % url)
+    log("  首页: http://127.0.0.1:%d/  （两个系列的全部运行）" % port)
 
 
 def _split_cell_name(cname: str) -> Tuple[Optional[str], int, int, int]:

@@ -126,3 +126,38 @@ def test_scenario_spec_drives_the_real_plan_lengths(tmp_path, monkeypatch,
     assert "len20000xc1xd64" in out
     assert "--prompt-tokens 20000" in out and "--decode-tokens 64" in out
     assert "coding-len56000xc1xd700" in out
+
+
+def test_serve_report_prints_urls_when_reusing(tmp_path, monkeypatch, capsys):
+    """Reusing a live server used to log only the port number, so a run that
+    followed an earlier one ended with no clickable URL."""
+    import urllib.request
+
+    class _Resp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(cb, "_port_open", lambda port: True)
+    monkeypatch.setattr(cb, "lan_ips", lambda: ["10.0.0.9"])
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda *a, **k: _Resp())
+    assert cb.serve_report(tmp_path, "e2e-capacity-S.html", 8388, True) == 8388
+    out = capsys.readouterr().err        # log() writes to stderr
+    assert "reusing report server on port 8388" in out
+    assert "view: http://127.0.0.1:8388/e2e-capacity-S.html" in out
+    assert "view: http://10.0.0.9:8388/e2e-capacity-S.html" in out
+    assert "首页: http://127.0.0.1:8388/" in out
+
+
+def test_serve_report_disabled_prints_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cb, "_port_open",
+                        lambda port: (_ for _ in ()).throw(
+                            AssertionError("must not probe when disabled")))
+    assert cb.serve_report(tmp_path, "x.html", 8388, False) is None
+    got = capsys.readouterr()
+    assert got.out == "" and got.err == ""
