@@ -330,11 +330,22 @@ def test_measure_never_overrides_capture_raw(tmp_path, monkeypatch):
     assert "--capture-raw" not in seen["argv"]
 
 
+def _no_wall_clock(monkeypatch):
+    """main() really waits: 30s grace after a cold reset (L3 keys resurrect
+    within that window -- the lesson from 2026-12-04) and another 30s before a
+    contaminated chain is redone.  Tests check the PLAN, so the waits are
+    recorded rather than lived; a test below asserts the floor is still being
+    asked for, so nobody can shorten it to make the suite fast."""
+    slept: list = []
+    monkeypatch.setattr(cs.time, "sleep", lambda s: slept.append(s))
+    return slept
+
+
 def _fake_main_args(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
-    monkeypatch.setattr(cs.time, "sleep", lambda *_: None)
+    _no_wall_clock(monkeypatch)
     monkeypatch.setattr(cs, "probe_capacities", lambda ep, **kw: (
         dict(CAPS, device_tokens=float(CAPS["device_tokens"])), "fake"))
     out = tmp_path / "out"
@@ -1313,6 +1324,7 @@ def test_flat_run_reports_without_tier_claims(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "probe_capacities",
                         lambda ep, **kw: (dict(CAPS), "fake"))
     monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
+    _no_wall_clock(monkeypatch)
 
     def fake_run(args, step):
         if step["kind"] == "control":
@@ -1377,6 +1389,7 @@ def test_legacy_payloads_normalise_to_the_current_vocabulary(tmp_path,
 def _resume_args(monkeypatch, tmp_path, caps=None):
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    _no_wall_clock(monkeypatch)
     monkeypatch.setattr(cs, "probe_capacities",
                         lambda ep, **kw: (dict(caps or CAPS), "fake"))
     monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
@@ -2053,3 +2066,22 @@ def test_no_clear_of_an_absent_l3_in_the_plan(tmp_path, monkeypatch, capsys):
                     "--concurrency", "64"]) == 0
     out = capsys.readouterr().out
     assert "波前清空 L3 1 次" in out and "波前清 L3" in out
+
+
+def test_the_grace_floor_is_still_requested(tmp_path, monkeypatch):
+    """Speed must not come from waiting less: a cold reset is followed by the
+    documented 30s grace, and a contaminated chain waits another 30s before it
+    is redone (keys resurrect inside that window).  The suite records the
+    sleeps instead of living them, so assert here that they are still asked
+    for -- shortening them would be a correctness change, not a test change."""
+    slept = _fake_main_args(tmp_path, monkeypatch) and _no_wall_clock(monkeypatch)
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            return {}
+        return _mk_meas(step.get("n") or 0)
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
+                    "--concurrency", "1", "--grace", "30"]) == 0
+    assert 30.0 in slept or 30 in slept
