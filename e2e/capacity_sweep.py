@@ -1205,7 +1205,9 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                 ttxt = _thousands(cum)
                 ks = []
                 for w in wlist2:
-                    pr = int(w["prompt"]) + int(w["decode"])
+                    # rows per tier at THIS workload's footprint: prompt plus
+                    # every round's decode, because the conversation holds them
+                    pr = row_footprint(w)
                     # a payload without lengths (older or hand-trimmed JSON)
                     # must still render: no claim instead of a crash
                     ks.append("—" if pr <= 0 else str(max(
@@ -2684,7 +2686,10 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
             % ("、".join(asked),
                "、".join(x for x in args.profiles if x not in asked)))
     for wid, wl in args.workloads.items():
-        pr = wl["prompt"] + wl["decode"]
+        # the SAME number plan_chains divides capacity by: a conversation
+        # occupies its prompt plus the tokens it is generating.  Printing
+        # prompt+decode here would show a K the run never used.
+        pr = row_footprint(wl)
         ks = []
         for profile in asked:          # K only matters for what gets measured
             k = None if pr <= 0 else _profile_k(args, profile, top_c, pr)
