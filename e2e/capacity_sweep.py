@@ -2273,6 +2273,7 @@ def _payload_turns(path: str) -> int:
     # a payload that predates the top-level field still records it per workload
     rounds = [int((w or {}).get("turns") or 0)
               for w in (doc.get("workloads") or {}).values()]
+    rounds = [r for r in rounds if r >= 1]
     return max(rounds) if rounds else 1
 
 

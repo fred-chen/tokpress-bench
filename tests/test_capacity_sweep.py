@@ -2420,3 +2420,24 @@ def test_resume_inherits_the_round_count(tmp_path, monkeypatch, capsys):
                     "--concurrency", "1,4", "--turns", "3"]) == 0
     out3 = capsys.readouterr().out
     assert "×3 轮" in out3                      # a different experiment now
+
+
+def test_payload_turns_falls_back_to_one_never_zero(tmp_path):
+    """Runs written before the conversation model have no `turns` anywhere.
+    That is 1 round -- NOT 0, which would trip the `--turns >= 1` guard and
+    turn every --resume of an old run into a hard refusal (it did, on the
+    commit that introduced the field)."""
+    p = tmp_path / "old.json"
+    p.write_text(json.dumps({"cells": {}, "workloads": {
+        "coding": {"id": "coding", "prompt": 56000, "decode": 700}}}),
+        encoding="utf-8")
+    assert cs._payload_turns(str(p)) == 1
+    assert cs._payload_turns(str(tmp_path / "missing.json")) == 1
+    p2 = tmp_path / "three.json"
+    p2.write_text(json.dumps({"workloads": {"w": {"turns": 3}}}),
+                  encoding="utf-8")
+    assert cs._payload_turns(str(p2)) == 3
+    p3 = tmp_path / "top.json"
+    p3.write_text(json.dumps({"turns": 2, "workloads": {"w": {"turns": 3}}}),
+                  encoding="utf-8")
+    assert cs._payload_turns(str(p3)) == 2      # the run's own field wins
