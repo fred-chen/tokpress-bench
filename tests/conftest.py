@@ -107,6 +107,15 @@ def sglang_server() -> Iterator[MockEngine]:
 
 
 @pytest.fixture(scope="session")
+def sglang_plain() -> Iterator[MockEngine]:
+    """sglang dialect started WITHOUT an L3 storage backend (what the a100
+    endpoint in use on 2026-12-09 looks like)."""
+    server = MockEngine("sglang", extra_args=["--no-storage-backend"])
+    yield server
+    server.stop()
+
+
+@pytest.fixture(scope="session")
 def vllm_server() -> Iterator[MockEngine]:
     server = MockEngine("vllm")
     yield server

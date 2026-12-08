@@ -306,3 +306,31 @@ def test_control_clear_storage_only_touches_l3(workdir, sglang_server,
                        "--endpoint", vllm_server.endpoint, "--dry-run")
     assert proc.returncode != 0
     assert "no storage-backend clear route" in (proc.stdout + proc.stderr)
+
+
+def test_control_on_an_engine_without_l3(workdir, sglang_plain):
+    """A plain engine answers the storage clear with HTTP 400.  That is an
+    ABSENCE, not a failure: treating it as one killed an entire sweep on
+    2026-12-09 after the device flush had already succeeded."""
+    proc = run_kvpress(workdir, "control", "drop_cache", "--endpoint",
+                       sglang_plain.endpoint, "--include-storage")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ok:       True" in proc.stdout
+    assert "storage:  skipped" in proc.stdout
+    audit = json.loads(sorted(workdir.glob("runs/control-drop_cache-*.json"))
+                       [-1].read_text())
+    assert audit["ok"] is True
+    assert "storage" not in audit                  # never even posted
+    assert "no L3" in audit["storage_skipped"]
+
+    proc = run_kvpress(workdir, "control", "clear_storage", "--endpoint",
+                       sglang_plain.endpoint)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "skipped:" in proc.stdout
+
+    proc = run_kvpress(workdir, "control", "drop_cache", "--endpoint",
+                       sglang_plain.endpoint, "--dry-run",
+                       "--include-storage")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "storage:  /hicache/storage-backend/clear" not in proc.stdout
+    assert "skipped" in proc.stdout

@@ -21,7 +21,8 @@ def _load():
 
 cs = _load()
 
-CAPS = {"device_tokens": 656768.0, "host_tokens": 1313600.0,
+CAPS = {"cache_layers": ("device", "host", "storage"),
+        "device_tokens": 656768.0, "host_tokens": 1313600.0,
         "storage_tokens": None, "engine": "sglang", "version": "0.5.20"}
 PER_REQ = 56700
 
@@ -1053,7 +1054,10 @@ def test_dry_plan_runs_offline(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     (tmp_path / "kvpress-run-x.analysis.json").write_text(json.dumps({
         "detection": {"engine": "sglang", "endpoint": "http://ai4090:30000",
-                      "server_info": {"max_total_num_tokens": 656768},
+                      "server_info": {"max_total_num_tokens": 656768,
+                                      "enable_hierarchical_cache": True,
+                                      "hicache_ratio": 2.0,
+                                      "hicache_storage_backend": "mooncake"},
                       "metrics": {"sglang:hicache_host_total_tokens": 1313600},
                       "version": "0.5.20"},
     }), encoding="utf-8")
@@ -1955,3 +1959,97 @@ def test_resume_of_a_new_tier_runs_the_grid_typed_not_the_union(
     got = capsys.readouterr()
     out = got.out + got.err
     assert out.count("c64 ") == 1
+
+
+# ------------------------------------------- engines without L2 / L3 --
+def _fake_detect(monkeypatch, server_info, metrics=None):
+    class P:
+        returncode = 0
+        stdout = json.dumps({"engine": "sglang", "version": "0.5.22",
+                             "server_info": server_info,
+                             "metrics": metrics or {}})
+        stderr = ""
+    monkeypatch.setattr(cs.subprocess, "run", lambda *a, **k: P())
+
+
+def test_probe_reports_which_tiers_the_engine_has(monkeypatch):
+    _fake_detect(monkeypatch, {"max_total_num_tokens": 798848,
+                               "enable_hierarchical_cache": False,
+                               "hicache_size": 0, "hicache_ratio": 0})
+    caps, _ = cs.probe_capacities("http://e:1")
+    assert caps["cache_layers"] == ["device"]
+    _fake_detect(monkeypatch, {"max_total_num_tokens": 798848,
+                               "enable_hierarchical_cache": True,
+                               "hicache_size": 0, "hicache_ratio": 1.2})
+    assert cs.probe_capacities("http://e:1")[0]["cache_layers"] == [
+        "device", "host"]
+    _fake_detect(monkeypatch, {"max_total_num_tokens": 798848,
+                               "enable_hierarchical_cache": True,
+                               "hicache_ratio": 2.0,
+                               "hicache_storage_backend": "mooncake"})
+    assert cs.probe_capacities("http://e:1")[0]["cache_layers"] == [
+        "device", "host", "storage"]
+    # a host pool that only shows up in /metrics still counts as an L2
+    _fake_detect(monkeypatch, {"max_total_num_tokens": 100},
+                 {"hicache_host_total_tokens": 4000})
+    assert "host" in cs.probe_capacities("http://e:1")[0]["cache_layers"]
+
+
+def test_tiered_mode_on_a_plain_engine_is_refused_with_a_way_forward(
+        tmp_path, monkeypatch, capsys):
+    """`--tiers device+host` on an engine with no host pool would just copy the
+    device curve and label it differently.  Refuse, and point at flat mode /
+    --compare / --capacity instead (2026-12-09: the same endpoint used to die
+    later, on the L3 clear returning 400)."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    _cached_detect(tmp_path, "http://e:1", {
+        "max_total_num_tokens": 798848, "enable_hierarchical_cache": False,
+        "hicache_size": 0, "hicache_ratio": 0,
+        "chunked_prefill_size": 4096, "page_size": 32})
+    with pytest.raises(SystemExit) as exc:
+        cs.main(["--endpoint", "http://e:1", "--dry-plan",
+                 "--tiers", "device,device+host", "--prompt-tokens", "16385",
+                 "--concurrency", "4"])
+    assert exc.value.code == 2
+    got = capsys.readouterr()
+    msg = got.out + got.err
+    assert "device+host 缺 host" in msg
+    assert "直跑" in msg and "--compare" in msg and "--capacity" in msg
+    # flat mode on the very same engine is fine (that is how it is meant to run)
+    assert cs.main(["--endpoint", "http://e:1", "--dry-plan",
+                    "--prompt-tokens", "16385", "--concurrency", "4"]) == 0
+
+
+def _cached_detect(tmp_path, endpoint, server_info, metrics=None):
+    """--dry-plan never touches the engine: it reads the newest cached detect,
+    so that is what a plan test has to plant."""
+    (tmp_path / "kvpress-fake.analysis.json").write_text(json.dumps(
+        {"detection": {"endpoint": endpoint, "engine": "sglang",
+                       "version": "0.5.22", "server_info": server_info,
+                       "metrics": metrics or {}}}), encoding="utf-8")
+
+
+def test_no_clear_of_an_absent_l3_in_the_plan(tmp_path, monkeypatch, capsys):
+    """device / device+host waves are fronted by an L3 clear ONLY when the
+    engine has an L3: on a plain engine the route answers 400 and there is
+    nothing to rescue the run anyway, so the plan must not promise the step."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    plain = {"max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
+             "hicache_ratio": 1.2, "chunked_prefill_size": 4096,
+             "page_size": 32, "hicache_storage_backend": None}
+    _cached_detect(tmp_path, "http://e:1", plain)          # no L3 attached
+    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--tiers",
+                    "device", "--prompt-tokens", "16385",
+                    "--concurrency", "64"]) == 0
+    out = capsys.readouterr().out
+    assert "波前清空 L3 0 次" in out and "波前清 L3" not in out
+    # same engine, now reporting a mooncake backend: the clear comes back
+    _cached_detect(tmp_path, "http://e:1",
+                   dict(plain, hicache_storage_backend="mooncake"))
+    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--tiers",
+                    "device", "--prompt-tokens", "16385",
+                    "--concurrency", "64"]) == 0
+    out = capsys.readouterr().out
+    assert "波前清空 L3 1 次" in out and "波前清 L3" in out

@@ -334,7 +334,9 @@ class Handler(BaseHTTPRequestHandler):
                 "hicache_size": 1,
                 "hicache_ratio": 1.0,
                 "hicache_write_policy": CACHE.write_policy,
-                "hicache_storage_backend": "MockMooncake",
+                "hicache_storage_backend": (
+                    None if CFG.get("no_storage_backend")
+                    else "MockMooncake"),
                 "enable_metrics": not CFG.get("no_metrics", False),
                 "enable_cache_report": not CFG.get("no_cache_report", False),
             })
@@ -450,8 +452,15 @@ class Handler(BaseHTTPRequestHandler):
                     CACHE.clear_prefix()
                 self.send_text("Prefix cache reset.\n")
             elif path == "/hicache/storage-backend/clear":
-                CACHE.clear_l3()
-                self.send_text("Hierarchical cache storage backend cleared.\n")
+                if CFG.get("no_storage_backend"):
+                    # what a plain sglang does: nothing is attached, so the
+                    # request is refused (HTTP 400) rather than being a no-op
+                    self.send_text(
+                        "Hierarchical cache or LMCache is not enabled.\n", 400)
+                else:
+                    CACHE.clear_l3()
+                    self.send_text(
+                        "Hierarchical cache storage backend cleared.\n")
             else:
                 self.send_json({"error": {"message": "not found: %s" % path}}, 404)
         except Exception as exc:  # keep the mock alive
@@ -666,6 +675,10 @@ def main() -> None:
                          "cached (emulates sglang 0.5.20)")
     ap.add_argument("--no-cache-report", action="store_true",
                     help="report enable_cache_report=false in /server_info")
+    ap.add_argument("--no-storage-backend", action="store_true",
+                    help="start WITHOUT an L3 storage backend: /server_info "
+                         "reports no hicache_storage_backend and the clear "
+                         "route answers 400 (what a plain engine does)")
     ap.add_argument("--no-metrics", action="store_true",
                     help="return 404 for /metrics (server started without "
                          "--enable-metrics)")
@@ -700,6 +713,7 @@ def main() -> None:
         "reject_extras": args.reject_extras,
         "no_usage": args.no_usage,
         "no_metrics": args.no_metrics,
+        "no_storage_backend": args.no_storage_backend,
         "no_cache_report": args.no_cache_report,
         "usage_details_on_hit_only": args.usage_details_on_hit_only,
         "no_loads": args.no_loads, "loads_running": args.loads_running,

@@ -16,6 +16,7 @@ from .telemetry import capture
 
 SUPPORTED_ACTIONS = ("drop_cache", "clear_storage", "pause", "resume",
                      "sleep", "wake")
+L3_ABSENT = "no L3 storage backend is attached to this engine; nothing to clear"
 # Engine-neutral effects.  How each engine implements an action (which route,
 # which payload) belongs to that engine's adaptor, not to this help text.
 ACTION_HELP = {
@@ -46,6 +47,13 @@ def run_control(endpoint: str, action: str, api_key: str = "",
 
     detection = detect(endpoint, api_key=api_key, insecure=insecure)
     adaptor = adaptor_for(detection.engine)
+    # Which tiers the engine says it has.  An sglang started without a storage
+    # backend answers HTTP 400 on the clear route ("hierarchical cache is not
+    # enabled") -- that is an ABSENCE, not a failure, and treating it as one
+    # killed whole sweeps on plain engines (2026-12-09, a100 endpoint without
+    # L2/L3: the device flush had already succeeded, only the sweep died).
+    layers = list((detection.capabilities or {}).get("cache_layers") or [])
+    l3_attached = "storage" in layers if layers else None
     if action == "clear_storage":
         # the storage backend IS the target here, not an extra tier to sweep
         # along with a device flush, so the storage phase stays off
@@ -66,6 +74,16 @@ def run_control(endpoint: str, action: str, api_key: str = "",
         raise SystemExit("%s has no storage-backend clear route; "
                          "--include-storage is not available"
                          % detection.engine)
+    skip_reason = None
+    if l3_attached is False:
+        if action == "clear_storage":
+            return {"schema": "kvpress.control/1", "action": action,
+                    "engine": detection.engine,
+                    "endpoint": detection.endpoint, "route": route,
+                    "ok": True, "skipped": L3_ABSENT, "dry_run": dry_run,
+                    "audit_path": None}
+        if storage_route:
+            storage_route, skip_reason = None, L3_ABSENT
 
     if dry_run:
         planned = {
@@ -79,6 +97,8 @@ def run_control(endpoint: str, action: str, api_key: str = "",
         }
         if storage_route:
             planned["storage_route"] = storage_route
+        if skip_reason:
+            planned["storage_skipped"] = skip_reason
         return planned
 
     before = capture(detection.endpoint, api_key, insecure, adaptor,
@@ -93,6 +113,8 @@ def run_control(endpoint: str, action: str, api_key: str = "",
         "started_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "before": before.to_json(),
     }
+    if skip_reason:
+        audit["storage_skipped"] = skip_reason
     try:
         with httpx.Client(headers=headers, verify=not insecure,
                           timeout=timeout, follow_redirects=False) as client:

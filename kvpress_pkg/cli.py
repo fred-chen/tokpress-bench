@@ -384,6 +384,10 @@ def control_main(args: argparse.Namespace) -> int:
         print("route:    %s" % audit["route"])
         if audit.get("storage_route"):
             print("storage:  %s" % audit["storage_route"])
+        if audit.get("storage_skipped"):
+            print("storage:  skipped -- %s" % audit["storage_skipped"])
+        if audit.get("skipped"):
+            print("skipped:  %s" % audit["skipped"])
         if audit.get("dry_run"):
             print("dry-run:  no request sent")
             return 0

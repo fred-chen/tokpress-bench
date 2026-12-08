@@ -185,7 +185,8 @@ token，decode = 平均输出 token。
 或 `device+host`），执行前会先 `kvpress control clear_storage`（→
 `POST /hicache/storage-backend/clear`，**只清 storage**，device/host 副本不动）
 ——这是 `drop_cache --include-storage` 做不到的（那个先 flush 整棵树，预热就白做了）。
-与全开线共享的波**不清**（它需要 L3 副本）。清了几次、失败几次都写进 payload 与
+与全开线共享的波**不清**（它需要 L3 副本）；引擎没挂 L3 时这一步**整个不生成**
+（`cache_layers` 里没有 storage），不会去敲那个返回 400 的路由。清了几次、失败几次都写进 payload 与
 §5；清空失败不中断整场，只提示该波可能仍有 storage 兜底。
 
 **`device+storage` 为什么暂时不给**：它要求"把 KV 挤进 L3 之后单独丢掉 host 层
@@ -480,7 +481,14 @@ decode/吞吐这类越高越好给 `1.23×`；基准系列名列首并标（基�
    （device/hot 归属 `sglext.cached_tokens_details` 验证通过）。
    kvpress 现在每条命令都实时探测引擎（检测缓存已移除，2026-12-04），
    中途重启/换配置立即生效，无需 refresh 参数。
-2. **drop_cache 不能与进行中的请求并发**：引擎在忙时对 `/flush_cache`
+2. **没挂 L2/L3 的引擎是"直跑"的引擎，不是"分层"的引擎**：这类端点上
+   `/hicache/storage-backend/clear` 返回 **HTTP 400**（"not enabled"）。那是**没
+   有这一层**，不是失败——`drop_cache --include-storage` 现在会打印
+   `storage:  skipped -- no L3 storage backend is attached` 并继续（2026-12-09
+   一次 a100 直跑因为把 400 当致命错误，在 flush 已经成功之后被整体杀掉）。
+   同理 `--tiers device,device+host` 在这种引擎上会被直接拒（附探测到的
+   `cache_layers=device`），因为"HBM+L2"这条线只会是 device 线的复制。
+3. **drop_cache 不能与进行中的请求并发**：引擎在忙时对 `/flush_cache`
    返回 HTTP 400 "Flush cache failed"。e2e 脚本是集群上唯一写入者时
    不要并发跑两个 e2e / bench；撞上就等前一个跑完。
 3. **前缀长度下限**：页对齐后的前缀若低于 chunked_prefill_size（本机

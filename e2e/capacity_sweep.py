@@ -284,7 +284,20 @@ def probe_capacities(endpoint: str, *, offline: bool = False,
     device = _num(server_info.get("max_total_num_tokens"))
     host = _metric(metrics, "hicache_host_total_tokens")
     storage = _metric(metrics, "hicache_storage_total_tokens")
-    caps = {"device_tokens": device, "host_tokens": host,
+    # Which tiers this engine actually HAS.  A plain engine (no --enable-
+    # hierarchical-cache, no mooncake backend) reports neither, and there the
+    # sweep must neither clear L3 nor offer an L2 line -- on 2026-12-09 a run
+    # against an a100 endpoint without L2/L3 died on the L3 clear returning 400.
+    layers = ["device"]
+    if ((server_info.get("enable_hierarchical_cache")
+         and ((server_info.get("hicache_size") or 0) > 0
+              or (server_info.get("hicache_ratio") or 0) > 0))
+            or (host or 0) > 0):
+        layers.append("host")
+    if server_info.get("hicache_storage_backend") or (storage or 0) > 0:
+        layers.append("storage")
+    caps = {"cache_layers": layers,
+            "device_tokens": device, "host_tokens": host,
             "storage_tokens": storage,
             "chunked_prefill_size": _num(server_info.get(
                 "chunked_prefill_size")),
@@ -461,7 +474,11 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
             # deployment that has an L3 -- the user's device+host line must not
             # be rescued by storage, and the full-open line must keep its L3.
             no_l3 = all("storage" not in PROFILES[parse_cell(c)[1]]["tiers"]
-                        for c in cells)
+                        for c in cells) and bool(
+                # an engine without a backend has nothing to clear; the route
+                # answers 400 there and that absence is not a failure
+                "storage" in (getattr(args, "caps", None) or {}).get(
+                    "cache_layers", ["device", "host", "storage"]))
             return {"kind": "measure", "cell": cells[0], "cells": list(cells),
                     "clear_l3": no_l3,
                     "chain": cid, "k": k, "c": conc, "warm": k,
@@ -1232,6 +1249,11 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "无法在跑动中摘除。本场共 **%d 行**由本部署不该有的层代劳，逐格见 "
               "§6 的「越界」列与注记——这些行的时延比该档部署的真实值**偏乐观**。"
               % spilled)
+        layers = (getattr(args, "caps", None) or {}).get("cache_layers")
+        if layers is not None and "storage" not in layers:
+            A(lines, "- 这台引擎**没有挂 L3**（探测到 cache_layers=%s）：本场不"
+                  "存在 storage 干扰，也就不需要波前清 L3 的步骤。"
+                  % ("/".join(layers) or "?"))
         clears = int(getattr(args, "l3_clears", 0) or 0)
         fails = int(getattr(args, "l3_clear_failures", 0) or 0)
         if clears:
@@ -2675,6 +2697,30 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args.caps = caps
     args.capacity_source = source
+
+    # A deployment line is a claim about hardware the engine has.  On a plain
+    # engine (no L2, no L3) offering an "HBM + L2" curve would be a fiction, so
+    # refuse and point at the honest route: flat mode here, --compare across
+    # engines.  An explicit --capacity for that tier is taken at face value.
+    if not args.flat:
+        have = caps.get("cache_layers") or []
+        over = args.capacity or {}
+        absent = []
+        for prof in args.profiles:
+            lack = [t for t in PROFILES[prof]["budget"]
+                    if t != "device" and t not in have and not over.get(t)]
+            if lack:
+                absent.append("%s 缺 %s" % (prof, "+".join(lack)))
+        if absent:
+            _die("这台引擎没有那些层（探测到 cache_layers=%s，容量来源 %s）："
+                 "%s。没有对应硬件的部署线测出来只会是另一条线的复制；请用默认"
+                 "直跑模式跑这台（不加 --tiers），要跨层级对比就跟另一台的运行 "
+                 "--compare，或者用 --capacity %s 明确告诉我它的容量。"
+                 % ("/".join(have) or "?", args.capacity_source,
+                    "；".join(absent),
+                    ",".join("%s=N" % t for t in
+                             sorted({t for t in ("host", "storage")
+                                     if any(t in a for a in absent)}))))
 
     if args.resume:
         load_resume(args)

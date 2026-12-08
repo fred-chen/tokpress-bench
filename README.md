@@ -7,7 +7,8 @@ Deterministic token-id benchmarking and KV-cache control for SGLang / vLLM.
   token-id-strict gateways), with per-request TTFT / TPOT / cache-tier
   attribution. See `README_tokpress.md`.
 - **kvpress** — detect / run / analyze / control wrapper: engine detection,
-  telemetry, control actions (`drop_cache|pause|resume|sleep|wake`), and
+  telemetry, control actions
+  (`drop_cache|clear_storage|pause|resume|sleep|wake`), and
   `run --cache-layer host|storage` placement of a run's KV into the host or
   storage tier. See `README_kvpress.md` (中文) and `docs/ARCHITECTURE.md`.
 
