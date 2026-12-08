@@ -1448,6 +1448,14 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
                             % (r["name"], "/".join(map(str, grid)),
                                base["name"]))
 
+    # one colour per run: the shared chart builder resolves colours by series
+    # name and would fall back to grey for every curve in a comparison
+    palette = ("#2f6feb", "#c9543f", "#2da44e", "#8250df", "#bf8700",
+               "#0969da", "#e5534b", "#57ab5a")
+    for i, r in enumerate(runs):
+        cb.CHART_COLORS.setdefault("%s（基准）" % r["name"]
+                                   if r is base else r["name"],
+                                   palette[i % len(palette)])
     stamp = time.strftime("cmp-%Y%m%d-%H%M%S", time.localtime())
     title = out_label or "容量阶梯 · 多次运行对比"
     lines: List[str] = []
