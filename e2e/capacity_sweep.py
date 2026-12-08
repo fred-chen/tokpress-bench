@@ -210,9 +210,39 @@ def probe_capacities(endpoint: str, *, offline: bool = False,
     storage = _metric(metrics, "hicache_storage_total_tokens")
     caps = {"device_tokens": device, "host_tokens": host,
             "storage_tokens": storage,
+            "chunked_prefill_size": _num(server_info.get(
+                "chunked_prefill_size")),
+            "page_size": _num(server_info.get("page_size")),
             "engine": doc.get("engine"),
             "version": doc.get("version")}
     return caps, source
+
+
+def degenerate_workloads(caps: Dict[str, Any],
+                         workloads: Dict[str, Dict[str, Any]]
+                         ) -> List[Tuple[Dict[str, Any], int]]:
+    """Workloads whose page-aligned prefix can NEVER match on this engine.
+
+    Measured rule (2026-12-05 probe, 8 points): a hit covers
+    ``chunk * (ceil(aligned/chunk) - 1)`` tokens -- the requesting
+    request's own last prefill chunk is always recomputed.  So a prefix at
+    or below one chunk matches ZERO tokens in EVERY tier, device included
+    (2026-12-08 run 102017 confirmed it empirically: prompt 8192 on a
+    chunked_prefill_size=8192 engine gave miss x N in all 21 cells, all
+    three deployments identical, no knee anywhere).  This is reported and
+    annotated in the run and in the report, never blocked: "adding L2 or
+    L3 changes nothing here" is itself an answer.
+    """
+    chunk = caps.get("chunked_prefill_size")
+    if not chunk:
+        return []                              # engine didn't say: no claim
+    page = int(caps.get("page_size") or 1)
+    bad = []
+    for wl in workloads.values():
+        aligned = (int(wl["prompt"]) // page) * page
+        if aligned <= int(chunk):
+            bad.append((wl, aligned))
+    return bad
 
 
 def warm_target(profile: str, conc: int, caps: Dict[str, Any],
@@ -642,6 +672,17 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     A(lines, "安全系数 %.2f（留出引擎自身开销与在飞 KV 的余量）。K 是**预热"
       "目标**；实测命中数见 §4，越界即标 ⚠。" % args.safety)
     A(lines, "")
+    unm = getattr(args, "unmatchable", None) or {}
+    unm = {w: a for w, a in unm.items() if w in args.workloads}
+    if unm:
+        A(lines, "**注意（不可命中负载）**：%s 的前缀在本引擎上不超出一个 "
+          "prefill chunk，读侧匹配覆盖 `chunk × (⌈对齐长度/chunk⌉ − 1)` 恒为 "
+          "0 ⇒ **三层皆不可命中**，所以三档部署的曲线必然重合、看不到拐点。"
+          "这不是故障也不是拒跑，而是该负载的真实结论：这里只剩重算基线，"
+          "层级差异要等前缀超过 `chunked_prefill_size` 才显现。"
+          % "、".join("%s（对齐 %d）" % (args.workloads[w]["label"], a)
+                      for w, a in unm.items()))
+        A(lines, "")
 
     # ---- 1..3 per-request metrics ----------------------------------------
     _metric_block(lines, args, cells, charts, stamp,
@@ -711,6 +752,9 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     # ---- 5. method --------------------------------------------------------
     A(lines, "## 5. 五、方法与口径")
     A(lines, "")
+    A(lines, "- 不可命中不是错误：前缀（页对齐后）不超过 "
+      "`chunked_prefill_size` 时读侧匹配覆盖恒为 0，三档部署曲线重合；脚本"
+      "照常跑完并在 §0 标注，因为「加 L2/L3 也一样」本身就是答案。")
     A(lines, "- 覆盖模式：**%s**。%s"
       % ("场景模式（`--scenario`）" if args.mode == "scenario"
          else "手动模式（`--prompt-tokens` / `--decode-tokens`；与 --scenario "
@@ -1092,6 +1136,7 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "warm_chunk": args.warm_chunk,
         "warm_cap": args.warm_cap,
         "capacity_override": args.capacity,
+        "unmatchable": dict(getattr(args, "unmatchable", None) or {}),
         "charts": list(charts),
         "cells": {c["cell"]: c for c in cells},
     }
@@ -1148,6 +1193,33 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     a.warm_cap = doc.get("warm_cap")
     a.capacity = doc.get("capacity_override")
     a.allow_unproven = False
+    if not a.caps.get("chunked_prefill_size"):
+        # payloads recorded before the geometry was stored: the same detect
+        # lives in every per-round analysis file on disk (offline read)
+        for c in (doc.get("cells") or {}).values():
+            ap = ((c.get("measure") or {}).get("analysis_path") or "")
+            if not ap:
+                continue
+            cand = [Path(ap), ROOT / ap, RUNS / Path(ap).name]
+            f = next((x for x in cand if x.is_file()), None)
+            if f is None:
+                continue
+            try:
+                si = (json.loads(f.read_text(encoding="utf-8"))
+                      .get("detection") or {}).get("server_info") or {}
+            except Exception:                        # noqa: BLE001
+                continue
+            for key in ("chunked_prefill_size", "page_size"):
+                if _num(si.get(key)) is not None:
+                    a.caps[key] = _num(si.get(key))
+            if a.caps.get("chunked_prefill_size"):
+                break
+    a.unmatchable = doc.get("unmatchable")
+    if a.unmatchable is None:
+        # runs recorded before the annotation existed: the condition is
+        # derivable from the capacities + workload lengths
+        a.unmatchable = {w["id"]: aligned for w, aligned
+                         in degenerate_workloads(a.caps, a.workloads)}
     return a
 
 
@@ -1440,6 +1512,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     caps, source = probe_capacities(args.endpoint, offline=args.dry_plan)
     args.caps = caps
     args.capacity_source = source
+
+    # Unmatchable prefixes are a RESULT, not a refusal: on this engine a
+    # page-aligned prefix <= chunked_prefill_size matches zero tokens in
+    # every tier, so all three deployments necessarily give identical
+    # curves.  Say so up front, then keep going.
+    bad = degenerate_workloads(args.caps, args.workloads)
+    args.unmatchable = {w["id"]: aligned for w, aligned in bad}
+    if bad:
+        chunk = int(args.caps["chunked_prefill_size"])
+        detail = "、".join("%s（对齐后 %d ≤ chunk %d）"
+                          % (w["label"], aligned, chunk)
+                          for w, aligned in bad)
+        log("NOTE: 这些负载在本引擎任何层都不可能命中：%s" % detail)
+        log("      命中覆盖 = chunk × (⌈对齐长度/chunk⌉ − 1)，一个 chunk 以内"
+            "恒为 0 ⇒ 三档部署必然相同、看不到拐点。继续跑，这就是该负载的"
+            "结论（纯重算基线）；想看拐点用 ≥ 2×chunk（%d）的前缀。"
+            % (2 * chunk))
 
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
     steps = build_steps(args, stamp)

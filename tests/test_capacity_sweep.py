@@ -634,6 +634,101 @@ def test_report_tables_are_faceted_per_workload(tmp_path, monkeypatch):
     assert "| 工作负载 | 部署 |" in md              # §0 grows the column
 
 
+# ------------------------------------------------- unmatchable prefixes ----
+GEO = dict(CAPS, chunked_prefill_size=8192.0, page_size=64.0)
+
+
+def _wl(**kw):
+    return {kw.get("id", "w"): {"id": kw.get("id", "w"), "scenario": None,
+                                "label": kw.get("label", "负载"),
+                                "prompt": kw["prompt"],
+                                "decode": kw.get("decode", 80)}}
+
+
+def test_degenerate_detection_is_geometry_driven():
+    bad = cs.degenerate_workloads(GEO, _wl(prompt=8192))
+    assert [w["id"] for w, _a in bad] == ["w"] and bad[0][1] == 8192
+    # two chunks: the first chunk can match -> measurable
+    assert cs.degenerate_workloads(GEO, _wl(prompt=16384)) == []
+    # page alignment counts: 8191 aligns down to 8128 < chunk -> unmatchable
+    assert len(cs.degenerate_workloads(GEO, _wl(prompt=8191))) == 1
+    # engine that says nothing claims nothing
+    assert cs.degenerate_workloads(CAPS, _wl(prompt=8192)) == []
+
+
+def test_short_prefix_warns_but_still_plans(tmp_path, monkeypatch, capsys):
+    """0 hits is a result: never refuse to run because a prefix cannot hit."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    monkeypatch.setattr(cs, "probe_capacities",
+                        lambda ep, **kw: (dict(GEO), "fake"))
+    monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                  "--prompt-tokens", "8192", "--decode-tokens", "80",
+                  "--concurrency", "1,4"])
+    assert rc == 0                            # planned, not aborted
+    out = capsys.readouterr().out
+    assert "不可能命中" in out and "继续" in out
+    assert "dry-plan: 6 cells" in out         # hbm/l2/l3 x 1/4... (2 conc)
+
+
+def test_report_annotates_unmatchable_without_hiding_data(tmp_path,
+                                                          monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    args.unmatchable = {"coding": 8192}
+    md = cs.render_markdown(args, "S", _cells(), {})
+    assert "注意（不可命中负载）" in md
+    assert "三层皆不可命中" in md
+    assert "## 1. 一、TTFT 随并发" in md      # the tables are still there
+    # absent the condition, no note is printed
+    args.unmatchable = {}
+    assert "注意（不可命中负载）" not in cs.render_markdown(args, "S",
+                                                          _cells(), {})
+
+
+def test_render_only_backfills_geometry_from_analysis_files(tmp_path,
+                                                            monkeypatch):
+    """Runs recorded before the geometry was stored in the payload: read it
+    from the per-round analysis JSON on disk (offline) so the annotation
+    still appears."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    monkeypatch.setattr(cs, "ROOT", tmp_path)
+    (tmp_path / "runs").mkdir()
+    ap = tmp_path / "runs" / "kvpress-x.analysis.json"
+    ap.write_text(json.dumps({"detection": {"server_info": {
+        "chunked_prefill_size": 8192, "page_size": 64}}}), encoding="utf-8")
+    cells = {"len8192-hbm-x": {
+        "cell": "hbm-len8192xc1xd80", "scenario": None,
+        "workload": "len8192xd80", "profile": "hbm", "conc": 1,
+        "warm_target": 1, "warm_runs": [], "hits": 0, "nohit": 1,
+        "beyond": 0, "false_hits": [], "unproven": 0, "all_served": False,
+        "measure": {"requests": 1, "ok": 1, "prompt_tokens": 8192,
+                    "ttft_mean_ms": 1500.0, "decode_tps_mean": 60.0,
+                    "wall_mean_ms": 2400.0, "tier_counts": {"miss": 1},
+                    "analysis_path": "runs/kvpress-x.analysis.json"}}}
+    doc = {"schema": cs.SCHEMA, "stamp": "GEO", "endpoint": "http://e:1",
+           "capacities": {"device_tokens": 656768, "host_tokens": 1313600,
+                          "storage_tokens": None},        # no geometry keys
+           "capacity_source": "saved", "per_request_tokens": 8272,
+           "safety": 0.9, "settle": 5, "grace": 30, "warm_chunk": 8,
+           "warm_cap": None, "capacity_override": None,
+           "concurrency": [1], "profiles": ["hbm"],
+           "mode": "manual",
+           "workloads": {"len8192xd80": {"id": "len8192xd80",
+                                         "scenario": None,
+                                         "label": "手动 len8192×dec80",
+                                         "prompt": 8192, "decode": 80}},
+           "cells": cells}
+    jp = tmp_path / "e2e-capacity-GEO.json"
+    jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    assert cs.render_only(jp) == 0
+    md = (tmp_path / "e2e-capacity-GEO.md").read_text(encoding="utf-8")
+    assert "注意（不可命中负载）" in md
+
+
 # ----------------------------------------------------------------- report ---
 def _cells():
     cells = []
