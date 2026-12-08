@@ -1,6 +1,7 @@
-"""Tests for e2e/capacity_sweep.py (offline: no engine, no subprocess)."""
+"""Tests for e2e/capacity_sweep.py (offline: no engine traffic)."""
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -1863,3 +1864,23 @@ def test_resume_matches_a_run_written_in_the_old_vocabulary(tmp_path,
     assert "storage → device+host+storage" in out or \
         "l3 → device+host+storage" in out
     assert "沿用已有 3 格（不重跑），本次待跑 1 格" in out
+
+
+def test_help_advertises_only_runnable_deployments_and_is_ascii():
+    """Two standing requirements: `--help` is pure ASCII English, and a
+    deployment the script refuses to run must not be advertised in it (people
+    copy what the usage line offers).  Typing it anyway still explains why."""
+    out = subprocess.run([sys.executable, str(MODULE), "--help"],
+                         capture_output=True, text=True).stdout
+    assert out, "usage output missing"
+    bad = [ch for ch in out if ord(ch) > 127]
+    assert not bad, "non-ASCII in --help: %r" % bad[:8]
+    for prof in cs.PROFILES:
+        if cs.PROFILES[prof].get("unavailable"):
+            assert prof not in out
+        elif prof != "live":
+            assert prof in out                  # runnable ones are advertised
+    assert "device,device+host,device+host+storage" in out
+    # the refusal is still reachable, just not advertised
+    why = cs.PROFILES["device+storage"]["unavailable"]
+    assert "只清 host" in why and "--compare" in why   # reason + way forward

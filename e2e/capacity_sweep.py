@@ -2525,14 +2525,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="comma list of concurrent requests (default %s)"
                          % ",".join(str(c) for c in DEFAULT_CONCURRENCY))
     ap.add_argument("--tiers", default=None,
-                    metavar="device,device+host,device+storage,device+host+storage",
+                    metavar="device,device+host,device+host+storage",
                     help="opt into the tier experiment with these deployments, "
-                         "each written as HBM plus the tiers it has: "
-                         "device | device+host | device+storage | "
-                         "device+host+storage (+ stacks tiers inside one "
-                         "deployment, commas separate the lines to run; the "
-                         "old hbm/dev/host/storage/l2/l3/all spellings are "
-                         "accepted).  WITHOUT this flag the sweep runs flat: "
+                         "each written as HBM plus the tiers it has: device "
+                         "(HBM only) | device+host (+L2) | device+host+storage "
+                         "(+L2+L3). + stacks tiers inside one deployment, "
+                         "commas separate the lines to run; the old "
+                         "hbm/dev/l2/all spellings are accepted.  WITHOUT this flag the sweep runs flat: "
                          "scenario x concurrency only, no capacity maths and "
                          "no warm phase, one curve for the engine as it "
                          "stands -- the shape you want when comparing engine "
@@ -2638,7 +2637,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             key = PROFILE_ALIASES.get(tok)
             if not key:
                 _die("未知的 --tiers 值 %r（可选：%s；+ 表示同一部署内叠加的层，"
-                     "逗号分隔多条部署）" % (tok, " | ".join(PROFILE_ORDER)))
+                     "逗号分隔多条部署）"
+                     % (tok, " | ".join(AVAILABLE_PROFILES)))
             if key not in args.profiles:
                 args.profiles.append(key)
         if not args.profiles:
