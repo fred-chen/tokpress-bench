@@ -152,51 +152,54 @@ token，decode = 平均输出 token。
   sci 的 5,000 token × 8 并发 × 7 轮是小时级 cell；做全遍历前先用
   `--dry-plan` 看步数、按场景子集拆分。
 
-## #2 `capacity_sweep.py` — 场景 × 并发曲线（默认直跑；`--tiers` 做层级阶梯）
+## #2 `capacity_sweep.py` — 场景 × 并发曲线（默认直跑；`--tiers` 做分层部署对比）
 
-回答的问题：HBM 容量有限。并发请求各带**不同**前缀时，工作集一旦超过
-HBM 能装的前缀数，超出的请求在真实部署里三层都没有副本、只能整段重算；
-**默认跑的是直跑曲线**（场景 × 并发，不假设任何层级配置）；要测这条容量阶梯，
-显式加 `--tiers device,host,storage`。每请求平均 TTFT 陡升、端到端变长、
-decode 被队列拖慢；在 HBM 饱和之前这些拐点都不会出现——三条线本来就该重合。加上 host（L2）能
-多撑几档，再加 storage（L3）更好。本脚本把「能撑多少并发」测出来，并把
-TTFT / decode 速度 / 端到端时间三条曲线画成随并发变化的趋势图。
+回答的问题：HBM 容量有限。并发请求各带**不同**前缀时，工作集一旦超过某一层
+能装的前缀数，装不下的请求在真实部署里只能整段重算。**默认跑的是直跑曲线**
+（场景 × 并发，不感知任何层级配置）——脚本的基本用法就是让你在**自己改好的引擎
+配置**下跑出曲线，再用 `--compare` 把多次运行合成一张图。`--tiers` 是另一件
+事：在**已经挂好 L2/L3 的引擎上**，一次自动化地实测出几种部署各自的表现，
+省掉"改引擎配置 → 重启 → 再跑一遍"。每请求平均 TTFT 陡升、端到端变长、decode
+被队列拖慢；HBM 饱和之前这些拐点都不会出现——几条线本来就该重合。
 
-**三条线各是一个"只加一层"的部署**（不是累计阶梯），这样每层的**单独**收益能
-直接读出来：
+**一条 `--tiers` 值 = 一种部署，写成「HBM + 它有的层」**（HBM 永远在，不能抛开）：
 
-| 档 | 部署含义 | K | 算命中的层 |
-|---|---|---|---|
-| `device` | 只有 HBM | HBM 容量 ÷ 每请求 KV | device |
-| `host` | 只有 HBM+L2 | (HBM + host 池) ÷ 每请求 KV | device / host |
-| `storage` | **只有 HBM+L3（没有 L2）** | (HBM + storage) ÷ 每请求 KV，storage 不上报总量即不限 | device / storage（host 命中的行折算成 L3，见下） |
+| `--tiers` 取值 | 部署含义 | K（预热行数） | 命中的层 | 现在能跑吗 |
+|---|---|---|---|---|
+| `device` | 只有 HBM | HBM ÷ 每请求 KV | device | ✅ |
+| `device+host` | HBM+L2 | (HBM + host 池) ÷ 每请求 KV | device / host | ✅ |
+| `device+storage` | HBM+L3（无 L2） | (HBM + storage) ÷ 每请求 KV，storage 不上报总量即不限 | device / storage | ❌ 见下 |
+| `device+host+storage` | 三层全开 | 不限（= 并发数） | device / host / storage | ✅ |
 
-另外自动多出一条**参照线** `all` = `HBM + L2 + L3（引擎现状）`，就是引擎真实
-干的事，用同一批波次的原始时延，不额外花一分钱。旧写法 `hbm` / `l2` / `l3` /
-`dev` 仍接受；**拆分前写的运行 JSON 里那条 `l3` 线是累计口径（含 host 时延）**，
-读取时会被归到参照线上，不会被冒充成"没有 L2"的部署。
+多条线用逗号分隔（`--tiers device,device+host`），`+` 表示同一部署内叠加的层。
+旧写法 `hbm`/`dev`→`device`、`host`/`l2`→`device+host`、`all`→`device+host+storage`
+仍接受；**旧 JSON 里裸写的 `storage`/`l3` 当年是累计口径**，读取时归到
+`device+host+storage`，不会被冒充成"没有 L2"的部署。
 
-`HBM+L3（不含 L2）` 这条线必须讲清楚怎么来的：引擎三层全开时**不会去读 L3**
-（12-08 的 16385-1 全场 127 个请求：host×74、device×52、**storage×0**——host
-池装得下的东西全留在 host 里）。所以该线把"被 host 服务"的行改记为"由 L3 恢
-复"：**命中数不变**（副本还在，只是换层放），时延换成标定值，标定的优先级是：
+**每档怎么保证物理上像那个部署**：每条链开头 `drop_cache --include-storage`
+（= flush device+host + 清空 L3），然后只预热该档装得下的 K 行，并发超出的
+`C−K` 行用**从未执行过的新请求**补齐；脚本不要求并发全被容纳，排队就排队，
+测的就是这台引擎在该配置下的真实表现。
 
-1. 本场实测的 L3 命中样本 TTFT 中位数（并发越过 L2 硬点才会出现）；
-2. 否则 `--l3-restore-tps N`：`1000×prompt/N ms` + 本场排队时延（= 冷行 TTFT
-   中位数 − `prompt/prefill_tps_wall`）；
-3. 两者都没有 ⇒ 该线**只报命中数、时延一律 `—`** 并写明"L3 恢复时延无从标定"，
-   绝不编一个恢复速率上去。
+**`device+storage` 为什么暂时不给**：它要求"把 KV 挤进 L3 之后单独丢掉 host 层
+缓存"，而这台引擎运行时只有 device+host 一起清的 `/flush_cache`，没有只清 host
+的路由（`tree_cache.evict_host()` 存在但没暴露成接口）。预热行一旦被挤进 host
+就会被 host 兜住，测出来的是 `device+host` 而不是 `device+storage`——这种数不如
+不给。所以 `--tiers device+storage` 直接报错并说明原因。要测这条线：重启引擎时
+关掉 host 层（不开 hierarchical cache，或 host 仅作搬运），跑默认直跑模式，
+再用 `--compare` 与其它场合并，那是实测值而不是折算值。
 
-标签会跟着变：折算过的线在每张表、每张图、每条结论里都写成
-`HBM + L3（不含 L2）（折算）`，§6 逐格附注"x/y 行由 host 折算为 L3"。
-**要拿到这条线的实测值只有一条路**：把引擎的 host 层关掉重启，跑默认直跑模式
-（`--no-tiers` 已删，直跑就是默认），再用 `--compare` 与本场合并——那才是"没有
-L2"这个部署被真实测量过。
+`device` 线同理受"运行时摘不掉 L2"影响：波内被挤进 host 的行仍会被 host 兜住，
+这些行的时延比真实"只有 HBM"偏乐观。报表如实给：§6 每格标 `⟵ n 行由本部署没有
+的层代劳`，§5 给出全场总数。**脚本不改这些实测时延**——数字是量出来的。
 
-§0 会自动算出并写出**三条线在哪里分开**（用引擎自己上报的容量除以每请求 KV）：
-例如 16385-1 负载下 HBM 约 40 行饱和、HBM+L2 约 120 行饱和，网格最大并发只有
-64 ⇒ 报表直接写"能看到 L2 的收益；引擎不会去读 L3"。想看到用户预期的那段
-"L2 收益骤降而 L3 还撑住"，并发必须开到 L2 硬点以上（本例 >120）。
+报表 §0 会自动算出并写出**各条线在哪里分开**（用引擎自己上报的容量除以每请求
+KV）：例如 16385-1 负载下 HBM 约 40 行饱和、HBM+L2 约 120 行饱和，而网格最大
+并发只有 64 ⇒ §0 直接写"能看到 L2 的收益；**引擎不会去读 L3**，含 L3 的那条线
+在此区间必然与 `device+host` 重合"。想看到"L2 收益骤降而 L3 还撑住"那段，并发
+必须开到 L2 硬点以上（本例 >120）。
+
+
 
 容量来自一次只读 `kvpress detect`：`server_info.max_total_num_tokens`
 （HBM）、`/metrics sglang:hicache_host_total_tokens`（L2）；按 `--safety`
@@ -268,8 +271,8 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 ./e2e/capacity_sweep.py --config ... --dry-plan                        # 只打印计划（离线、无引擎流量）
 ./e2e/capacity_sweep.py --config ... --concurrency 1,2,4,8,16,32,64    # 显式并发梯
 ./e2e/capacity_sweep.py --config ... --prompt-tokens 20000,56000 --decode-tokens 700  # 手动长度扫描
-./e2e/capacity_sweep.py --config ... --tiers device,host               # 只跑两档
-./e2e/capacity_sweep.py --config ... --tiers device,host,storage \
+./e2e/capacity_sweep.py --config ... --tiers device,device+host       # 只跑两条线
+./e2e/capacity_sweep.py --config ... --tiers device,device+host,device+host+storage \
     --capacity device=10,host=31                                      # 手算 K
 ./e2e/capacity_sweep.py --config ... --warm-cap 32                     # 给 L3 档封顶，省时间
 ./e2e/capacity_sweep.py --render-only runs/e2e-capacity-<stamp>.json   # 离线重渲染
@@ -362,16 +365,25 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 ### 两种形态：默认直跑，`--tiers` 才做分层
 
 **默认就是直跑**（没有任何开关）：不折算 K、**不预热任何前缀**，每格 =
-`drop_cache --include-storage` → grace → 一次并发 C 的波（C 个绝不相同的前缀）。
-部署轴收成一条「当前部署（未分层）」曲线；tier 归属照实记录，
-但只当「冷重置是否彻底」的证据，**不作层级结论**——§0 的 K 列写成
-`—（不分层，不预热）`，容量表降级为「引擎现状（仅作记录）」，§5 也不会自称链式
-复用（直跑下 K=0，链式条件 `K ≥ M` 只在链头成立 ⇒ **每格各自冷重置**，这是语义
-要求：任何残留副本都会污染下一个并发档）。`--capacity` / `--warm-cap` 只在
-`--tiers` 下有意义，直跑时给了就报错；`--safety` / `--warm-chunk` 给了只提示
-不生效。**分层实验必须显式** `--tiers device,host,storage`（累计包含：host 含
-device，storage 含前两者；旧的 `hbm/l2/l3` 与 `dev` 写法仍接受，读取旧报表时
-自动归一化）。原 `--profiles` 已并入 `--tiers`。
+一次冷重置 + 一波并发请求，报表不谈层级，只报引擎自己说的是什么——这正是
+"手动改引擎配置、多轮跑不同配置、再 `--compare` 合并"这种用法要的口径。
+
+`--tiers` 才进入分层形态：按上表的部署各跑一条曲线，共用同一批波次（链式
+复用），所以多几条线几乎不多花时间。容量类参数（`--capacity`、`--warm-cap`）
+只在 `--tiers` 下有意义，直跑时给了直接报错；`--safety` / `--warm-chunk` 给了
+只提示不生效。原 `--profiles` 已并入 `--tiers`。
+
+```bash
+# 一个三层全开的引擎，一次跑出三条线（约 30 分钟）
+./e2e/capacity_sweep.py --config experiments/ttft-benefit-ai4090.toml \
+    --tiers device,device+host,device+host+storage \
+    --scenario 16385-1 --concurrency 1,2,4,8,16,32,64,128
+
+# 只看 L2 的收益有多值钱（两条线）
+./e2e/capacity_sweep.py --config ... --tiers device,device+host \
+    --scenario 16385-1
+```
+
 
 ### 补跑缺的格（`--resume`）
 
@@ -380,10 +392,10 @@ device，storage 含前两者；旧的 `hbm/l2/l3` 与 `dev` 写法仍接受，�
 ```bash
 # 先看要补什么（零引擎流量）
 ./e2e/capacity_sweep.py --config ... --dry-plan --resume 20261208-144541 \
-    --tiers host,storage --scenario 16385-1 --concurrency 1,2,4,8,16,32,64,128
+    --tiers device+host,device+host+storage --scenario 16385-1 --concurrency 1,2,4,8,16,32,64,128
 # 实跑
 ./e2e/capacity_sweep.py --config ... --resume 20261208-144541 \
-    --tiers host,storage --scenario 16385-1 --concurrency 1,2,4,8,16,32,64,128
+    --tiers device+host,device+host+storage --scenario 16385-1 --concurrency 1,2,4,8,16,32,64,128
 ```
 
 `--resume` 接 JSON 路径或裸 stamp。已经测过的格**原样沿用**（不进规划：没有
