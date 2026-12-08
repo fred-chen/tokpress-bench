@@ -79,22 +79,34 @@ def test_eta_blends_overall_and_recent(monkeypatch):
 
 
 # ------------------------------------------------- custom --scenario specs --
-def test_parse_unit_tokens_named_and_dash():
+def test_parse_unit_tokens_named_and_custom():
+    """Custom workloads are written `<prompt>+<decode>`; the dash form people
+    typed before that switch still parses (it must not break saved command
+    lines), and both spellings mean the SAME unit so they de-duplicate."""
     assert cb.parse_unit_tokens("coding") == [("coding", 56000, 700)]
-    assert cb.parse_unit_tokens("coding,56001-700") == [
+    assert cb.parse_unit_tokens("coding,56001+700") == [
         ("coding", 56000, 700), (None, 56001, 700)]
     # order preserved, duplicates collapsed, spaces tolerated
-    assert cb.parse_unit_tokens("56001 - 700, coding, 56001-700") == [
+    assert cb.parse_unit_tokens("56001 + 700, coding, 56001+700") == [
         (None, 56001, 700), ("coding", 56000, 700)]
+    assert cb.parse_unit_tokens("56001+700, 56001-700") == [(None, 56001, 700)]
     assert len(cb.parse_unit_tokens("all")) == 6
     assert cb.parse_unit_tokens(None) == [("coding", 56000, 700)]
+    assert cb.spec_label(56001, 700) == "自定义 56001×700 tok"
 
 
-def test_parse_unit_tokens_rejects_bad_specs():
+def test_parse_unit_tokens_rejects_bad_specs(capsys):
     import pytest
-    for bad in ("56001", "128-700", "20000-0", "nope"):
+    for bad in ("56001", "128+700", "20000+0", "nope", "56001*700"):
         with pytest.raises(SystemExit):
             cb.parse_unit_tokens(bad)
+    # the message teaches the current spelling, not the retired one
+    with pytest.raises(SystemExit) as exc:
+        cb.parse_unit_tokens("nope")
+    assert exc.value.code == 2          # _die prints, it does not carry text
+    got = capsys.readouterr()
+    msg = got.out + got.err
+    assert "56001+700" in msg and "56001-700" not in msg
 
 
 def test_unit_label_prefers_scenario_then_spec_then_none():

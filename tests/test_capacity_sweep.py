@@ -1866,6 +1866,18 @@ def test_resume_matches_a_run_written_in_the_old_vocabulary(tmp_path,
     assert "沿用已有 3 格（不重跑），本次待跑 1 格" in out
 
 
+def test_custom_scenario_plus_and_legacy_dash_are_the_same_workload():
+    """The `+` spelling is documentation-only sugar over the same unit: the
+    workload id, cell names and K all stay identical, so a run planned with
+    one spelling resumes with the other."""
+    plus = cs._parse_unit_tokens("16385+1")
+    dash = cs._parse_unit_tokens("16385-1")
+    assert plus == dash == [(None, 16385, 1)]
+    wid = cs.workload_id(None, 16385, 1)
+    assert wid == cs.workload_id(None, *plus[0][1:])
+    assert cs.workload_label(None, 16385, 1) == "自定义 16385×1 tok"
+
+
 def test_help_advertises_only_runnable_deployments_and_is_ascii():
     """Two standing requirements: `--help` is pure ASCII English, and a
     deployment the script refuses to run must not be advertised in it (people
@@ -1884,3 +1896,62 @@ def test_help_advertises_only_runnable_deployments_and_is_ascii():
     # the refusal is still reachable, just not advertised
     why = cs.PROFILES["device+storage"]["unavailable"]
     assert "只清 host" in why and "--compare" in why   # reason + way forward
+
+
+def test_resume_extends_only_the_tiers_asked_for(tmp_path, monkeypatch,
+                                                 capsys):
+    """`--resume R --tiers device+host` means: fill the holes of device+host
+    and *carry* whatever R measured on the other lines.  A line the user did
+    not name must not quietly gain cells -- they asked to see it again, not to
+    re-measure it -- while the report still draws all of them."""
+    _resume_args(monkeypatch, tmp_path)
+    old = _write_run(tmp_path, "TWOLINE", [1, 8], 16385, 100.0, flat=False)
+    doc = json.loads(old.read_text(encoding="utf-8"))
+    rows = {}
+    for key, row in doc["cells"].items():
+        for prof in ("device", "device+host"):
+            # the profile token leads the cell name: replace it, do not look
+            # for a dash that is not there
+            k2 = "device-%s" % prof if prof != "device" else key
+            k2 = ("device-" + key[len("device-"):]).replace(
+                "device-", "%s-" % prof, 1)
+            rows[k2] = dict(row, cell=k2, profile=prof)
+    doc["cells"] = rows
+    doc["profiles"] = ["device", "device+host"]
+    old.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    capsys.readouterr()
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                  "--resume", str(old), "--tiers", "device+host",
+                  "--prompt-tokens", "16385", "--decode-tokens", "1",
+                  "--concurrency", "64"])
+    assert rc == 0
+    got = capsys.readouterr()
+    out = got.out + got.err                  # dry-plan prints, notes log
+    assert "未指定但将沿用的部署：device" in out
+    assert "本次只扩测 device+host；device 沿用已有格子" in out
+    assert "# dry-plan: 1 cells" in out                  # only the hole
+    assert "本次只扩测 device+host" in out
+    # the wave carries the one deployment that was asked for, and no other
+    assert "共享 1 档部署(HBM + L2（device+host）)" in out
+    assert "仅 HBM（device）" not in out
+    assert "device-len16385xc64xd1" not in out        # never extended
+    assert "形态：分层 --tiers device,device+host" in out  # both in the report
+
+
+def test_resume_of_a_new_tier_runs_the_grid_typed_not_the_union(
+        tmp_path, monkeypatch, capsys):
+    """Carried concurrency points widen the report axes, not the plan: typing
+    `--concurrency 64` buys one wave, not the whole 1..64 ladder for a line
+    that has never been measured."""
+    _resume_args(monkeypatch, tmp_path)
+    old = _write_run(tmp_path, "ONEPOINT", [1, 2, 4, 8, 16, 32], 16385, 100.0,
+                     flat=False)
+    capsys.readouterr()
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                  "--resume", str(old), "--tiers", "device+host+storage",
+                  "--prompt-tokens", "16385", "--decode-tokens", "1",
+                  "--concurrency", "64"])
+    assert rc == 0
+    got = capsys.readouterr()
+    out = got.out + got.err
+    assert out.count("c64 ") == 1

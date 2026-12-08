@@ -419,11 +419,13 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
 
     for wid, wl in args.workloads.items():
         per_request = int(wl["prompt"]) + int(wl["decode"])
+        prof_set = getattr(args, "plan_profiles", None) or args.profiles
+        grid = getattr(args, "plan_concurrency", None) or args.concurrency
         rep_cell = cell_name(wl, args.profiles[0], max(args.concurrency))
         tag = "cap-%s-%s" % (stamp, wid)
         jobs: Dict[Tuple[int, int], List[str]] = {}
-        for profile in args.profiles:
-            for conc in args.concurrency:
+        for profile in prof_set:
+            for conc in grid:
                 if (wid, profile, conc) in skip:
                     continue
                 # flat mode measures the wave itself: no prefix is warmed,
@@ -1199,7 +1201,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         A(lines, "- 复用带来的一处置换（**已 A/B 实测**，20261208）：当 K 恰好"
           "吃满某层预算时，该层能装的行数正好等于预热行数，**哪几行留在层内"
           "取决于最近使用顺序**。逐格协议的预热顺序是 `0..K-1`；链式会由链内"
-          "波次重排这个顺序。同参数对照（`16385-1`，113703 逐格 vs 130024 "
+          "波次重排这个顺序。同参数对照（`16385+1`，113703 逐格 vs 130024 "
           "链式）：hbm@64 由 `device×36` 变为 `device×33 + host×2 + mixed×1`"
           "（命中少 3 行、TTFT +7%）——**方向偏保守**，链式不会把收益算高，"
           "且该格被 ⚠ 标出、tier 明细可查；其余 20 格 TTFT 差在 ±10% 内，"
@@ -2275,8 +2277,8 @@ def _parse_unit_tokens(raw: str) -> List[Tuple[Optional[str], int, int]]:
     """--scenario accepts two forms, mixable in one comma list:
 
         coding, agent            predefined scenarios (own lengths)
-        56001-700                a custom workload: 56001 prompt tokens,
-                                 700 decode tokens (dash-separated)
+        56001+700                a custom workload: 56001 prompt tokens
+                                 plus 700 decode tokens
 
     Parsing lives in cache_benefit.parse_unit_tokens so both e2e scripts
     accept exactly the same spelling; custom specs come back scenario-less,
@@ -2434,10 +2436,15 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
             " ".join(str(w["prompt"]) + "x" + str(w["decode"])
                      for w in args.workloads.values()))))
     top_c = max(args.concurrency)
+    asked = getattr(args, "plan_profiles", None) or args.profiles
+    if asked != args.profiles:
+        log("# 本次只扩测 %s；%s 沿用已有格子"
+            % ("、".join(asked),
+               "、".join(x for x in args.profiles if x not in asked)))
     for wid, wl in args.workloads.items():
         pr = wl["prompt"] + wl["decode"]
         ks = []
-        for profile in args.profiles:
+        for profile in asked:          # K only matters for what gets measured
             k = None if pr <= 0 else _profile_k(args, profile, top_c, pr)
             ks.append("%s K=%s" % (plabel(profile, args),
                                    "unbounded" if k is None else k))
@@ -2508,7 +2515,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--scenario", default=None, metavar="LIST",
                     help="comma list of coding,agent,chat,math,doc,sci, "
                          "'all', or custom specs written <prompt>-<decode> "
-                         "such as 56001-700 (default %s); named scenarios "
+                         "such as 56001+700 (default %s); named scenarios "
                          "carry their own lengths, custom specs carry the "
                          "lengths you give.  Mutually exclusive with "
                          "--prompt-tokens / --decode-tokens (same rule as "
@@ -2674,6 +2681,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         # the carried cells widen the reported grid (and the axes the report
         # iterates), but never the plan: they are in skip_cells below
         carried = {r["profile"] for r in args.resume_rows}
+        # --tiers on a resume means "extend THESE lines, carry the rest": a
+        # line the user did not ask for keeps its old cells and gets no new
+        # ones, otherwise a resume quietly re-measures deployments they only
+        # wanted to see again.  The report still shows every line.
+        args.plan_profiles = [x for x in PROFILE_ORDER if x in args.profiles]
+        if args.flat:
+            args.plan_profiles = ["live"]
+        args.plan_concurrency = list(args.concurrency)
+        idle = [x for x in carried if x not in args.plan_profiles]
+        if idle:
+            log("NOTE: 未指定但将沿用的部署：%s —— 只带入已有格子，不扩测"
+                % "、".join(idle))
         args.profiles = ([x for x in PROFILE_ORDER if x in carried
                           or x in args.profiles]
                          + (["live"] if "live" in carried else []))

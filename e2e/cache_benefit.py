@@ -234,7 +234,10 @@ def parse_int_list(name: str, raw: str) -> List[int]:
     return values
 
 
-SPEC_RE = re.compile(r"^(\d+)\s*-\s*(\d+)$")
+# custom workload spec: <prompt>+<decode>, e.g. 56001+700.  The old dash form
+# (56001-700) is still parsed -- command lines and notes from earlier runs use
+# it -- but it is no longer what the help or the docs teach.
+SPEC_RE = re.compile(r"^(\d+)\s*(?:\+|-)\s*(\d+)$")
 
 
 def spec_label(length: int, decode: int) -> str:
@@ -247,7 +250,7 @@ def parse_unit_tokens(raw: Optional[str], default: str = "coding"
     units.  Two spellings, mixable in one comma list:
 
         coding, agent      predefined scenarios (lengths from SCENARIO_TABLE)
-        56001-700          a custom workload: prompt tokens - decode tokens
+        56001+700          a custom workload: prompt tokens + decode tokens
 
     A custom spec is returned with scenario=None, i.e. exactly what a manual
     length sweep produces, so both spellings share cell names, chart facets
@@ -275,7 +278,7 @@ def parse_unit_tokens(raw: Optional[str], default: str = "coding"
             continue
         if sid not in SCENARIO_TABLE:
             _die("无法解析 --scenario 的 %r：既不是场景名（可选 %s，或 all），"
-                 "也不是自定义规格（形如 56001-700 = prompt-decode）"
+                 "也不是自定义规格（形如 56001+700 = prompt+decode）"
                  % (tok, ", ".join(SCENARIO_TABLE)))
         out.append((sid, int(SCENARIO_TABLE[sid][1]),
                     int(SCENARIO_TABLE[sid][2])))
@@ -290,7 +293,7 @@ def parse_unit_tokens(raw: Optional[str], default: str = "coding"
 def _unit_label(args, scen: Optional[str], length: int,
                 decode: int) -> Optional[str]:
     """Display name of one measured unit: a named scenario, a custom
-    '<prompt>-<decode>' spec passed via --scenario, or None so the caller
+    '<prompt>+<decode>' spec passed via --scenario, or None so the caller
     keeps its own length-based fallback (manual sweeps look unchanged)."""
     if scen:
         return args.scenario_labels.get(scen, scen)
@@ -2260,8 +2263,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="scenario simulation: comma list of coding,agent,"
                          "chat,math,doc,sci (Chinese labels/aliases ok, "
                          "'all' = every scenario) OR custom specs written "
-                         "<prompt>-<decode> such as 56001-700 -- the two "
-                         "spellings mix freely ('coding,56001-700').  "
+                         "<prompt>+<decode> such as 56001+700 -- the two "
+                         "spellings mix freely ('coding,56001+700').  "
                          "Scenarios carry their "
                          "own context+decode lengths (token-profile slide); "
                          "mutually exclusive with --prompt-tokens/"

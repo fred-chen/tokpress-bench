@@ -104,7 +104,7 @@ token，decode = 平均输出 token。
 
 - **`--scenario` 的两种写法可混用**：预定义场景名（`coding` / `agent` /
   `chat` / `math` / `doc` / `sci`，接受中文名与别名、`all`）**以及自定义规格
-  `<prompt>-<decode>`**，例如 `--scenario coding,56001-700` 跑「编程场景 + 一
+  `<prompt>+<decode>`**，例如 `--scenario coding,56001+700` 跑「编程场景 + 一
   个 56001 token 前缀 / 700 token 输出的自定义负载」。横杠前是 prompt 长度、
   横杠后是 decode 长度（prompt 须 ≥256）。自定义规格与场景共用同一套轮次协议
   与报表分面，其负载名为 `自定义 56001×700 tok`；它产生的格名与手动模式
@@ -201,7 +201,7 @@ token，decode = 平均输出 token。
 的层代劳`，§5 给出全场总数。**脚本不改这些实测时延**——数字是量出来的。
 
 报表 §0 会自动算出并写出**各条线在哪里分开**（用引擎自己上报的容量除以每请求
-KV）：例如 16385-1 负载下 HBM 约 40 行饱和、HBM+L2 约 120 行饱和，而网格最大
+KV）：例如 16385+1 负载下 HBM 约 40 行饱和、HBM+L2 约 120 行饱和，而网格最大
 并发只有 64 ⇒ §0 直接写"能看到 L2 的收益；**引擎不会去读 L3**，含 L3 的那条线
 在此区间必然与 `device+host` 重合"。想看到"L2 收益骤降而 L3 还撑住"那段，并发
 必须开到 L2 硬点以上（本例 >120）。
@@ -263,7 +263,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 | 什么都不给 | 场景 | `coding` × 并发 1/2/4/8/16/32/64 |
 | `--scenario coding,agent` | 场景 | 两个工作负载，各自长度、各自 K |
 | `--scenario all` | 场景 | 六场景（math/chat 见下方结构性提示） |
-| `--scenario coding,56001-700` | 场景 | 命名场景 + 自定义负载（`prompt-decode`），与 #1 同语法 |
+| `--scenario coding,56001+700` | 场景 | 命名场景 + 自定义负载（`prompt+decode`），与 #1 同语法；旧的 `56001-700` 连字符写法仍能解析，但不再作为文档写法 |
 | `--concurrency 4` | 手动 | 退回默认长度 51201×8（与 #1 同规则） |
 | `--prompt-tokens 20000,56000 --decode-tokens 700` | 手动 | 长度 × 并发扫描，K 按各长度分别折算 |
 | `--scenario … --prompt-tokens …` | — | **互斥报错**：场景自带上下文与 decode 长度 |
@@ -329,7 +329,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 
 ### 执行策略：链式复用（无开关，内建）
 
-时间实测（`16385-1` 全场 21 格 32m28s）：**预热冷 prefill 57%、冷重置等待
+时间实测（`16385+1` 全场 21 格 32m28s）：**预热冷 prefill 57%、冷重置等待
 37%、测量波本身只占 5.5%**。并发并不加速 prefill（chunked prefill 串行，
 实测 5.17k tok/s 恒定），所以省时间的唯一办法是**少算冷前缀、少做重置**。
 
@@ -352,7 +352,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 污染；测量行的冷区仍在未触碰区间内。任一报警 ⇒ 整链重跑（上限 3 次），被丢弃
 的尝试只留在日志与证据链、不进聚合。
 
-**A/B 实测（同参数 `16385-1`）**：逐格 32m28s vs 链式 **4m20s（7.5×）**，
+**A/B 实测（同参数 `16385+1`）**：逐格 32m28s vs 链式 **4m20s（7.5×）**，
 21 格全测完、0 假命中、0 次自愈重跑。逐格 TTFT 差：20 格在 ±10% 内（逐格协议
 自己三份重复之间的散布是 ±3~24%，所以这不算方法误差）；两格有实质差异且**都
 偏保守**——`device`@64 因 K=36 恰好吃满 HBM 预算、链内波次重排了最近使用顺序，
@@ -363,7 +363,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 | 网格 | 冷重置 | 冷 prefill 行 | 预计 | 提速 |
 |---|---|---|---|---|
 | `--scenario coding`（K=10/31/∞） | 21 → 5 | 381 → 208 | 1:22 → 51min | 1.6× |
-| `--scenario 16385-1` | 21 → 1 | 381 → 64 | 32:22 → 6:11 | 5.2× |
+| `--scenario 16385+1` | 21 → 1 | 381 → 64 | 32:22 → 6:11 | 5.2× |
 | `--scenario all`（6 负载） | 126 → 19 | 2286 → 880 | 5:33 → 2:23 | 2.3× |
 
 （`--dry-plan` 每次都会打印这两栏对比与构成；表中"逐格"预估值 32:22 与实测
@@ -385,11 +385,11 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 # 一个三层全开的引擎，一次跑出三条线（约 30 分钟）
 ./e2e/capacity_sweep.py --config experiments/ttft-benefit-ai4090.toml \
     --tiers device,device+host,device+host+storage \
-    --scenario 16385-1 --concurrency 1,2,4,8,16,32,64,128
+    --scenario 16385+1 --concurrency 1,2,4,8,16,32,64,128
 
 # 只看 L2 的收益有多值钱（两条线）
 ./e2e/capacity_sweep.py --config ... --tiers device,device+host \
-    --scenario 16385-1
+    --scenario 16385+1
 ```
 
 
@@ -400,16 +400,39 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 ```bash
 # 先看要补什么（零引擎流量）
 ./e2e/capacity_sweep.py --config ... --dry-plan --resume 20261208-144541 \
-    --tiers device+host,device+host+storage --scenario 16385-1 --concurrency 1,2,4,8,16,32,64,128
+    --tiers device+host,device+host+storage --scenario 16385+1 --concurrency 1,2,4,8,16,32,64,128
 # 实跑
 ./e2e/capacity_sweep.py --config ... --resume 20261208-144541 \
-    --tiers device+host,device+host+storage --scenario 16385-1 --concurrency 1,2,4,8,16,32,64,128
+    --tiers device+host,device+host+storage --scenario 16385+1 --concurrency 1,2,4,8,16,32,64,128
 ```
 
 `--resume` 接 JSON 路径或裸 stamp。已经测过的格**原样沿用**（不进规划：没有
 purge、没有预热、没有波），只跑缺的格，报表**写回同一个 stamp**，所以系列里仍
 是一次实验一条记录。实际效果（上面那条干跑）：沿用 7 格 + 新测 9 格，链式复用把
-9 次冷重置压到 1 次（预热+冷尾 128 行 vs 逐格 383），预计 12:18（逐格 25:28）。
+9 次冷重置压到 1 次（预热+冷尾 128 行 vs 逐格 383），预计 12:50（逐格 26:00），
+其中 8 次是波前清 L3。
+
+**`--resume` 同时给 `--tiers` 时：只扩你点名的那几条线。** 例：某次跑了
+`device` 与 `device+host`，再
+
+```bash
+./e2e/capacity_sweep.py --config ... --resume <stamp> --tiers device+host \
+    --concurrency 128
+```
+
+就只测 `device+host` 缺的那一格；`device` **不扩测**，只把它已有的格子带进报表
+（不然一次"补一个点"会变成悄悄重测两条线）。报表与图里三条线都在：
+`device`、`device+host`，加上本次新测的。干跑会写清楚：
+
+```
+NOTE: 未指定但将沿用的部署：device —— 只带入已有格子，不扩测
+# 本次只扩测 device+host；device 沿用已有格子
+# 补跑 <stamp>：沿用已有 N 格（不重跑），本次待跑 M 格
+```
+
+并发网格同理：规划用的是**你这次敲的** `--concurrency`，沿用格里更大的并发只
+加宽报表坐标轴，不会让新线把 1..64 整段补跑一遍。不给 `--tiers` 就是直跑补洞，
+规则一致。
 
 **口径不一致就直接拒**，因为两条不同阈值下的曲线拼不成任何一次引擎配置真正跑出来
 过的阶梯：端点、`--safety`、`--capacity` 覆盖、引擎上报的 device/host/storage 容
