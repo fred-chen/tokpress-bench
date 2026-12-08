@@ -76,3 +76,53 @@ def test_eta_blends_overall_and_recent(monkeypatch):
         assert real() >= 0            # sanity: real clock still exists
     finally:
         monkeypatch.setattr(cb.time, "monotonic", real)
+
+
+# ------------------------------------------------- custom --scenario specs --
+def test_parse_unit_tokens_named_and_dash():
+    assert cb.parse_unit_tokens("coding") == [("coding", 56000, 700)]
+    assert cb.parse_unit_tokens("coding,56001-700") == [
+        ("coding", 56000, 700), (None, 56001, 700)]
+    # order preserved, duplicates collapsed, spaces tolerated
+    assert cb.parse_unit_tokens("56001 - 700, coding, 56001-700") == [
+        (None, 56001, 700), ("coding", 56000, 700)]
+    assert len(cb.parse_unit_tokens("all")) == 6
+    assert cb.parse_unit_tokens(None) == [("coding", 56000, 700)]
+
+
+def test_parse_unit_tokens_rejects_bad_specs():
+    import pytest
+    for bad in ("56001", "128-700", "20000-0", "nope"):
+        with pytest.raises(SystemExit):
+            cb.parse_unit_tokens(bad)
+
+
+def test_unit_label_prefers_scenario_then_spec_then_none():
+    class A:
+        scenario_labels = {"coding": "编程 (Coding)"}
+        spec_labels = {(56001, 700): "自定义 56001×700 tok"}
+    a = A()
+    assert cb._unit_label(a, "coding", 56000, 700) == "编程 (Coding)"
+    assert cb._unit_label(a, None, 56001, 700) == "自定义 56001×700 tok"
+    # flag-driven manual sweeps keep their historic length-based labels
+    assert cb._unit_label(a, None, 51201, 8) is None
+    assert cb.spec_label(56001, 700) == "自定义 56001×700 tok"
+
+
+def test_scenario_spec_drives_the_real_plan_lengths(tmp_path, monkeypatch,
+                                                    capsys):
+    """--scenario 20000-64 must reach the kvpress command line as
+    --prompt-tokens 20000 --decode-tokens 64, cells named without a
+    scenario prefix."""
+    monkeypatch.setattr(cb, "RUNS", tmp_path)
+    monkeypatch.setattr(cb, "engine_tier_threshold", lambda ep: (8192, 64))
+    monkeypatch.setattr(cb, "_port_open", lambda *a, **k: True)
+    rc = cb.main(["--config", str(ROOT / "experiments" /
+                                 "ttft-benefit-ai4090.toml"),
+                  "--scenario", "coding,20000-64", "--concurrency", "1",
+                  "--layers", "device", "--dry-plan"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "len20000xc1xd64" in out
+    assert "--prompt-tokens 20000" in out and "--decode-tokens 64" in out
+    assert "coding-len56000xc1xd700" in out

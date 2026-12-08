@@ -515,7 +515,7 @@ def test_coverage_lengths_switch_to_manual_mode():
     assert a.mode == "manual"
     assert list(a.workloads) == ["len20000xd700", "len40000xd700"]
     assert a.workloads["len20000xd700"]["scenario"] is None
-    assert a.workloads["len20000xd700"]["label"].startswith("手动")
+    assert a.workloads["len20000xd700"]["label"].startswith("自定义")
     # the longest workload drives cost estimates; each cell re-derives its K
     assert a.per_request_tokens == 40700
 
@@ -526,6 +526,18 @@ def test_coverage_concurrency_alone_is_manual_like_one():
     a = _cov(concurrency="4")
     assert a.mode == "manual"
     assert list(a.workloads) == ["len51201xd8"]
+
+
+def test_coverage_dash_spec_is_a_scenario_less_workload():
+    a = _cov(scenario="coding,56001-700")
+    assert a.mode == "scenario"
+    assert list(a.workloads) == ["coding", "len56001xd700"]
+    wl = a.workloads["len56001xd700"]
+    assert wl["scenario"] is None and wl["prompt"] == 56001
+    assert wl["label"] == "自定义 56001×700 tok"
+    # same shape as the manual-mode spelling => same cells, same maths
+    b = _cov(prompt_tokens="56001", decode_tokens="700")
+    assert list(b.workloads) == ["len56001xd700"]
 
 
 def test_coverage_scenario_and_lengths_are_mutually_exclusive():
@@ -760,12 +772,29 @@ def test_cache_benefit_center_links_capacity(tmp_path):
     assert "最近 S2" in html and "并发 1/64" in html and "⚠1" in html
 
 # -------------------------------------------------------------------- cli ---
-def test_scenario_ids_aliases_and_all():
-    assert cs._scenario_ids(None) == ["coding"]
-    assert cs._scenario_ids("编程,math") == ["coding", "math"]
-    assert len(cs._scenario_ids("all")) == 6
+def test_unit_tokens_named_aliases_and_all():
+    assert cs._parse_unit_tokens(None) == [
+        ("coding", 56000, 700)]
+    assert cs._parse_unit_tokens("编程,math") == [
+        ("coding", 56000, 700), ("math", 400, 4000)]
+    assert len(cs._parse_unit_tokens("all")) == 6
     with pytest.raises(SystemExit):
-        cs._scenario_ids("nope")
+        cs._parse_unit_tokens("nope")
+
+
+def test_unit_tokens_accept_dash_specs_mixed_with_names():
+    assert cs._parse_unit_tokens("coding,56001-700") == [
+        ("coding", 56000, 700), (None, 56001, 700)]
+    # spaces around the dash are tolerated; duplicates collapse in order
+    assert cs._parse_unit_tokens("20000 - 64, 20000-64") == [(None, 20000, 64)]
+    # a bare number is neither a name nor a spec
+    with pytest.raises(SystemExit):
+        cs._parse_unit_tokens("56001")
+    # prompt below the engine-useful floor is refused, as in manual mode
+    with pytest.raises(SystemExit):
+        cs._parse_unit_tokens("128-700")
+    with pytest.raises(SystemExit):
+        cs._parse_unit_tokens("20000-0")
 
 
 def test_parse_capacity_accepts_pairs_and_rejects_junk():

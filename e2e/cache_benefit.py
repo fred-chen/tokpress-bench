@@ -234,6 +234,69 @@ def parse_int_list(name: str, raw: str) -> List[int]:
     return values
 
 
+SPEC_RE = re.compile(r"^(\d+)\s*-\s*(\d+)$")
+
+
+def spec_label(length: int, decode: int) -> str:
+    return "自定义 %d×%d tok" % (length, decode)
+
+
+def parse_unit_tokens(raw: Optional[str], default: str = "coding"
+                      ) -> List[Tuple[Optional[str], int, int]]:
+    """Parse a --scenario list into ordered (scenario|None, prompt, decode)
+    units.  Two spellings, mixable in one comma list:
+
+        coding, agent      predefined scenarios (lengths from SCENARIO_TABLE)
+        56001-700          a custom workload: prompt tokens - decode tokens
+
+    A custom spec is returned with scenario=None, i.e. exactly what a manual
+    length sweep produces, so both spellings share cell names, chart facets
+    and capacity maths.  'all' expands to every named scenario.
+    """
+    out: List[Tuple[Optional[str], int, int]] = []
+    for raw in str(raw or default).split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        m = SPEC_RE.match(tok)
+        if m:
+            pr, dec = int(m.group(1)), int(m.group(2))
+            if pr < 256:
+                _die("--scenario 自定义规格 %r 的 prompt 长度 %d < 256："
+                     "太短的前缀在本引擎上测不出层级差异" % (tok, pr))
+            if dec < 1:
+                _die("--scenario 自定义规格 %r 的 decode 长度必须 >= 1" % tok)
+            out.append((None, pr, dec))
+            continue
+        sid = SCENARIO_ALIASES.get(tok.lower(), SCENARIO_ALIASES.get(tok,
+                                                                    tok))
+        if sid == "all":
+            out.extend((k, v[1], v[2]) for k, v in SCENARIO_TABLE.items())
+            continue
+        if sid not in SCENARIO_TABLE:
+            _die("无法解析 --scenario 的 %r：既不是场景名（可选 %s，或 all），"
+                 "也不是自定义规格（形如 56001-700 = prompt-decode）"
+                 % (tok, ", ".join(SCENARIO_TABLE)))
+        out.append((sid, int(SCENARIO_TABLE[sid][1]),
+                    int(SCENARIO_TABLE[sid][2])))
+    seen, uniq = set(), []
+    for spec in out:
+        if spec not in seen:
+            seen.add(spec)
+            uniq.append(spec)
+    return uniq
+
+
+def _unit_label(args, scen: Optional[str], length: int,
+                decode: int) -> Optional[str]:
+    """Display name of one measured unit: a named scenario, a custom
+    '<prompt>-<decode>' spec passed via --scenario, or None so the caller
+    keeps its own length-based fallback (manual sweeps look unchanged)."""
+    if scen:
+        return args.scenario_labels.get(scen, scen)
+    return (getattr(args, "spec_labels", None) or {}).get((length, decode))
+
+
 def cell_name(scenario: Optional[str], length: int, conc: int,
               decode: int) -> str:
     return "%slen%dxc%dxd%d" % (("%s-" % scenario) if scenario else "",
@@ -1024,8 +1087,8 @@ def _chart_rows(args, cells, order):
         st = cells[cell].get("structural") or []
         cb = cells[cell].get("capacity_blocked") or []
         rc = agg.get("miss") or {}
-        label = (args.scenario_labels.get(scen, scen) if scen
-                 else "%d tok×c%d×d%d" % (length, conc, decode))
+        label = (_unit_label(args, scen, length, decode)
+                 or "%d tok×c%d×d%d" % (length, conc, decode))
         row = {"label": label, "sort": (length, conc, decode),
                "conc": conc, "group": (scen, length, decode),
                "rec": {"ttft": rc.get("ttft_mean_ms"),
@@ -1092,8 +1155,8 @@ def _charts(stamp: str, args, cells, order) -> Dict[str, str]:
     facets: List[Tuple[str, List[dict]]] = []
     for gkey, rs in groups.items():
         sc, length, decode = gkey
-        glabel = (args.scenario_labels.get(sc, sc) if sc
-                  else "len %d tok×d%d" % (length, decode))
+        glabel = (_unit_label(args, sc, length, decode)
+                  or "len %d tok×d%d" % (length, decode))
         facets.append((glabel, sorted(rs, key=lambda r: r["conc"])))
 
     def fcats(rs):
@@ -1343,8 +1406,8 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     def _ghead(gi, gkey, cat):
         scen, length, decode = gkey
         members = sorted(groups[gkey], key=lambda t: t[1])
-        label = (args.scenario_labels.get(scen, scen) if scen
-                 else "len %d tok" % length)
+        label = (_unit_label(args, scen, length, decode)
+                 or "len %d tok" % length)
         A("### %d.%d %s · 上下文 %d tok · 输出 %d tok · 并发 %s"
           % (cat, gi, label, length, decode,
              "/".join(str(c) for _cl, c, _dd in members)))
@@ -1355,9 +1418,16 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
     A("")
     A("- 引擎 `%s` · 配置 `%s`" % (args.endpoint, args.config))
     if scen_mode:
-        A("- 模式：场景模拟 · 场景 %s · 并发扫描 %s · 每组 %d 轮 · 测量层 %s"
-          % ("、".join(args.scenario_labels.get(k, k)
-                       for k in args.scenario_ids),
+        A("- 模式：场景模拟 · %s %s · 并发扫描 %s · 每组 %d 轮 · 测量层 %s"
+          % ("混合工作负载" if (getattr(args, "spec_labels", None)
+                             and args.scenario_ids) else
+             ("场景" if not getattr(args, "spec_labels", None) else
+              "自定义规格"),
+             "、".join(_unit_label(args, sc, l, d) or spec_label(l, d)
+                       for sc, l, d in (getattr(args, "unit_specs", None)
+                                        or [(k, SCENARIO_TABLE[k][1],
+                                             SCENARIO_TABLE[k][2])
+                                            for k in args.scenario_ids])),
              "/".join(str(x) for x in args.concurrency_list),
              args.repeats, "、".join(args.layers)))
     else:
@@ -2112,6 +2182,13 @@ def render_only(json_path: Path) -> int:
     sc = d.get("scenarios") or {}
     args.scenario_ids = list(sc)
     args.scenario_labels = {k: (v or {}).get("label", k) for k, v in sc.items()}
+    args.spec_labels = {(int(v.get("prompt_tokens") or 0),
+                         int(v.get("decode_tokens") or 0)):
+                        (v or {}).get("label") or spec_label(
+                            int(v.get("prompt_tokens") or 0),
+                            int(v.get("decode_tokens") or 0))
+                        for v in (d.get("specs") or {}).values()}
+    args.unit_specs = []
     tt = d.get("tier_threshold") or {}
     args.tier_threshold = tt.get("chunked_prefill_size")
     args.tier_page = tt.get("page_size")
@@ -2167,7 +2244,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--scenario", default=None, metavar="LIST",
                     help="scenario simulation: comma list of coding,agent,"
                          "chat,math,doc,sci (Chinese labels/aliases ok, "
-                         "'all' = every scenario).  Scenarios carry their "
+                         "'all' = every scenario) OR custom specs written "
+                         "<prompt>-<decode> such as 56001-700 -- the two "
+                         "spellings mix freely ('coding,56001-700').  "
+                         "Scenarios carry their "
                          "own context+decode lengths (token-profile slide); "
                          "mutually exclusive with --prompt-tokens/"
                          "--decode-tokens; --concurrency may combine "
@@ -2245,23 +2325,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                          for k, v in SCENARIO_TABLE.items()))
     if scen_given or not manual_given:
         args.mode = "scenario"
-        ids: List[str] = []
-        for raw in (args.scenario or DEFAULT_SCENARIO).split(","):
-            raw = raw.strip()
-            if not raw:
-                continue
-            if raw.lower() == "all":
-                ids = list(SCENARIO_TABLE)
-                break
-            sid = SCENARIO_ALIASES.get(raw.lower(),
-                                       SCENARIO_ALIASES.get(raw, raw))
-            if sid not in SCENARIO_TABLE:
-                _die("unknown scenario %r (valid: %s, or 'all')"
-                     % (raw, ", ".join(SCENARIO_TABLE)))
-            if sid not in ids:
-                ids.append(sid)
-        args.scenario_ids = ids
-        args.scenario_labels = {k: SCENARIO_TABLE[k][0] for k in ids}
+        units = parse_unit_tokens(args.scenario, DEFAULT_SCENARIO)
+        args.unit_specs = units
+        args.scenario_ids = [u[0] for u in units if u[0]]
+        args.scenario_labels = {k: SCENARIO_TABLE[k][0]
+                                for k in args.scenario_ids}
+        # only --scenario dash specs get the "自定义" name: flag-driven
+        # manual sweeps keep their existing length-based labels verbatim
+        args.spec_labels = {(l, d): spec_label(l, d)
+                            for sc, l, d in units if sc is None}
         args.concurrency_list = (
             parse_int_list("concurrency", args.concurrency)
             if args.concurrency is not None else DEFAULT_CONCURRENCY)
@@ -2269,6 +2341,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.mode = "manual"
         args.scenario_ids = []
         args.scenario_labels = {}
+        args.spec_labels = {}
+        args.unit_specs = []
         args.prompt_list = (
             parse_int_list("prompt-tokens", args.prompt_tokens)
             if args.prompt_tokens is not None else [51201])
@@ -2279,9 +2353,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             parse_int_list("concurrency", args.concurrency)
             if args.concurrency is not None else DEFAULT_CONCURRENCY)
     if args.mode == "scenario":
-        args.cell_specs = [
-            (sc, SCENARIO_TABLE[sc][1], c, SCENARIO_TABLE[sc][2])
-            for sc in args.scenario_ids for c in args.concurrency_list]
+        args.cell_specs = [(sc, l, c, d) for sc, l, d in args.unit_specs
+                           for c in args.concurrency_list]
     else:
         args.cell_specs = [(None, l, c, d) for l in args.prompt_list
                            for c in args.concurrency_list
@@ -2468,6 +2541,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                           "prompt_tokens": SCENARIO_TABLE[k][1],
                           "decode_tokens": SCENARIO_TABLE[k][2]}
                       for k in args.scenario_ids},
+        "specs": {"%d-%d" % (l, d): {"label": spec_label(l, d),
+                                     "prompt_tokens": l, "decode_tokens": d}
+                  for (l, d) in sorted(
+                      getattr(args, "spec_labels", {}) or {})},
         "tier_threshold": {"chunked_prefill_size": args.tier_threshold,
                            "page_size": args.tier_page},
         "prompt_tokens": args.prompt_list,

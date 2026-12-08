@@ -102,6 +102,16 @@ token，decode = 平均输出 token。
 
 规则：
 
+- **`--scenario` 的两种写法可混用**：预定义场景名（`coding` / `agent` /
+  `chat` / `math` / `doc` / `sci`，接受中文名与别名、`all`）**以及自定义规格
+  `<prompt>-<decode>`**，例如 `--scenario coding,56001-700` 跑「编程场景 + 一
+  个 56001 token 前缀 / 700 token 输出的自定义负载」。横杠前是 prompt 长度、
+  横杠后是 decode 长度（prompt 须 ≥256）。自定义规格与场景共用同一套轮次协议
+  与报表分面，其负载名为 `自定义 56001×700 tok`；它产生的格名与手动模式
+  （`--prompt-tokens 56001 --decode-tokens 700`）**完全一致**（`len56001xc1
+  xd700`），所以两种写法可互相替代、也可与场景混排。解析实现在
+  `cache_benefit.parse_unit_tokens`，`capacity_sweep` 直接复用它，两个脚本
+  接受的写法严格相同。
 - **场景与长度参数互斥**：`--scenario` 与 `--prompt-tokens` / `--decode-tokens`
   同时出现直接报错（场景自带上下文与 decode 长度）；`--concurrency` **可以**
   与场景组合（缺省并发扫描 **1/2/4/8**，`--concurrency` 可覆盖）。
@@ -210,6 +220,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 | 什么都不给 | 场景 | `coding` × 并发 1/2/4/8/16/32/64 |
 | `--scenario coding,agent` | 场景 | 两个工作负载，各自长度、各自 K |
 | `--scenario all` | 场景 | 六场景（math/chat 见下方结构性提示） |
+| `--scenario coding,56001-700` | 场景 | 命名场景 + 自定义负载（`prompt-decode`），与 #1 同语法 |
 | `--concurrency 4` | 手动 | 退回默认长度 51201×8（与 #1 同规则） |
 | `--prompt-tokens 20000,56000 --decode-tokens 700` | 手动 | 长度 × 并发扫描，K 按各长度分别折算 |
 | `--scenario … --prompt-tokens …` | — | **互斥报错**：场景自带上下文与 decode 长度 |

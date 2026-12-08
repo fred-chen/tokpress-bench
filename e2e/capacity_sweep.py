@@ -403,7 +403,7 @@ def workload_id(scenario: Optional[str], prompt: int, decode: int) -> str:
 def workload_label(scenario: Optional[str], prompt: int, decode: int) -> str:
     if scenario and scenario in cb.SCENARIO_TABLE:
         return cb.SCENARIO_TABLE[scenario][0]
-    return "手动 len%d×dec%d" % (prompt, decode)
+    return "自定义 %d×%d tok" % (prompt, decode)
 
 
 def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
@@ -1181,26 +1181,20 @@ def render_only(json_path: Path) -> int:
 
 
 # --------------------------------------------------------------------- main --
-def _scenario_ids(raw: Optional[str]) -> List[str]:
-    """Resolve --scenario (Chinese aliases and 'all' accepted)."""
-    out: List[str] = []
-    for tok in [t.strip() for t in str(raw or DEFAULT_SCENARIO).split(",")
-                if t.strip()]:
-        low = tok.lower()
-        sid = cb.SCENARIO_ALIASES.get(low, cb.SCENARIO_ALIASES.get(tok, low))
-        if sid == "all":
-            out.extend(cb.SCENARIO_TABLE)
-            continue
-        if sid not in cb.SCENARIO_TABLE:
-            _die("unknown scenario %r (choose from: %s)"
-                 % (tok, ", ".join(cb.SCENARIO_TABLE)))
-        out.append(sid)
-    seen, uniq = set(), []
-    for sid in out:
-        if sid not in seen:
-            seen.add(sid)
-            uniq.append(sid)
-    return uniq
+def _parse_unit_tokens(raw: str) -> List[Tuple[Optional[str], int, int]]:
+    """--scenario accepts two forms, mixable in one comma list:
+
+        coding, agent            predefined scenarios (own lengths)
+        56001-700                a custom workload: 56001 prompt tokens,
+                                 700 decode tokens (dash-separated)
+
+    Parsing lives in cache_benefit.parse_unit_tokens so both e2e scripts
+    accept exactly the same spelling; custom specs come back scenario-less,
+    i.e. identical to what --prompt-tokens/--decode-tokens produce, so both
+    share cell names, chart facets and the capacity maths (K = capacity ÷
+    (prompt + decode)).
+    """
+    return cb.parse_unit_tokens(raw, DEFAULT_SCENARIO)
 
 
 def resolve_coverage(args) -> None:
@@ -1224,21 +1218,19 @@ def resolve_coverage(args) -> None:
              "上下文长度与 decode 长度（%s）。--concurrency 可与场景组合。"
              % "，".join("%s=%s/%s" % (k, v[1], v[2])
                          for k, v in cb.SCENARIO_TABLE.items()))
-    conc_list = (cb.parse_int_list("--concurrency", args.concurrency)
+    conc_list = (cb.parse_int_list("concurrency", args.concurrency)
                  if args.concurrency is not None
                  else list(DEFAULT_CONCURRENCY))
     conc_list = sorted({max(1, int(c)) for c in conc_list})
     specs: List[Tuple[Optional[str], int, int]] = []
     if scen_given or not manual_given:
         args.mode = "scenario"
-        for sid in _scenario_ids(args.scenario):
-            specs.append((sid, int(cb.SCENARIO_TABLE[sid][1]),
-                          int(cb.SCENARIO_TABLE[sid][2])))
+        specs.extend(_parse_unit_tokens(args.scenario))
     else:
         args.mode = "manual"
-        prompts = (cb.parse_int_list("--prompt-tokens", args.prompt_tokens)
+        prompts = (cb.parse_int_list("prompt-tokens", args.prompt_tokens)
                    if args.prompt_tokens is not None else [51201])
-        decodes = (cb.parse_int_list("--decode-tokens", args.decode_tokens)
+        decodes = (cb.parse_int_list("decode-tokens", args.decode_tokens)
                    if args.decode_tokens is not None else [8])
         prompts = [max(1, int(x)) for x in prompts]
         decodes = [max(1, int(x)) for x in decodes]
@@ -1308,7 +1300,10 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         tok = args.caps.get("%s_tokens" % tier)
         log("#   %-8s %s tokens" % (tier, "unbounded (backend does not report)"
                                     if tok is None else _thousands(tok)))
+    custom = [w for w in args.workloads.values() if not w["scenario"]]
     log("# coverage   : %s" % (
+        ("scenario（场景表长度 + %d 条自定义 <prompt>-<decode> 规格）"
+         % len(custom)) if (args.mode == "scenario" and custom) else
         "scenario（长度取自场景表）" if args.mode == "scenario" else
         "manual（%s；长度 %s）" % (
             "显式给出长度" if (args.prompt_tokens or args.decode_tokens)
@@ -1356,9 +1351,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--dataset", default=None)
     ap.add_argument("--api-key", dest="api_key", default=None)
     ap.add_argument("--scenario", default=None, metavar="LIST",
-                    help="comma list of coding,agent,chat,math,doc,sci or "
-                         "'all' (default %s); each carries its own context + "
-                         "decode length.  Mutually exclusive with "
+                    help="comma list of coding,agent,chat,math,doc,sci, "
+                         "'all', or custom specs written <prompt>-<decode> "
+                         "such as 56001-700 (default %s); named scenarios "
+                         "carry their own lengths, custom specs carry the "
+                         "lengths you give.  Mutually exclusive with "
                          "--prompt-tokens / --decode-tokens (same rule as "
                          "cache_benefit.py); giving either length flag "
                          "switches to manual mode, where a length not given "
