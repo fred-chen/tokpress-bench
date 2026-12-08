@@ -88,13 +88,14 @@ DEFAULT_SCENARIO = "coding"
 # addressable for as long as the backend keeps it, so l3 is capped only by
 # --warm-cap / the concurrency itself.
 PROFILES: Dict[str, Dict[str, Any]] = {
-    "hbm": {"label": "仅 HBM", "tiers": ("device",),
+    "device": {"label": "仅 HBM", "tiers": ("device",),
             "budget": ("device",), "color": "#c9543f"},
-    "l2": {"label": "HBM + L2", "tiers": ("device", "host"),
-           "budget": ("device", "host"), "color": "#2f6feb"},
-    "l3": {"label": "HBM + L2 + L3", "tiers": ("device", "host", "storage"),
-           "budget": ("device", "host", "storage"), "color": "#2da44e"},
-    # --no-tiers: no capacity emulation at all, one curve for whatever the
+    "host": {"label": "HBM + L2(host)", "tiers": ("device", "host"),
+             "budget": ("device", "host"), "color": "#2f6feb"},
+    "storage": {"label": "HBM + L2 + L3(storage)",
+                "tiers": ("device", "host", "storage"),
+                "budget": ("device", "host", "storage"), "color": "#2da44e"},
+    # default mode (no --tiers): no capacity emulation at all, one curve
     # engine is currently configured as.  Every tier counts as a hit, so the
     # run makes no claim about WHICH level served it -- it only reports what
     # the engine said, which is exactly what a manual A/B of engine settings
@@ -103,7 +104,15 @@ PROFILES: Dict[str, Dict[str, Any]] = {
              "tiers": ("device", "host", "storage"),
              "budget": ("device", "host", "storage"), "color": "#8250df"},
 }
-PROFILE_ORDER = ("hbm", "l2", "l3")
+DEFAULT_SAFETY = 0.9
+DEFAULT_WARM_CHUNK = 8
+# the ladder, named after the engine's own tiers (device = HBM only,
+# host = +L2, storage = +L3): --tiers device,host,storage
+PROFILE_ORDER = ("device", "host", "storage")
+# older payloads and hand-written command lines used hbm / l2 / l3
+PROFILE_ALIASES = {"device": "device", "dev": "device", "hbm": "device",
+                   "host": "host", "l2": "host",
+                   "storage": "storage", "l3": "storage"}
 IDEAL_LABEL = "理想（全命中）"
 IDEAL_COLOR = "#9aa4b2"
 
@@ -544,15 +553,19 @@ def parse_cell(cell: str) -> Tuple[Optional[str], str, int, int, int]:
     Manual (no scenario) cells start with the profile:
     'hbm-len51201xc8xd8' -> (None, hbm, 51201, 8, 8)."""
     m = re.fullmatch(r"(?:([a-z]+)-)?(%s)-len(\d+)xc(\d+)xd(\d+)"
-                     % "|".join(PROFILES), cell)
+                     % "|".join(list(PROFILES) + sorted(
+                         set(PROFILE_ALIASES) - set(PROFILES))), cell)
     if not m:
         # Never guess: an earlier version fell back to ("hbm", 0, 0, 0), which
-        # turned every unknown profile (e.g. the --no-tiers "live" cells) into
+        # turned every unknown profile (e.g. the flat-mode "live" cells) into
         # a silent hbm cell with concurrency 0.
         raise ValueError("无法解析格名 %r：应为 [场景-]<profile>-len<p>xc<c>"
                          "xd<d>，profile ∈ %s" % (cell, "/".join(PROFILES)))
     scen, profile, length, conc, decode = m.groups()
-    return scen, profile, int(length), int(conc), int(decode)
+    # old cells were named coding-l2-len..; report them under the current
+    # vocabulary so one renderer handles both generations
+    return (scen, PROFILE_ALIASES.get(profile, profile),
+            int(length), int(conc), int(decode))
 
 
 def workload_id(scenario: Optional[str], prompt: int, decode: int) -> str:
@@ -743,7 +756,9 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         "%s（前缀 %d + decode %d ⇒ 每请求 KV %d tok）"
         % (w["label"], w["prompt"], w["decode"], w["prompt"] + w["decode"])
         for w in args.workloads.values())
-    A(lines, "# 容量阶梯：缓存层级组合 × 并发 —— 每请求指标怎么塌")
+    flat_mode = bool(getattr(args, "flat", False))
+    A(lines, "# %s" % ("直跑曲线：场景 × 并发（未分层）" if flat_mode else
+                       "容量阶梯：缓存层级组合 × 并发 —— 每请求指标怎么塌"))
     A(lines, "")
     A(lines, "- 目标：同一份工作集（每请求一个**不同**前缀）在并发 "
       "%s 下，%s（共 %d 种部署）各能撑住多少并发；越界之后每请求平均 "
@@ -760,7 +775,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     A(lines, "")
 
     # ---- 0. verdict + capacity derivation --------------------------------
-    A(lines, "## 0. 速览：每一档能撑住多少并发")
+    A(lines, "## 0. 速览：%s" % ("实测汇总（未分层）" if flat_mode else
+                                "每一档能撑住多少并发"))
     A(lines, "")
     head = "| 工作负载 | 部署 | 预热上限 K | 可全服务的并发 | 最大命中/请求 |" \
         " 最大并发格 TTFT | 端到端 |" if multi else \
@@ -834,10 +850,13 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
             if tok is not None:
                 cum += float(tok)
                 ttxt = _thousands(cum)
-                ks = [str(max(0, int(math.floor(args.safety * cum
-                                               / (w["prompt"]
-                                                  + w["decode"])))))
-                      for w in wlist2]
+                ks = []
+                for w in wlist2:
+                    pr = int(w["prompt"]) + int(w["decode"])
+                    # a payload without lengths (older or hand-trimmed JSON)
+                    # must still render: no claim instead of a crash
+                    ks.append("—" if pr <= 0 else str(max(
+                        0, int(math.floor(args.safety * cum / pr)))))
             else:
                 ttxt = ("%s（累计）" % _thousands(cum)) \
                     if label.startswith("+") else "—"
@@ -944,7 +963,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
          "场景自带上下文与 decode 长度。" if args.mode == "scenario"
          else "每个长度组合是独立的工作负载，各自一份 K 与一组曲线。"))
     if getattr(args, "flat", False):
-        A(lines, "- **直跑模式（`--no-tiers`）**：不折算 K、不预热。每格 = "
+        A(lines, "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、不预热。"
           "`drop_cache --include-storage` → grace → 一次并发 C 的波（C 个绝不"
           "相同的前缀）。链式条件 `K ≥ M` 在 K=0 时只有 M=0 成立 ⇒ **每格自带"
           "一次冷重置**，这是语义要求而非浪费：任何残留副本都会污染下一个并发"
@@ -1362,7 +1381,7 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
 
     Each input becomes one series (named by --run-label, else its stamp) and
     the report keeps the axes the runs actually share: workload facet, plus a
-    deployment facet only when some input is tiered.  --no-tiers runs have a
+    deployment facet only when some input is tiered.  Flat runs have a
     single `live` deployment, which is the normal case for "I changed the
     engine settings and reran the same scenario x concurrency grid".
     """
@@ -1375,6 +1394,7 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
             doc = json.loads(pt.read_text(encoding="utf-8"))
         except Exception as exc:                     # noqa: BLE001
             _die("运行文件读不了：%s（%s）" % (pt, exc))
+        normalise_doc_profiles(doc)
         if doc.get("kind") == "compare":
             _die("%s 已经是对比报表，不能再作为输入" % pt.name)
         if not doc.get("cells"):
@@ -1403,7 +1423,7 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
             "%s=%s" % (r["name"], r["doc"].get("version")) for r in runs))
     if any(r["doc"].get("flat") for r in runs) and \
             any(not r["doc"].get("flat") for r in runs):
-        warnings.append("混了直跑（--no-tiers）与分层运行：直跑没有层级归因，"
+        warnings.append("混了直跑（默认）与分层（--tiers）运行：直跑没有层级归因，"
                         "两边曲线并列展示但不作层级结论")
     if any(int((c or {}).get("false_hits") and 1 or 0)
            for r in runs for c in (r["doc"].get("cells") or {}).values()):
@@ -1555,7 +1575,7 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
     A(lines, "")
     A(lines, "- 本报告只读已有的运行 JSON，不发引擎请求；每个系列内部的口径"
           "（链式复用或直跑、探针、自愈重跑）见各自原报表 §5。")
-    A(lines, "- 直跑（`--no-tiers`）系列没有层级归因：它的「命中」只说明冷"
+    A(lines, "- 直跑系列（未加 `--tiers`）没有层级归因：它的「命中」只说明冷"
           "重置后是否还有副本，不代表某一层。")
     A(lines, "- 同一并发档在不同系列间未测得的格子标 `—`，不当 0 处理。")
     A(lines, "- 每格仍是单次测量：跨运行的差值小于单系列内重复波的散布"
@@ -1740,7 +1760,9 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     a.caps = doc.get("capacities") or {}
     a.capacity_source = doc.get("capacity_source") or "saved run"
     a.concurrency = doc.get("concurrency") or DEFAULT_CONCURRENCY
-    a.profiles = doc.get("profiles") or list(PROFILE_ORDER)
+    a.profiles = [PROFILE_ALIASES.get(p, p)
+                  for p in (doc.get("profiles") or list(PROFILE_ORDER))]
+    a.flat = bool(doc.get("flat")) or a.profiles == ["live"]
     wls = doc.get("workloads")
     if not wls:                                   # legacy scenario-only JSON
         wls = {}
@@ -1797,6 +1819,19 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     return a
 
 
+def normalise_doc_profiles(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """Rewrite the retired profile spellings (hbm / l2 / l3 / dev) in a loaded
+    payload to the current keys, so one renderer serves both generations.
+    Cell NAMES keep their old text (they are evidence labels); only the
+    profile field used for lookups is mapped."""
+    for c in (doc.get("cells") or {}).values():
+        c["profile"] = PROFILE_ALIASES.get(c.get("profile"),
+                                          c.get("profile"))
+    if doc.get("profiles"):
+        doc["profiles"] = [PROFILE_ALIASES.get(p, p) for p in doc["profiles"]]
+    return doc
+
+
 def render_only(json_path: Path) -> int:
     if not json_path.is_file():
         _die("render-only: file not found: %s" % json_path)
@@ -1805,6 +1840,7 @@ def render_only(json_path: Path) -> int:
             "kvpress.e2e.capacity-sweep/"):
         _die("render-only: %s is not a capacity-sweep JSON" % json_path)
     stamp = doc.get("stamp") or json_path.stem.replace("e2e-capacity-", "")
+    normalise_doc_profiles(doc)
     args = _args_from_doc(doc)
     cells = list((doc.get("cells") or {}).values())
     if not cells:
@@ -1913,9 +1949,10 @@ def _parse_capacity(raw: Optional[str]) -> Optional[Dict[str, int]]:
         if "=" not in part:
             _die("--capacity expects profile=N pairs, got %r" % part)
         key, val = part.split("=", 1)
-        key = key.strip()
-        if key not in PROFILES:
-            _die("--capacity: unknown profile %r" % key)
+        key = PROFILE_ALIASES.get(key.strip().lower())
+        if not key:
+            _die("--capacity: 未知层级 %r（可选：%s）"
+                 % (part, ",".join(PROFILE_ORDER)))
         try:
             out[key] = int(val)
         except ValueError:
@@ -1991,11 +2028,15 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         pr = wl["prompt"] + wl["decode"]
         ks = []
         for profile in args.profiles:
-            k = _profile_k(args, profile, top_c, pr)
+            k = None if pr <= 0 else _profile_k(args, profile, top_c, pr)
             ks.append("%s K=%s" % (PROFILES[profile]["label"],
                                    "unbounded" if k is None else k))
         log("#   %-22s prompt %-6d decode %-5d KV %-6d | %s"
             % (wl["label"], wl["prompt"], wl["decode"], pr, " · ".join(ks)))
+    log("# 形态：%s" % (
+        "直跑（默认）：不折算 K、不预热，一条「当前部署」曲线；分层实验请加 "
+        "--tiers device,host,storage" if args.flat else
+        "分层 --tiers %s" % ",".join(args.profiles)))
     log("# 执行策略：链式复用（并发升序、同并发按 warm 升序；warm ≥ 链内"
         "已触碰行上限则继承状态并只增量预热，否则另起一链冷重置）")
     for ch in chains:
@@ -2071,14 +2112,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--concurrency", default=None, metavar="LIST",
                     help="comma list of concurrent requests (default %s)"
                          % ",".join(str(c) for c in DEFAULT_CONCURRENCY))
-    ap.add_argument("--profiles", default=",".join(PROFILE_ORDER),
-                    help="comma subset of hbm,l2,l3 (default all three)")
-    ap.add_argument("--capacity", default=None, metavar="hbm=N,l2=N,l3=N",
+    ap.add_argument("--tiers", default=None,
+                    metavar="device,host,storage",
+                    help="opt into the capacity-ladder experiment with these "
+                         "cumulative deployments (device = HBM only, host = "
+                         "+L2, storage = +L2+L3; the old hbm/dev/l2/l3 spellings "
+                         "are accepted).  WITHOUT this flag the sweep runs flat: "
+                         "scenario x concurrency only, no capacity maths and "
+                         "no warm phase, one curve for the engine as it "
+                         "stands -- the shape you want when comparing engine "
+                         "settings across runs (see --compare)")
+    ap.add_argument("--profiles", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--capacity", default=None,
+                    metavar="device=N,host=N,storage=N",
                     help="override the warm-prefix budget per profile "
                          "(default: derived from engine capacity)")
-    ap.add_argument("--safety", type=float, default=0.9,
+    ap.add_argument("--safety", type=float, default=DEFAULT_SAFETY,
                     help="capacity derating factor (default 0.9)")
-    ap.add_argument("--warm-chunk", type=int, default=8,
+    ap.add_argument("--warm-chunk", type=int, default=DEFAULT_WARM_CHUNK,
                     help="warm at most N prefixes per kvpress run (default 8)")
     ap.add_argument("--warm-cap", type=int, default=None,
                     help="hard cap on warmed prefixes (bounds runtime for the "
@@ -2108,22 +2159,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                          % cb.REPORT_SERVER_PORT)
     ap.add_argument("--dry-plan", action="store_true",
                     help="print the plan and stop; no engine traffic")
-    ap.add_argument("--no-tiers", action="store_true",
-                    help="ignore the deployment topology: no capacity maths "
-                         "and no warm phase, every cell is a cold reset plus "
-                         "one wave of C distinct prefixes, reporting only "
-                         "scenario x concurrency TTFT / decode speed / wall "
-                         "time / hit count.  Run the same grid before and "
-                         "after changing engine settings (hicache on/off, "
-                         "hicache-size, L3 off), then merge with --compare")
     ap.add_argument("--run-label", default=None, metavar="NAME",
                     help="name this run (e.g. hicache-on / l3-off); used as "
                          "its series name in --compare reports (default: the "
                          "timestamp)")
     ap.add_argument("--compare", type=Path, nargs="+", default=None,
                     metavar="JSON",
-                    help="merge several saved runs (including --no-tiers "
-                         "ones) into one comparison report in the report "
+                    help="merge several saved runs (flat or --tiers) into "
+                         "one comparison report in the report "
                          "centre; read-only, sends no engine traffic, and "
                          "cannot be combined with running a sweep")
     ap.add_argument("--baseline", default=None, metavar="NAME",
@@ -2139,9 +2182,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Merging is a pure file operation: no config, no endpoint, no engine
     # traffic, so it works while a sweep is occupying the engine.
     if args.compare:
-        if args.no_tiers or args.profiles != ",".join(PROFILE_ORDER):
-            _die("--compare 只读文件，不接受 --no-tiers / --profiles"
-                 "（形态由各输入 JSON 自己记录）")
+        if args.tiers:
+            _die("--compare 只读文件，不接受 --tiers（形态由各输入 JSON 自己"
+                 "记录）")
         return compare_runs(args.compare, args.baseline, args.run_label)
 
     # config / endpoint / dataset
@@ -2157,20 +2200,37 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.endpoint:
         _die("--endpoint (or --config with [target].endpoint) is required")
 
-    args.profiles = [p.strip() for p in str(args.profiles).split(",")
-                     if p.strip()]
-    args.flat = bool(args.no_tiers)
-    if args.flat:
-        if args.profiles != list(PROFILE_ORDER):
-            _die("--no-tiers 与 --profiles 冲突：直跑模式不模拟层级组合，"
-                 "部署轴收成「%s」" % PROFILES["live"]["label"])
-        if args.capacity:
-            _die("--no-tiers 与 --capacity 冲突：直跑模式不按容量折算 K")
+    if args.profiles:
+        _die("--profiles 已并入 --tiers：用 --tiers %s（分层）或不加任何"
+             "分层参数（默认直跑）" % ",".join(PROFILE_ORDER))
+    if args.tiers:
+        args.profiles = []
+        for tok in str(args.tiers).split(","):
+            tok = tok.strip().lower()
+            if not tok:
+                continue
+            key = PROFILE_ALIASES.get(tok)
+            if not key:
+                _die("未知的 --tiers 值 %r（可选：%s）"
+                     % (tok, ",".join(PROFILE_ORDER)))
+            if key not in args.profiles:
+                args.profiles.append(key)
+        if not args.profiles:
+            _die("--tiers 是空值（可选：%s）" % ",".join(PROFILE_ORDER))
+        # always run the ladder in budget order, whatever the flag said
+        args.profiles = [x for x in PROFILE_ORDER if x in args.profiles]
+        args.flat = False
+    else:
         args.profiles = ["live"]
-    for p in args.profiles:
-        if p not in PROFILES:
-            _die("unknown profile %r (choose from hbm,l2,l3；或用 "
-                 "--no-tiers 直跑)" % p)
+        args.flat = True
+    if args.flat:
+        if args.capacity:
+            _die("--capacity 只在 --tiers 分层模式有意义：直跑不按容量折算 K")
+        if args.warm_cap is not None:
+            _die("--warm-cap 只在 --tiers 分层模式有意义：直跑不预热任何前缀")
+        if args.safety != DEFAULT_SAFETY or args.warm_chunk != DEFAULT_WARM_CHUNK:
+            log("NOTE: 直跑模式不折算容量也不预热，--safety / --warm-chunk "
+                "不会起作用")
     args.capacity = _parse_capacity(args.capacity)
     resolve_coverage(args)          # scenarios vs manual lengths (see above)
 
@@ -2213,8 +2273,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.caps.get("device_tokens") is None and args.capacity is None:
             log("# WARNING: no cached detect found -- capacities unknown; "
                 "warm counts below assume every profile can hold all "
-                "concurrency.  Pass --capacity hbm=N,l2=N,l3=N (or run a "
-                "real sweep once) for exact numbers.")
+                "concurrency.  Pass --capacity device=N,host=N,storage=N (or "
+                "run a real sweep once) for exact numbers.")
         _print_dry_plan(args, cells, steps, chains)
         return 0
 

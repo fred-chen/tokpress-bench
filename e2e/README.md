@@ -152,11 +152,13 @@ token，decode = 平均输出 token。
   sci 的 5,000 token × 8 并发 × 7 轮是小时级 cell；做全遍历前先用
   `--dry-plan` 看步数、按场景子集拆分。
 
-## #2 `capacity_sweep.py` — 容量阶梯（层级组合 × 并发，每请求指标怎么塌）
+## #2 `capacity_sweep.py` — 场景 × 并发曲线（默认直跑；`--tiers` 做层级阶梯）
 
 回答的问题：HBM 容量有限。并发请求各带**不同**前缀时，工作集一旦超过
 HBM 能装的前缀数，超出的请求在真实部署里三层都没有副本、只能整段重算；
-每请求平均 TTFT 陡升、端到端变长、decode 被队列拖慢。加上 host（L2）能
+**默认跑的是直跑曲线**（场景 × 并发，不假设任何层级配置）；要测这条容量阶梯，
+显式加 `--tiers device,host,storage`。每请求平均 TTFT 陡升、端到端变长、
+decode 被队列拖慢。加上 host（L2）能
 多撑几档，再加 storage（L3）更好。本脚本把「能撑多少并发」测出来，并把
 TTFT / decode 速度 / 端到端时间三条曲线画成随并发变化的趋势图。
 
@@ -165,13 +167,16 @@ TTFT / decode 速度 / 端到端时间三条曲线画成随并发变化的趋势
 
 | 档 | K | 可命中层 |
 |---|---|---|
-| `hbm` 仅 HBM | HBM 容量 ÷ 每请求 KV | device |
-| `l2` HBM+L2 | (HBM + host 池) ÷ 每请求 KV | device / host |
-| `l3` HBM+L2+L3 | 不限（storage 不上报总量；可用 `--warm-cap` 封顶） | device / host / storage |
+| `device` 仅 HBM | HBM 容量 ÷ 每请求 KV | device |
+| `host` HBM+L2 | (HBM + host 池) ÷ 每请求 KV | device / host |
+| `storage` HBM+L2+L3 | 不限（storage 不上报总量；可用 `--warm-cap` 封顶） | device / host / storage |
+
+三档是**累计包含**关系（`host` 含 `device`，`storage` 含前两者），与引擎自己的
+层名一致；旧写法 `hbm` / `l2` / `l3` / `dev` 仍接受，旧报表读取时自动归一化。
 
 容量来自一次只读 `kvpress detect`：`server_info.max_total_num_tokens`
 （HBM）、`/metrics sglang:hicache_host_total_tokens`（L2）；按 `--safety`
-（默认 0.9）折算后除以每请求 KV（前缀 + decode）。`--capacity hbm=N,l2=N,l3=N`
+（默认 0.9）折算后除以每请求 KV（前缀 + decode）。`--capacity device=N,host=N,storage=N`
 可覆盖（例如换引擎/换前缀长度时手算）。
 
 每格要求：并发 C 的测量轮（`--num-requests C` 一次提交，全部同时在飞）请求
@@ -208,7 +213,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
    即证明 purge 被异步竞态打败（在飞备份落在 remove_all 之后）：等 30s 让
    在飞备份落地 → 再 purge → 再等 grace → **整格重跑**（上限 2 次）；仍
    污染则该格带 `false_hits` 证据进报告并标 ⚠。另有越界门禁：命中比该档
-   更深的层（hbm 档报 host）标 ⚠。两类异常 `--strict` 都退出 3。
+   更深的层（`device` 档报 host）标 ⚠。两类异常 `--strict` 都退出 3。
 
 **归属证据依赖 `capture_raw`**：逐请求 tier 从原始响应 extras 里解析
 `sglext.cached_tokens_details`。脚本刻意**不**覆盖 `capture_raw`（实验 TOML
@@ -239,8 +244,9 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 ./e2e/capacity_sweep.py --config ... --dry-plan                        # 只打印计划（离线、无引擎流量）
 ./e2e/capacity_sweep.py --config ... --concurrency 1,2,4,8,16,32,64    # 显式并发梯
 ./e2e/capacity_sweep.py --config ... --prompt-tokens 20000,56000 --decode-tokens 700  # 手动长度扫描
-./e2e/capacity_sweep.py --config ... --profiles hbm,l2                 # 只跑两档
-./e2e/capacity_sweep.py --config ... --capacity hbm=10,l2=31           # 手算 K
+./e2e/capacity_sweep.py --config ... --tiers device,host               # 只跑两档
+./e2e/capacity_sweep.py --config ... --tiers device,host,storage \
+    --capacity device=10,host=31                                      # 手算 K
 ./e2e/capacity_sweep.py --config ... --warm-cap 32                     # 给 L3 档封顶，省时间
 ./e2e/capacity_sweep.py --render-only runs/e2e-capacity-<stamp>.json   # 离线重渲染
 ```
@@ -314,9 +320,10 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 **A/B 实测（同参数 `16385-1`）**：逐格 32m28s vs 链式 **4m20s（7.5×）**，
 21 格全测完、0 假命中、0 次自愈重跑。逐格 TTFT 差：20 格在 ±10% 内（逐格协议
 自己三份重复之间的散布是 ±3~24%，所以这不算方法误差）；两格有实质差异且**都
-偏保守**——hbm@64 因 K=36 恰好吃满 device 预算、链内波次重排了最近使用顺序，
+偏保守**——`device`@64 因 K=36 恰好吃满 HBM 预算、链内波次重排了最近使用顺序，
 `device×36 → device×33 + host×2 + mixed×1`（命中少 3 行，⚠ 已标出）；
-l3@64 反而是链式更正确（逐格那次有 1 行离群 miss，链式 64/64 与 l2@64 一致）。
+`storage`@64 反而是链式更正确（逐格那次有 1 行离群 miss，链式 64/64 与
+`host`@64 一致）。
 
 | 网格 | 冷重置 | 冷 prefill 行 | 预计 | 提速 |
 |---|---|---|---|---|
@@ -328,25 +335,28 @@ l3@64 反而是链式更正确（逐格那次有 1 行离群 miss，链式 64/64
 32:28 相差 0.3%，模型是标定的。）旧运行 JSON 没有 `chains`/`cost` 字段时，
 §5 会照实写「逐格冷重置」并声明无复用账，不会冒领链式的功劳。
 
-### 忽略部署形态直跑（`--no-tiers`）
+### 两种形态：默认直跑，`--tiers` 才做分层
 
-用来回答「**换了引擎参数，同一场景×并发曲线怎么变**」：不折算 K、**不预热任何
-前缀**，每格 = `drop_cache --include-storage` → grace → 一次并发 C 的波（C 个
-绝不相同的前缀）。部署轴收成一条「当前部署（未分层）」曲线；tier 归属照实记录，
+**默认就是直跑**（没有任何开关）：不折算 K、**不预热任何前缀**，每格 =
+`drop_cache --include-storage` → grace → 一次并发 C 的波（C 个绝不相同的前缀）。
+部署轴收成一条「当前部署（未分层）」曲线；tier 归属照实记录，
 但只当「冷重置是否彻底」的证据，**不作层级结论**——§0 的 K 列写成
 `—（不分层，不预热）`，容量表降级为「引擎现状（仅作记录）」，§5 也不会自称链式
 复用（直跑下 K=0，链式条件 `K ≥ M` 只在链头成立 ⇒ **每格各自冷重置**，这是语义
-要求：任何残留副本都会污染下一个并发档）。与 `--profiles` / `--capacity` 互斥，
-撞了直接报错。
+要求：任何残留副本都会污染下一个并发档）。`--capacity` / `--warm-cap` 只在
+`--tiers` 下有意义，直跑时给了就报错；`--safety` / `--warm-chunk` 给了只提示
+不生效。**分层实验必须显式** `--tiers device,host,storage`（累计包含：host 含
+device，storage 含前两者；旧的 `hbm/l2/l3` 与 `dev` 写法仍接受，读取旧报表时
+自动归一化）。原 `--profiles` 已并入 `--tiers`。
 
 ### 多次运行合并成一张报表（`--compare`）
 
 ```bash
 # 1) 现状下跑一条直跑曲线
-./e2e/capacity_sweep.py --endpoint http://ai4090:30000 --no-tiers \
+./e2e/capacity_sweep.py --endpoint http://ai4090:30000 \
     --scenario coding --run-label before
 # 2) 改引擎参数（开/关 hicache、换 hicache-size、关 L3…），再跑同一条网格
-./e2e/capacity_sweep.py --endpoint http://ai4090:30000 --no-tiers \
+./e2e/capacity_sweep.py --endpoint http://ai4090:30000 \
     --scenario coding --run-label after
 # 3) 合并成一张对比报表（只读 JSON，不发引擎请求，可与实跑并行）
 ./e2e/capacity_sweep.py --compare runs/e2e-capacity-<T1>.json \

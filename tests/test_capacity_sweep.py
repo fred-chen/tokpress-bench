@@ -27,18 +27,18 @@ PER_REQ = 56700
 
 # --------------------------------------------------------------- capacity --
 def test_warm_target_derates_and_floors():
-    assert cs.warm_target("hbm", 64, CAPS, PER_REQ, 0.9) == 10
+    assert cs.warm_target("device", 64, CAPS, PER_REQ, 0.9) == 10
     # device+host is one cumulative budget: 1.97M tok * .9 / 56700 = 31.3
-    assert cs.warm_target("l2", 64, CAPS, PER_REQ, 0.9) == 31
+    assert cs.warm_target("host", 64, CAPS, PER_REQ, 0.9) == 31
     # L3 reports no total => unbounded
-    assert cs.warm_target("l3", 64, CAPS, PER_REQ, 0.9) is None
+    assert cs.warm_target("storage", 64, CAPS, PER_REQ, 0.9) is None
     # a smaller safety factor shrinks the budget proportionally
-    assert cs.warm_target("hbm", 64, CAPS, PER_REQ, 0.45) == 5
+    assert cs.warm_target("device", 64, CAPS, PER_REQ, 0.45) == 5
 
 
 def test_warm_target_unknown_capacity_is_unbounded():
     caps = {"device_tokens": None, "host_tokens": None, "storage_tokens": None}
-    assert cs.warm_target("hbm", 8, caps, PER_REQ, 0.9) is None
+    assert cs.warm_target("device", 8, caps, PER_REQ, 0.9) is None
 
 
 class _Ns:
@@ -57,14 +57,14 @@ def _args(**kw):
 
 def test_resolve_warm_clamps_to_concurrency_and_cap():
     pr = PER_REQ
-    assert cs.resolve_warm(_args(), "l2", 8, pr) == 8      # capacity > C
-    assert cs.resolve_warm(_args(), "l2", 64, pr) == 31
-    assert cs.resolve_warm(_args(warm_cap=6), "l2", 64, pr) == 6
+    assert cs.resolve_warm(_args(), "host", 8, pr) == 8      # capacity > C
+    assert cs.resolve_warm(_args(), "host", 64, pr) == 31
+    assert cs.resolve_warm(_args(warm_cap=6), "host", 64, pr) == 6
     # unbounded profile is bounded by the wave size itself
-    assert cs.resolve_warm(_args(), "l3", 32, pr) == 32
-    assert cs.resolve_warm(_args(capacity={"hbm": 3}), "hbm", 64, pr) == 3
+    assert cs.resolve_warm(_args(), "storage", 32, pr) == 32
+    assert cs.resolve_warm(_args(capacity={"device": 3}), "device", 64, pr) == 3
     # a shorter workload fits more prefixes: K scales with 1/(prompt+decode)
-    assert cs.resolve_warm(_args(), "hbm", 64, pr // 2) == 20
+    assert cs.resolve_warm(_args(), "device", 64, pr // 2) == 20
 
 
 # ------------------------------------------------------------------ plan ----
@@ -79,7 +79,7 @@ def _plan_args(**kw):
         "coding": {"id": "coding", "scenario": "coding",
                    "label": "编程 (Coding)", "prompt": 56000, "decode": 700}}
     a.mode = kw.get("mode", "scenario")
-    a.profiles = kw.get("profiles", ["hbm", "l2", "l3"])
+    a.profiles = kw.get("profiles", list(cs.PROFILE_ORDER))
     a.concurrency = kw.get("concurrency", [1, 2, 4])
     a.warm_chunk = kw.get("warm_chunk", 8)
     a.repeats = kw.get("repeats", 1)
@@ -120,7 +120,7 @@ def test_plan_chains_splits_at_the_capacity_crossing():
     previous wave already computed rows it needs cold.  Ascending K inside one
     concurrency makes the cold-tail cell run first, and its cold tail then
     serves as the fully served sibling's warm rows for free."""
-    args = _plan_args(concurrency=[16, 64], profiles=["hbm", "l2"],
+    args = _plan_args(concurrency=[16, 64], profiles=["device", "host"],
                       warm_chunk=8)
     chains = cs.plan_chains(args, "s")
     assert [[(w["k"], w["c"]) for w in ch["waves"]] for ch in chains] == [
@@ -151,13 +151,13 @@ def test_plan_repeats_follow_the_wave_type():
     """Fully served waves repeat in place (same state, so they sample
     wave-to-wave noise); a wave with cold rows must redo reset + warm, since
     its own first run made those rows warm."""
-    fs = cs.plan_chains(_plan_args(concurrency=[4], profiles=["hbm"],
+    fs = cs.plan_chains(_plan_args(concurrency=[4], profiles=["device"],
                                    repeats=2), "s")
     assert fs[0]["waves"][0]["in_place"] is True
     assert fs[0]["waves"][0]["redos"] == []
     assert len(cs._flatten(fs)) == 3        # reset + one warm chunk + wave
 
-    bt = cs.plan_chains(_plan_args(concurrency=[64], profiles=["hbm"],
+    bt = cs.plan_chains(_plan_args(concurrency=[64], profiles=["device"],
                                    repeats=2), "s")
     w = bt[0]["waves"][0]
     assert w["in_place"] is False and len(w["redos"]) == 1
@@ -178,7 +178,7 @@ def test_plan_descending_order_is_never_planned():
     rows 10..63 are warm, so a c16 cell with K=10 could not measure its cold
     tail.  The planner must visit concurrency ascending."""
     chains = cs.plan_chains(_plan_args(concurrency=[64, 16],
-                                       profiles=["hbm"]), "s")
+                                       profiles=["device"]), "s")
     for ch in chains:
         assert [w["c"] for w in ch["waves"]] == sorted(w["c"]
                                                        for w in ch["waves"])
@@ -188,12 +188,12 @@ def test_plan_descending_order_is_never_planned():
 def test_hits_and_beyond_classify_tiers():
     m = {"tier_counts": {"device": 3, "host": 2, "storage": 1, "miss": 4},
          "requests": 10}
-    assert cs._hits(m, "hbm") == 3
-    assert cs._hits(m, "l2") == 5
-    assert cs._hits(m, "l3") == 6
-    assert cs._beyond(m, "hbm") == 3      # host+storage were unreachable
-    assert cs._beyond(m, "l2") == 1
-    assert cs._beyond(m, "l3") == 0
+    assert cs._hits(m, "device") == 3
+    assert cs._hits(m, "host") == 5
+    assert cs._hits(m, "storage") == 6
+    assert cs._beyond(m, "device") == 3      # host+storage were unreachable
+    assert cs._beyond(m, "host") == 1
+    assert cs._beyond(m, "storage") == 0
 
 
 def test_parse_measurement_reads_samples_and_attributions(tmp_path,
@@ -309,7 +309,7 @@ def test_measure_never_overrides_capture_raw(tmp_path, monkeypatch):
         encoding="utf-8")
     monkeypatch.setattr(cs.time, "sleep", lambda *_: None)
     a = _plan_args()
-    cs.run_step(a, {"kind": "measure", "cell": "coding-hbm-len56000xc1xd700",
+    cs.run_step(a, {"kind": "measure", "cell": "coding-device-len56000xc1xd700",
                     "label": "x", "n": 1, "warm": 1})
     assert "--capture-raw" not in seen["argv"]
 
@@ -364,7 +364,7 @@ def test_main_clean_run_offline(tmp_path, monkeypatch):
         return _mk_meas(step["n"])
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
                   "--concurrency", "8"])
     assert rc == 0
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
@@ -395,7 +395,7 @@ def test_executor_retries_contaminated_measure(tmp_path, monkeypatch):
         return _mk_meas(step["n"])
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "l2",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "host",
                   "--concurrency", "8", "--capacity", "l2=4"])
     assert rc == 0
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
@@ -422,7 +422,7 @@ def test_executor_reports_unfixable_contamination(tmp_path, monkeypatch):
                         tiers=["miss"] * 7 + ["device"])
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "l2",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "host",
                   "--concurrency", "8", "--capacity", "l2=4", "--strict"])
     assert rc == 3
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
@@ -447,7 +447,7 @@ def test_attribution_blind_engine_aborts_at_first_cell(tmp_path, monkeypatch,
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     with pytest.raises(SystemExit) as exc:
-        cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+        cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
                  "--concurrency", "4"])
     assert exc.value.code == 4
     assert "capture_raw" in capsys.readouterr().err
@@ -465,7 +465,7 @@ def test_allow_unproven_runs_anyway_and_flags_them(tmp_path, monkeypatch):
         return _mk_meas(step["n"], tiers=["unavailable"] * step["n"])
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
                   "--concurrency", "4", "--allow-unproven"])
     assert rc == 0
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
@@ -491,7 +491,7 @@ def test_zero_measured_waves_refuses_to_write_a_report(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     with pytest.raises(SystemExit) as exc:
-        cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+        cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
                  "--concurrency", "2"])
     assert exc.value.code == 5
     assert not list(tmp_path.glob("e2e-capacity-*.json"))
@@ -524,7 +524,7 @@ def test_run_step_sends_scenario_length_and_verifies_it(tmp_path, monkeypatch,
              "attributions": []}), encoding="utf-8")
 
     monkeypatch.setattr(cs.time, "sleep", lambda *_: None)
-    step = {"kind": "measure", "cell": "coding-hbm-len56000xc1xd700",
+    step = {"kind": "measure", "cell": "coding-device-len56000xc1xd700",
             "label": "x", "n": 1, "warm": 1}
     _analysis(56000)
     cs.run_step(_plan_args(), step)
@@ -616,7 +616,7 @@ def test_render_only_upgrades_pre_workload_json(tmp_path, monkeypatch):
            "per_request_tokens": PER_REQ, "safety": 0.9, "settle": 5,
            "grace": 30, "warm_chunk": 8, "warm_cap": None,
            "capacity_override": None, "concurrency": [1, 8, 64],
-           "profiles": ["hbm", "l2", "l3"],
+           "profiles": ["device", "host", "storage"],
            "scenarios": {"coding": {"label": "编程 (Coding)",
                                     "prompt": 56000, "decode": 700}},
            "cells": cells}
@@ -635,18 +635,18 @@ def test_manual_cells_have_no_scenario_prefix_and_own_K():
                           "decode": 700},
         "coding": {"id": "coding", "scenario": "coding",
                    "label": "编程 (Coding)", "prompt": 56000, "decode": 700}},
-        concurrency=[8], profiles=["hbm"])
+        concurrency=[8], profiles=["device"])
     steps = cs.build_steps(a, "S")
     cells = sorted({s["cell"] for s in steps})
-    assert cells == ["coding-hbm-len56000xc8xd700", "hbm-len20000xc8xd700"]
+    assert cells == ["coding-device-len56000xc8xd700", "device-len20000xc8xd700"]
     # K = floor(.9 * 656768 / 20700) = 28 -> clamped to C=8; the coding cell
     # keeps K=10 -> clamped to 8 as well, but the label has no scenario
     meas = [s for s in steps if s["kind"] == "measure"]
     assert {m["workload"] for m in meas} == {"len20000xd700", "coding"}
     for scen, prof, ln, conc, dec in (cs.parse_cell(c) for c in cells):
-        if prof == "hbm" and ln == 20000:
+        if prof == "device" and ln == 20000:
             assert scen is None and dec == 700
-    assert cs.parse_cell("coding-hbm-len56000xc8xd700")[0] == "coding"
+    assert cs.parse_cell("coding-device-len56000xc8xd700")[0] == "coding"
 
 
 def test_charts_facet_every_workload_into_one_svg(tmp_path, monkeypatch):
@@ -699,7 +699,7 @@ def test_report_documents_the_chain_strategy(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     cs.main(["--endpoint", "http://ai4090:30000",
-             "--profiles", "hbm,l2,l3", "--concurrency", "4"])
+             "--tiers", "device,host,storage", "--concurrency", "4"])
     md = next(tmp_path.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
     assert "链式复用" in md
     assert "同一个实验" in md
@@ -726,7 +726,7 @@ def test_progress_line_counts_rounds_and_waves_honestly(tmp_path, monkeypatch,
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     capsys.readouterr()
-    cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+    cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
              "--concurrency", "8"])
     out = capsys.readouterr().out
     # 1 control + 1 warm chunk + 1 wave = 3 steps, 2 of them send requests
@@ -754,7 +754,7 @@ def test_retry_grows_every_total(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     capsys.readouterr()
-    cs.main(["--endpoint", "http://ai4090:30000", "--profiles", "hbm",
+    cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
              "--concurrency", "8"])
     out = capsys.readouterr().out
     assert "测量波 1/2" in out        # the discarded wave widened the plan
@@ -793,6 +793,7 @@ def test_short_prefix_warns_but_still_plans(tmp_path, monkeypatch, capsys):
                         lambda ep, **kw: (dict(GEO), "fake"))
     monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                  "--tiers", "device,host,storage",
                   "--prompt-tokens", "8192", "--decode-tokens", "80",
                   "--concurrency", "1,4"])
     assert rc == 0                            # planned, not aborted
@@ -830,8 +831,8 @@ def test_render_only_backfills_geometry_from_analysis_files(tmp_path,
     ap.write_text(json.dumps({"detection": {"server_info": {
         "chunked_prefill_size": 8192, "page_size": 64}}}), encoding="utf-8")
     cells = {"len8192-hbm-x": {
-        "cell": "hbm-len8192xc1xd80", "scenario": None,
-        "workload": "len8192xd80", "profile": "hbm", "conc": 1,
+        "cell": "device-len8192xc1xd80", "scenario": None,
+        "workload": "len8192xd80", "profile": "device", "conc": 1,
         "warm_target": 1, "warm_runs": [], "hits": 0, "nohit": 1,
         "beyond": 0, "false_hits": [], "unproven": 0, "all_served": False,
         "measure": {"requests": 1, "ok": 1, "prompt_tokens": 8192,
@@ -844,7 +845,7 @@ def test_render_only_backfills_geometry_from_analysis_files(tmp_path,
            "capacity_source": "saved", "per_request_tokens": 8272,
            "safety": 0.9, "settle": 5, "grace": 30, "warm_chunk": 8,
            "warm_cap": None, "capacity_override": None,
-           "concurrency": [1], "profiles": ["hbm"],
+           "concurrency": [1], "profiles": ["device"],
            "mode": "manual",
            "workloads": {"len8192xd80": {"id": "len8192xd80",
                                          "scenario": None,
@@ -861,15 +862,15 @@ def test_render_only_backfills_geometry_from_analysis_files(tmp_path,
 # ----------------------------------------------------------------- report ---
 def _cells():
     cells = []
-    for profile in ("hbm", "l2", "l3"):
+    for profile in ("device", "host", "storage"):
         for conc in (1, 8, 64):
-            hits = {"hbm": 1, "l2": 1, "l3": 1}[profile] if conc == 1 else \
-                {"hbm": 10, "l2": 31, "l3": 64}[profile]
+            hits = {"device": 1, "host": 1, "storage": 1}[profile] if conc == 1 else \
+                {"device": 10, "host": 31, "storage": 64}[profile]
             cells.append({
                 "cell": "coding-%s-len56000xc%dxd700" % (profile, conc),
                 "scenario": "coding", "workload": "coding",
                 "profile": profile, "conc": conc,
-                "warm_target": conc if profile == "l3" else
+                "warm_target": conc if profile == "storage" else
                 min(hits, conc),
                 "warm_runs": [], "hits": hits, "nohit": max(0, conc - hits),
                 "beyond": 0, "all_served": hits >= conc,
@@ -895,7 +896,7 @@ def _render_args():
                               "decode": 700}}
     a.mode = "scenario"
     a.scenario_prompt, a.scenario_decode = 56000, 700
-    a.profiles = ["hbm", "l2", "l3"]
+    a.profiles = ["device", "host", "storage"]
     a.concurrency = [1, 8, 64]
     a.settle, a.grace, a.warm_chunk = 5, 15, 8
     a.warm_cap = None
@@ -1040,11 +1041,19 @@ def test_dry_plan_runs_offline(monkeypatch, capsys, tmp_path):
 
     monkeypatch.setattr(cs.subprocess, "run", _boom)
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                  "--concurrency", "1,8"])
+                  "--tiers", "device,host,storage", "--concurrency", "1,8"])
     assert rc == 0
     out = capsys.readouterr().out
     assert "dry-plan:" in out and "warm=" in out
     assert "仅 HBM" in out
+    assert "形态：分层 --tiers device,host,storage" in out
+    # and the default (no --tiers) plans a single flat curve, offline too
+    capsys.readouterr()
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                    "--concurrency", "1,8"]) == 0
+    out2 = capsys.readouterr().out
+    assert "形态：直跑（默认）" in out2
+    assert "仅 HBM" not in out2
 
 
 def test_legacy_runs_are_described_as_unchained(tmp_path, monkeypatch):
@@ -1072,7 +1081,7 @@ def test_legacy_runs_are_described_as_unchained(tmp_path, monkeypatch):
 def test_chain_ids_match_the_chain_that_owns_them():
     """Labels embed the chain id; an inherited wave must carry its OWN
     chain's id, or two chains could write the same analysis filename."""
-    args = _plan_args(concurrency=[16, 64], profiles=["hbm", "l2"])
+    args = _plan_args(concurrency=[16, 64], profiles=["device", "host"])
     chains = cs.plan_chains(args, "s")
     assert len(chains) == 3
     steps = cs._flatten(chains)
@@ -1107,26 +1116,52 @@ def test_flat_mode_collapses_the_axis(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
     capsys.readouterr()
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                  "--no-tiers", "--scenario", "coding",
-                  "--concurrency", "1,4"])
+                  "--scenario", "coding", "--concurrency", "1,4"])
     assert rc == 0
     out = capsys.readouterr().out
     assert "live" in cs.PROFILES
+    assert "形态：直跑（默认）" in out
     assert "冷重置 2 次（逐格 2）" in out        # nothing can be inherited
     assert "增量预热 0 行" in out
     assert "warm=0" in out
 
 
-def test_flat_mode_rejects_contradictory_flags(tmp_path, monkeypatch, capsys):
+def test_tiers_flag_and_its_contradictions(tmp_path, monkeypatch, capsys):
+    """--tiers opts into the ladder; capacity maths may not be used while
+    running flat; the retired --profiles flag says what to type instead."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     monkeypatch.setattr(cs, "probe_capacities",
                         lambda ep, **kw: (dict(CAPS), "fake"))
     capsys.readouterr()
+    # flat (default) + capacity override -> refused
     with pytest.raises(SystemExit) as e:
         cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                 "--no-tiers", "--profiles", "hbm"])
+                 "--capacity", "device=5"])
     assert e.value.code == 2
-    assert "--no-tiers 与 --profiles 冲突" in capsys.readouterr().err
+    assert "--capacity 只在 --tiers 分层模式有意义" in capsys.readouterr().err
+    # flat + warm cap -> refused for the same reason
+    with pytest.raises(SystemExit):
+        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                 "--warm-cap", "3"])
+    # the retired --profiles flag tells you what to type instead
+    with pytest.raises(SystemExit):
+        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                 "--profiles", "device"])
+    assert "--profiles 已并入 --tiers" in capsys.readouterr().err
+    # an unknown tier is refused, the legacy spellings are not
+    with pytest.raises(SystemExit):
+        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                 "--tiers", "hbm2"])
+    capsys.readouterr()
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                    "--tiers", "hbm,l2,l3"]) == 0
+    assert "形态：分层 --tiers device,host,storage" in capsys.readouterr().out
+    # --tiers with capacity maths works
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                    "--tiers", "device,host", "--capacity",
+                    "device=5,host=9"]) == 0
+
 
 
 def _write_run(tmp_path, name, concs, prompt, ttft0, flat=True, label="",
@@ -1134,7 +1169,7 @@ def _write_run(tmp_path, name, concs, prompt, ttft0, flat=True, label="",
     wid = cs.workload_id(None, prompt, 1)
     cells = {}
     for c in concs:
-        prof = "live" if flat else "hbm"
+        prof = "live" if flat else "device"
         cell = "%s-len%sxc%sxd1" % (prof, prompt, c)
         cells[cell] = {
             "cell": cell, "scenario": None, "workload": wid, "profile": prof,
@@ -1252,11 +1287,11 @@ def test_flat_run_reports_without_tier_claims(tmp_path, monkeypatch):
         return _mk_meas(step["n"], tiers=["miss"] * step["n"])
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--no-tiers",
+    rc = cs.main(["--endpoint", "http://ai4090:30000",
                   "--scenario", "coding", "--concurrency", "1,4"])
     assert rc == 0
     md = next(tmp_path.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
-    assert "直跑模式（`--no-tiers`）" in md
+    assert "直跑模式（默认，不加 `--tiers`）" in md
     assert "—（不分层，不预热）" in md
     assert "引擎现状（仅作记录" in md
     assert "不分层直跑" in md                      # flat verdict
@@ -1265,3 +1300,39 @@ def test_flat_run_reports_without_tier_claims(tmp_path, monkeypatch):
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json")
                           ).read_text(encoding="utf-8"))
     assert doc["flat"] is True and doc["profiles"] == ["live"]
+
+
+def test_legacy_payloads_normalise_to_the_current_vocabulary(tmp_path,
+                                                             monkeypatch):
+    """Old runs stored hbm/l2/l3.  Re-rendering them must map to the current
+    keys (device/host/storage) instead of crashing on a KeyError."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    cell = "coding-hbm-len56000xc1xd700"
+    doc = {"schema": cs.SCHEMA, "stamp": "OLDV", "endpoint": "http://e:1",
+           "engine": "sglang", "version": "0.5.20",
+           "profiles": ["hbm", "l2", "l3"],
+           "capacities": {"device_tokens": 656768, "host_tokens": 1313600,
+                          "storage_tokens": None},
+           "capacity_source": "saved", "per_request_tokens": 56700,
+           "safety": 0.9, "settle": 5, "grace": 30, "warm_chunk": 8,
+           "warm_cap": None, "capacity_override": None, "concurrency": [1],
+           "mode": "scenario", "scenarios": {"coding": {"label": "编程",
+                                                        "prompt_tokens": 56000,
+                                                        "decode_tokens": 700}},
+           "cells": {cell: {
+               "cell": cell, "scenario": "coding", "workload": "coding",
+               "profile": "hbm", "conc": 1, "warm_target": 1, "hits": 1,
+               "beyond": 0, "false_hits": [], "warm_runs": [],
+               "measure": {"requests": 1, "prompt_tokens": 56000,
+                           "ttft_mean_ms": 100.0, "wall_mean_ms": 120.0,
+                           "decode_tps_mean": 80.0, "tier_counts": {"device": 1},
+                           "analysis_path": "runs/x.analysis.json"}}}}
+    jp = tmp_path / "e2e-capacity-OLDV.json"
+    jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    assert cs.render_only(jp) == 0
+    md = (tmp_path / "e2e-capacity-OLDV.md").read_text(encoding="utf-8")
+    assert "仅 HBM" in md and "KeyError" not in md
+    args = cs._args_from_doc(doc)
+    assert args.profiles == ["device", "host", "storage"]
+    assert cs.parse_cell(cell)[1] == "device"

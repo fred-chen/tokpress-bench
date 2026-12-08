@@ -21,7 +21,9 @@ SERIES: List[Dict[str, str]] = [
      "script": "e2e/cache_benefit.py"},
     {"key": "capacity", "label": "容量阶梯",
      "index": "capacity-index.html", "prefix": "e2e-capacity-",
-     "desc": "层级组合 × 并发：仅 HBM / +L2 / +L3 各能撑住多少并发，越界后"
+     "desc": "场景 × 并发曲线。默认直跑（不假设层级配置，一条「当前部署」曲线，"
+             "适合改引擎参数前后各跑一次再 --compare 合并）；加 --tiers "
+             "device,host,storage 则测容量阶梯：各档能撑住多少并发、越界后"
              "每请求 TTFT、decode 速度、端到端时间怎么塌。",
      "script": "e2e/capacity_sweep.py"},
 ]
