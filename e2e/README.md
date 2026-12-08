@@ -203,11 +203,28 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 自愈重试（未知 ≠ 污染），但整场测试就废了（022223 实跑教训，报告以 ◌ 标注
 并说明指标偏保守）。
 
+覆盖模式与 #1 `cache_benefit.py` **同一套心智模型**：
+
+| 命令行 | 模式 | 结果 |
+|---|---|---|
+| 什么都不给 | 场景 | `coding` × 并发 1/2/4/8/16/32/64 |
+| `--scenario coding,agent` | 场景 | 两个工作负载，各自长度、各自 K |
+| `--scenario all` | 场景 | 六场景（math/chat 见下方结构性提示） |
+| `--concurrency 4` | 手动 | 退回默认长度 51201×8（与 #1 同规则） |
+| `--prompt-tokens 20000,56000 --decode-tokens 700` | 手动 | 长度 × 并发扫描，K 按各长度分别折算 |
+| `--scenario … --prompt-tokens …` | — | **互斥报错**：场景自带上下文与 decode 长度 |
+
+`--concurrency` 在两种模式下都只是扫描轴，可与 `--scenario` 共存。手动模式下
+每个长度组合是一个独立 **workload**：独立 K、独立报表子表（`#### 负载名`）、
+独立图表分面；`K = 容量 ÷ (该负载 prompt + decode)`，短上下文装得更多，拐点
+自然更靠后。
+
 ```bash
 ./e2e/capacity_sweep.py --config experiments/ttft-benefit-ai4090.toml   # 缺省
 ./e2e/capacity_sweep.py --config ... --serve                            # 跑完起/复用 8388 报表服务器
 ./e2e/capacity_sweep.py --config ... --dry-plan                        # 只打印计划（离线、无引擎流量）
 ./e2e/capacity_sweep.py --config ... --concurrency 1,2,4,8,16,32,64    # 显式并发梯
+./e2e/capacity_sweep.py --config ... --prompt-tokens 20000,56000 --decode-tokens 700  # 手动长度扫描
 ./e2e/capacity_sweep.py --config ... --profiles hbm,l2                 # 只跑两档
 ./e2e/capacity_sweep.py --config ... --capacity hbm=10,l2=31           # 手算 K
 ./e2e/capacity_sweep.py --config ... --warm-cap 32                     # 给 L3 档封顶，省时间
@@ -216,6 +233,11 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 
 规则与注意：
 
+- **短上下文的结构性空图**：页对齐后前缀低于 `chunked_prefill_size`（本机
+  8192）时 L2/L3 构造上不可命中；且 3000 tok 的前缀 HBM 能装 ~176 个，64
+  并发内看不到拐点。所以 `--scenario all` 里 math / chat 两档的 l2/l3 列是
+  空图，不是故障（`--dry-plan` 的每负载 K 行可预先看出）。有意义的是
+  coding / agent / doc / sci 与手动长前缀。
 - **缺省覆盖**：`--scenario coding`（前缀 56,000 tok + decode 700 tok），
   并发 **1/2/4/8/16/32/64**，三档部署全跑 ⇒ 21 格。数据集行数必须 ≥ 最大
   并发（当前 `rows128` 数据集足够到 64；要更大得先 `tokspress dataset make`）。
