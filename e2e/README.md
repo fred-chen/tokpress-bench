@@ -192,8 +192,15 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
    污染则该格带 `false_hits` 证据进报告并标 ⚠。另有越界门禁：命中比该档
    更深的层（hbm 档报 host）标 ⚠。两类异常 `--strict` 都退出 3。
 
+**归属证据依赖 `capture_raw`**：逐请求 tier 从原始响应 extras 里解析
+`sglext.cached_tokens_details`。脚本刻意**不**覆盖 `capture_raw`（实验 TOML
+须为 `first`）；若配成 `none`，全部归属变 `unavailable`——不算命中、不触发
+自愈重试（未知 ≠ 污染），但整场测试就废了（022223 实跑教训，报告以 ◌ 标注
+并说明指标偏保守）。
+
 ```bash
 ./e2e/capacity_sweep.py --config experiments/ttft-benefit-ai4090.toml   # 缺省
+./e2e/capacity_sweep.py --config ... --serve                            # 跑完起/复用 8388 报表服务器
 ./e2e/capacity_sweep.py --config ... --dry-plan                        # 只打印计划（离线、无引擎流量）
 ./e2e/capacity_sweep.py --config ... --concurrency 1,2,4,8,16,32,64    # 显式并发梯
 ./e2e/capacity_sweep.py --config ... --profiles hbm,l2                 # 只跑两档
@@ -212,9 +219,13 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
   `--concurrency 1,4,16,64` 或 `--warm-cap` 收敛，再做全量。
 - **`--repeats N` 是整格重复**（重复冷重置 → 预热 → 测量，不是复用暖态），
   多轮取中位；复用暖态的重复会把「冷请求」变成命中，结果不可用。
-- **报表独立**：`runs/e2e-capacity-<stamp>.{md,html,json}` +
-  `runs/charts-capacity/<stamp>/*.svg`，中心页 `runs/capacity-index.html`；
-  与 `cache_benefit.py` 的 `runs/index.html` 是**两份报表**，各自互链。
+- **报表并列**：`runs/e2e-capacity-<stamp>.{md,html,json}` +
+  `runs/charts-capacity/<stamp>/*.svg`，中心页 `runs/capacity-index.html`。
+  与 `cache_benefit.py` 的 `runs/index.html` 是**同一台 http.server
+  （根目录 `runs/`、默认 8388）上并列的两个系列**：两个中心页与所有独立
+  报告页顶部共享同一组切换按钮（缓存收益阶梯 ⇄ 容量阶梯），`index.html`
+  还有一行指针实时汇总磁盘上的容量运行；共享件在 `e2e/report_series.py`
+  （两边都不 import 对方）。`--serve` 复用已在跑的报表服务器。
 - **报告结构**：§0 速览（每档能全服务到多少并发 + 容量推算 + 一句结论）、
   §1 TTFT、§2 decode 速度、§3 端到端完成时间、§4 可服务并发与吞吐、
   §5 方法与口径、§6 证据链（逐格 tier 归属 + 文件）。趋势图一场景一分面，

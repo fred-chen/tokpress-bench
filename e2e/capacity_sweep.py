@@ -70,6 +70,10 @@ def _load_core():
 
 
 cb = _load_core()
+_rs_spec = importlib.util.spec_from_file_location(
+    "report_series", HERE / "report_series.py")
+rs = importlib.util.module_from_spec(_rs_spec)
+_rs_spec.loader.exec_module(rs)          # sibling, shared report-series bits
 RUNS = cb.RUNS
 KVPRESS = cb.KVPRESS
 
@@ -334,11 +338,15 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
     # warm rounds are prefill-only: the prefix KV is what a later hit reads,
     # and 700 decode tokens per warm request would only add queue time.
     dec = 1 if kind == "warm" else decode
+    # NOTE: never pass --capture-raw here.  The tier attribution reads the
+    # engine's sglext.cached_tokens_details out of the raw reply extras; an
+    # override to "none" makes EVERY attribution "unavailable" and blinds
+    # the whole protocol (learned the hard way on run 022223).  The
+    # experiment TOML carries capture_raw = "first".
     extra = ["--label", step["label"],
              "--dataset-offset", str(step.get("offset", 0)),
              "--num-requests", str(step["n"]),
-             "--decode-tokens", str(dec),
-             "--capture-raw", "none"]
+             "--decode-tokens", str(dec)]
     argv = _kvpress_argv(args, extra)
     log("$ " + " ".join("./kvpress" if a == str(KVPRESS) else a
                         for a in argv))
@@ -396,8 +404,12 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
     ok_samples = [s for s in samples if s.get("ok")]
     tiers = [a.get("tier") for a in attribs]
     floor = int(warm or 0)
+    # device/host/storage are PROVEN copies; miss/unavailable are not hits.
+    # "unavailable" (engine gave no cache fields) must never trigger the
+    # purge-repair retry storm -- it is tracked as `unproven` instead.
     false_hits = [i for i, t in enumerate(tiers)
-                  if i >= floor and t not in (None, "miss")]
+                  if i >= floor and t in LAYER_ORDER]
+    unproven = sum(1 for t in tiers if t not in LAYER_ORDER + ("miss",))
     hit_tokens = {tier: sum(int(a.get(tier) or 0) for a in attribs)
                   for tier in LAYER_ORDER}
     ttft = summary.get("ttft_ms") or {}
@@ -440,6 +452,7 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
         "cache_hit_token_rate": summary.get("cache_hit_token_rate"),
         "tiers": tiers,
         "false_hits": false_hits,
+        "unproven": unproven,
         "tier_counts": _count(tiers),
         "tier_tokens": hit_tokens,
         "samples": len(samples),
@@ -486,6 +499,8 @@ def summarise_cell(cell: str, profile: str, scenario: str, conc: int,
     beyond = _beyond(measure, profile)
     contam = sum(1 for m in runs if m.get("false_hits")) \
         + (1 if measure.get("false_hits") else 0)
+    unproven = int(measure.get("unproven") or 0) \
+        + sum(int(m.get("unproven") or 0) for m in runs)
     return {
         "cell": cell,
         "scenario": scenario,
@@ -499,6 +514,7 @@ def summarise_cell(cell: str, profile: str, scenario: str, conc: int,
         "beyond": beyond,
         "false_hits": list(measure.get("false_hits") or []),
         "contaminated": contam,
+        "unproven": unproven,
         "all_served": hits >= int(measure.get("requests") or 0) > 0,
     }
 
@@ -654,7 +670,11 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
       "**第 i 个请求用数据集第 i 行**，因此是 C 个不同前缀，不是同一前缀"
       "发 C 次——只有这样才能撑出容量压力。")
     A(lines, "- 每请求命中层由服务端自报证据判定（`attributions[].tier`，"
-      "sglext 计数），不是标签推断；`miss` = 无可读副本、整段重算。")
+      "sglext 计数），不是标签推断；`miss` = 无可读副本、整段重算。"
+      "归属证据来自原始响应 extras，**实验 TOML 必须配 "
+      "`capture_raw = first`**——脚本刻意不覆盖该键；若引擎未回传缓存字段，tier 记 "
+      "`unavailable`：不算命中、也不触发 purge 自愈重试（那是未知的证据，"
+      "不是污染的证据），报告以 ◌ 标注。")
     A(lines, "- 模拟的真实含义：真实部署里「装不下的前缀」本来就没有任何副本，"
       "只能重算。本测试里第 K 行之后的行从未被发送过，同样三层皆无副本 ⇒ "
       "重算代价与真实部署一致。三档部署的差别只体现在 K 上。")
@@ -696,6 +716,15 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
           "指标偏乐观，勿直接引用（--strict 下脚本退出 3）。"
           % "、".join("%s/c%d" % (PROFILES[c["profile"]]["label"], c["conc"])
                       for c in bad))
+        A(lines, "")
+    unknown = [c for c in cells if c.get("unproven")]
+    if unknown:
+        A(lines, "◌ **无法证明归属**：%s —— 引擎未回传缓存字段"
+          "（`capture_raw` 必须为 first，见 §5）；这些格的命中数只计"
+          "**已证明**的副本，unavailable 请求按未命中处理，指标偏保守。"
+          % "、".join("%s/c%d（%d 请求）" % (PROFILES[c["profile"]]["label"],
+                                            c["conc"], c["unproven"])
+                      for c in unknown))
         A(lines, "")
     dirty = [c for c in cells if c.get("false_hits")]
     if dirty:
@@ -906,7 +935,6 @@ def emit_html(stamp: str, md: str, out_md: Path,
         '<a href="%s" download>下载 Markdown 报告</a>'
         '<a href="%s" download>下载 JSON 数据</a>'
         '<a href="./capacity-index.html">容量报表中心</a>'
-        '<a href="./index.html">缓存收益报表（另一份）</a>'
         '</div>'
         '<div class="meta">本页由 <code>http.server</code> 从 '
         '<code>runs/</code> 提供服务 · 生成于 %s</div>'
@@ -916,58 +944,24 @@ def emit_html(stamp: str, md: str, out_md: Path,
     doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
            "<meta name=viewport content='width=device-width,initial-scale=1'>"
            "<title>e2e capacity sweep — %s</title><style>%s</style></head>"
-           "<body>%s\n%s\n</body></html>"
-           % (stamp, cb.HTML_CSS, banner, body))
+           "<body>%s\n%s\n%s\n</body></html>"
+           % (stamp, cb.HTML_CSS, rs.switcher_bar("capacity"), banner, body))
     path = out_md.with_suffix(".html")
     path.write_text(doc, encoding="utf-8")
     return path
 
 
-def collect_history() -> List[Dict[str, Any]]:
-    hist: List[Dict[str, Any]] = []
-    for jp in sorted(RUNS.glob("e2e-capacity-*.json"), reverse=True):
-        try:
-            d = json.loads(jp.read_text(encoding="utf-8"))
-        except Exception:                            # noqa: BLE001
-            d = {}
-        stamp = jp.stem.replace("e2e-capacity-", "")
-        hist.append({
-            "stamp": stamp,
-            "html": "e2e-capacity-%s.html" % stamp,
-            "md": "e2e-capacity-%s.md" % stamp,
-            "json": jp.name,
-            "scenarios": "、".join(
-                (v or {}).get("label", k)
-                for k, v in (d.get("scenarios") or {}).items()),
-            "concurrency": "/".join(str(c) for c in d.get("concurrency") or []),
-            "profiles": len(d.get("profiles") or []),
-            "cells": len(d.get("cells") or {}),
-        })
-    return hist
-
-
 def write_index(stamp: str) -> Path:
-    hist = collect_history()
-    rows = "".join(
-        "<tr><td><a href='./%s'>%s</a></td><td>%s</td><td>%s</td>"
-        "<td>%s</td><td><a href='./%s'>json</a> · "
-        "<a href='./%s'>md</a></td></tr>"
-        % (h["html"], h["stamp"], h["scenarios"], h["concurrency"],
-           h["cells"], h["json"], h["md"])
-        for h in hist)
-    doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
-           "<meta name=viewport content='width=device-width,initial-scale=1'>"
-           "<title>容量报表中心</title><style>%s</style></head><body>"
-           "<h1>容量阶梯报表</h1>"
-           "<div class='meta'>缓存层级组合 × 并发：每请求 TTFT / decode 速度 / "
-           "端到端时间。另一份报表：<a href='./index.html'>缓存收益（逐层 "
-           "TTFT 收益）</a></div>"
-           "<table><thead><tr><th>运行</th><th>场景</th><th>并发</th>"
-           "<th>格数</th><th>文件</th></tr></thead><tbody>%s</tbody></table>"
-           "</body></html>" % (cb.HTML_CSS, rows))
-    path = RUNS / "capacity-index.html"
-    path.write_text(doc, encoding="utf-8")
-    return path
+    """runs/capacity-index.html -- the capacity series' report centre, a
+    first-class sibling of cache_benefit's index.html on the same server:
+    switcher bar, latest sweep inlined, full history table."""
+    return rs.write_center(
+        RUNS, css=cb.HTML_CSS, title="e2e 容量阶梯 · 报告中心",
+        heading="e2e 容量阶梯 · 报告中心",
+        intro="层级组合 × 并发：每请求 TTFT / decode 速度 / 端到端时间随"
+              "并发的塌方曲线（并列系列：缓存收益阶梯）",
+        active="capacity", current_stamp=stamp,
+        inline=lambda html_body: cb._inline_chart_imgs(html_body, stamp))
 
 
 def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
@@ -1154,6 +1148,14 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         % (_thousands(tokens), waves, est / 60.0))
 
 
+def serve_report(stamp: str, args) -> Optional[int]:
+    """Same detached http.server as the cache-benefit series: its probe
+    page answers from the shared runs/ root, so an already-running report
+    server is reused and both centres come up on one port."""
+    return cb.serve_report(RUNS, "e2e-capacity-%s.html" % stamp,
+                           args.serve_port, bool(args.serve))
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="e2e capacity sweep: how many concurrent requests each "
@@ -1196,6 +1198,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--strict", action="store_true",
                     help="exit 3 when a cell hit a tier deeper than its "
                          "profile allows")
+    ap.add_argument("--serve", action="store_true",
+                    help="serve runs/ over HTTP after the sweep (reuses the "
+                         "cache_benefit report server when it is up)")
+    ap.add_argument("--serve-port", type=int, default=cb.REPORT_SERVER_PORT,
+                    help="http.server port over runs/ (default %d, shared "
+                         "with the cache-benefit series)"
+                         % cb.REPORT_SERVER_PORT)
     ap.add_argument("--dry-plan", action="store_true",
                     help="print the plan and stop; no engine traffic")
     ap.add_argument("--render-only", type=Path, default=None, metavar="JSON",
@@ -1381,6 +1390,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                       bucket["warm"], bucket["warm_runs"],
                                       merged))
     out_json = write_bundle(args, stamp, ordered)
+    serve_report(stamp, args)
     log("capacity sweep finished: %d cells · elapsed %s"
         % (len(ordered), cb._fmt_dur(prog.elapsed())))
     bad = [c for c in ordered if c["beyond"] or c.get("false_hits")]

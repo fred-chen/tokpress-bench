@@ -207,6 +207,52 @@ def test_parse_measurement_flags_false_hits(tmp_path, monkeypatch):
     assert cs.parse_measurement(ap, warm=4)["false_hits"] == []
 
 
+def test_unavailable_tier_is_unproven_not_false_hit(tmp_path, monkeypatch):
+    """capture_raw problems give tier=unavailable: must NOT look like a
+    false hit (that once burned a 2h run into a retry storm + 0 cells);
+    it is tracked as unproven instead."""
+    analysis = {
+        "run": {"summary": {"requests": 2}, "result_path": None},
+        "attributions": [{"tier": "unavailable", "cached_tokens": None,
+                          "device": 0, "host": 0, "storage": 0},
+                         {"tier": "miss", "cached_tokens": 0, "device": 0,
+                          "host": 0, "storage": 0}],
+    }
+    ap = tmp_path / "kvpress-z.analysis.json"
+    ap.write_text(json.dumps(analysis), encoding="utf-8")
+    monkeypatch.setattr(cs, "ROOT", tmp_path)
+    m = cs.parse_measurement(ap, warm=0)     # a warm round: both cold rows
+    assert m["false_hits"] == []             # unavailable != proven copy
+    assert m["unproven"] == 1
+
+
+def test_measure_never_overrides_capture_raw(tmp_path, monkeypatch):
+    """The runner must inherit capture_raw from the TOML (attribution reads
+    the raw reply); an explicit --capture-raw none blinds every tier."""
+    seen = {}
+
+    class P:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(argv, capture_output, text):
+        seen["argv"] = list(argv)
+        return P()
+
+    monkeypatch.setattr(cs.subprocess, "run", fake_run)
+    monkeypatch.setattr(cs.cb, "latest_analysis",
+                        lambda label, since: tmp_path / "a.analysis.json")
+    (tmp_path / "a.analysis.json").write_text(json.dumps(
+        {"run": {"summary": {}, "result_path": None}, "attributions": []}),
+        encoding="utf-8")
+    monkeypatch.setattr(cs.time, "sleep", lambda *_: None)
+    a = _plan_args()
+    cs.run_step(a, {"kind": "measure", "cell": "coding-hbm-len56000xc1xd700",
+                    "label": "x", "n": 1, "warm": 1})
+    assert "--capture-raw" not in seen["argv"]
+
+
 def _fake_main_args(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
@@ -386,15 +432,27 @@ def test_render_markdown_has_verdict_and_tables(tmp_path, monkeypatch):
 def test_write_index_lists_capacity_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    doc = {"stamp": "S1", "concurrency": [1, 8],
+    doc = {"stamp": "S1", "endpoint": "http://ai4090:30000",
+           "concurrency": [1, 8],
            "scenarios": {"coding": {"label": "编程 (Coding)"}},
-           "cells": {"a": {}}}
+           "cells": {"a": {"beyond": 1}}}
     (tmp_path / "e2e-capacity-S1.json").write_text(json.dumps(doc),
+                                                   encoding="utf-8")
+    (tmp_path / "e2e-capacity-S1.md").write_text("# S1 报告\n\n正文\n",
+                                                 encoding="utf-8")
+    (tmp_path / "e2e-capacity-S1.html").write_text("<html>S1</html>",
                                                    encoding="utf-8")
     path = cs.write_index("S1")
     html = path.read_text(encoding="utf-8")
     assert "S1" in html and "e2e-capacity-S1.html" in html
     assert "capacity-index.html" in str(path)
+    # first-class sibling: switcher marks capacity active, links the other
+    assert 'class="series"' in html and '<span class="on">容量阶梯</span>' in html
+    assert "./index.html" in html
+    # history row carries the flag count and download links
+    assert "⚠ 1/1 格标记" in html and "download" in html
+    # the latest run is inlined into the centre page
+    assert "正文" in html
 
 
 def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
@@ -421,6 +479,26 @@ def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
     assert "<svg" in html          # charts inlined, not just linked
     assert (tmp_path / "capacity-index.html").is_file()
 
+
+def test_cache_benefit_center_links_capacity(tmp_path):
+    """The two report centres are first-class siblings on one server: the
+    cache-benefit index.html carries the switcher with itself active and a
+    pointer to whatever capacity runs exist on disk."""
+    cb = cs.cb
+    cb.emit_index(tmp_path)
+    html = (tmp_path / "index.html").read_text(encoding="utf-8")
+    assert '<span class="on">缓存收益阶梯</span>' in html
+    assert "./capacity-index.html" in html
+    assert "暂无运行" in html                      # empty-series pointer
+    jp = tmp_path / "e2e-capacity-S2.json"
+    jp.write_text(json.dumps({"stamp": "S2", "endpoint": "http://e:1",
+                              "concurrency": [1, 64],
+                              "scenarios": {"coding": {"label": "编程"}},
+                              "cells": {"a": {}, "b": {"beyond": 1}}}),
+                  encoding="utf-8")
+    cb.emit_index(tmp_path)
+    html = (tmp_path / "index.html").read_text(encoding="utf-8")
+    assert "最近 S2" in html and "并发 1/64" in html and "⚠1" in html
 
 # -------------------------------------------------------------------- cli ---
 def test_resolve_scenarios_aliases_and_all():

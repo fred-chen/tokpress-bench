@@ -67,6 +67,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 KVPRESS = ROOT / "kvpress"
+
+import importlib.util as _ilu  # noqa: E402  (sibling, shared report-series helpers)
+_spec = _ilu.spec_from_file_location("report_series", Path(__file__).resolve().parent / "report_series.py")
+report_series = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(report_series)
 RUNS = ROOT / "runs"
 
 LAYERS = ("device", "host", "storage")
@@ -1801,6 +1806,13 @@ ul { padding-left: 22px; }
             padding: 9px 16px; border-radius: 8px; font-weight: 600; }
 .banner a:hover { background: #1f57d0; }
 .meta { color: #57606a; font-size: 13px; }
+.series { display: flex; gap: 10px; flex-wrap: wrap; margin: 14px 0 2px; }
+.series a, .series .on { padding: 7px 14px; border-radius: 999px;
+            font-weight: 600; font-size: 14px; }
+.series a { background: #eef2f8; color: #2f6feb;
+            border: 1px solid #d0d7de; }
+.series a:hover { background: #dde7f6; text-decoration: none; }
+.series .on { background: #2f6feb; color: #fff; }
 @media (prefers-color-scheme: dark) {
   body { background: #0d1117; color: #e6edf3; }
   th { background: #1d2733; } th, td { border-color: #30363d; }
@@ -1808,6 +1820,10 @@ ul { padding-left: 22px; }
   code { background: #21262d; } .meta { color: #8b949e; }
   a { color: #58a6ff; }
   .chart { border-color: #30363d; background: #0d1117; }
+  .series a { background: #16202c; color: #58a6ff;
+              border-color: #30363d; }
+  .series a:hover { background: #1d2b3d; }
+  .series .on { background: #2f6feb; color: #fff; }
 }
 """
 
@@ -1842,8 +1858,9 @@ def emit_html(stamp: str, args, md: str, out_md: Path, out_json: Path,
     doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
            "<meta name=viewport content='width=device-width,initial-scale=1'>"
            "<title>e2e cache benefit — %s</title><style>%s</style></head>"
-           "<body>%s\n%s\n</body></html>"
-           % (stamp, HTML_CSS, banner, body))
+           "<body>%s\n%s\n%s\n</body></html>"
+           % (stamp, HTML_CSS, report_series.switcher_bar("cache-benefit"),
+              banner, body))
     path = out_md.with_suffix(".html")
     path.write_text(doc, encoding="utf-8")
     return path
@@ -1903,7 +1920,9 @@ def emit_index(runs_dir: Path, current_md: Optional[Path] = None,
                current_json: Optional[Path] = None) -> Path:
     """runs/index.html -- the report center http.server serves at `/`:
     the latest run rendered inline, then a history table linking every
-    past run (view HTML/MD, download MD/JSON)."""
+    past run (view HTML/MD, download MD/JSON).  A switcher bar links the
+    parallel capacity-sweep centre (report_series), so both e2e reports
+    are first-class citizens of the same server."""
     hist = collect_history(runs_dir)
     latest_md = current_md if (current_md and current_md.is_file()) else None
     if latest_md is None:
@@ -1971,13 +1990,15 @@ def emit_index(runs_dir: Path, current_md: Optional[Path] = None,
     doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
            "<meta name=viewport content='width=device-width,initial-scale=1'>"
            "<title>e2e 缓存收益 · 报告中心</title><style>%s</style></head>"
-           "<body><h1>e2e 缓存收益 · 报告中心</h1>"
+           "<body>%s<h1>e2e 缓存收益 · 报告中心</h1>%s"
            '<div class="meta">服务器根目录 <code>runs/</code> · 共 %d 次运行'
            " · 生成于 %s</div>"
            "<h2>最近一次运行：%s</h2>%s%s"
            "<h2>历史结果（新 → 旧，共 %d 次）</h2>%s"
            "</body></html>"
-           % (HTML_CSS, len(hist), time.strftime("%Y-%m-%d %H:%M:%S"),
+           % (HTML_CSS, report_series.switcher_bar("cache-benefit"),
+              report_series.capacity_pointer(runs_dir),
+              len(hist), time.strftime("%Y-%m-%d %H:%M:%S"),
               html_mod.escape(latest_stamp), banner, body, len(hist), table))
     path = runs_dir / "index.html"
     path.write_text(doc, encoding="utf-8")
