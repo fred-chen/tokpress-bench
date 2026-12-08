@@ -356,6 +356,9 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
     chunk = max(1, int(args.warm_chunk))
     reps = max(1, int(args.repeats))
     chains: List[Dict[str, Any]] = []
+    # --resume: cells already measured in the earlier run are carried over,
+    # so they must not appear in the plan at all (no purge, no warm, no wave)
+    skip = getattr(args, "skip_cells", None) or set()
 
     for wid, wl in args.workloads.items():
         per_request = int(wl["prompt"]) + int(wl["decode"])
@@ -364,6 +367,8 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
         jobs: Dict[Tuple[int, int], List[str]] = {}
         for profile in args.profiles:
             for conc in args.concurrency:
+                if (wid, profile, conc) in skip:
+                    continue
                 # flat mode measures the wave itself: no prefix is warmed,
                 # so K=0 and the chain rule gives every cell its own cold
                 # reset (nothing may hit -- that is the point of the curve)
@@ -734,6 +739,8 @@ def summarise_cell(cell: str, profile: str, scenario: Optional[str],
 
 
 def _reuse_tag(cell: Dict[str, Any]) -> str:
+    if cell.get("origin"):
+        return "沿用 %s" % cell["origin"]
     """Where the measured wave's KV came from: a fresh cold reset, an
     inherited chain state, and whether one wave served several deployments."""
     bits = []
@@ -775,6 +782,18 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     A(lines, "")
 
     # ---- 0. verdict + capacity derivation --------------------------------
+    runs_hist = list(getattr(args, "resume_from", None) or [])
+    kept = int(getattr(args, "kept_cells", 0) or 0)
+    if runs_hist and kept:
+        A(lines, "- **本运行含补跑合并**：沿用 %s 的 %d 格 + 本次新测 %d 格。"
+          "沿用格的证据文件（`*.analysis.json`）时间戳属于原运行；两次运行的容"
+          "量口径、端点与形态完全一致才允许合并（不一致会直接拒跑）。§6 的"
+          "「波次来源」列把沿用格标成 `沿用 <stamp>`。"
+          % ("、".join("%s（%s，%d 格）" % (r["stamp"], r.get("at") or "—",
+                                        r.get("cells") or 0)
+                   for r in runs_hist), kept,
+             len(cells) - kept))
+        A(lines, "")
     A(lines, "## 0. 速览：%s" % ("实测汇总（未分层）" if flat_mode else
                                 "每一档能撑住多少并发"))
     A(lines, "")
@@ -969,6 +988,11 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
           "一次冷重置**，这是语义要求而非浪费：任何残留副本都会污染下一个并发"
           "档。tier 归属照实记录，只当「清理是否彻底」的证据，不作层级结论；"
           "跨运行比较用 `--compare`。")
+    if runs_hist and kept:
+        A(lines, "- **补跑（`--resume`）只跑缺的格**：沿用格不进规划，所以没有"
+              " purge、没有预热、没有波。链式复用**只在本次新测的格之间**成立——"
+              "沿用格背后的引擎状态早已不在，它们不提供任何可继承的 KV，因此每"
+              "条新链照例从一次真实冷重置开始。")
     A(lines, "- 每格流程：并发 C 的测量轮请求数据集行 `[0,C)`；该格要求行 "
       "`[0,K)` 常驻、行 `[K,C)` **从未算过**（K = 容量折算的预热行数）。"
       "预热带 **prefill-only**（`--decode-tokens 1`，命中只依赖前缀 KV），"
@@ -1727,6 +1751,8 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "label": (getattr(args, "run_label", None) or ""),
         "chains": list(getattr(args, "chain_plan", None) or []),
         "unmatchable": dict(getattr(args, "unmatchable", None) or {}),
+        "resumed_runs": list(getattr(args, "resume_from", None) or []),
+        "kept_cells": int(getattr(args, "kept_cells", 0) or 0),
         "charts": list(charts),
         "cells": {c["cell"]: c for c in cells},
     }
@@ -1817,6 +1843,94 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
         a.unmatchable = {w["id"]: aligned for w, aligned
                          in degenerate_workloads(a.caps, a.workloads)}
     return a
+
+
+def _cell_key(row: Dict[str, Any]) -> Tuple[Any, str, int]:
+    return (row.get("workload"), row.get("profile"), int(row["conc"]))
+
+
+def load_resume(args) -> None:
+    """`--resume <run>`: continue an existing run instead of repeating it.
+
+    Cells that already have a measurement are carried over untouched; only
+    the missing ones (a concurrency point that was left out, a workload or a
+    tier added later) get executed, and the report is rewritten under the
+    SAME stamp so the series keeps one entry per experiment.
+
+    Carrying data over is only honest when both halves describe the same
+    experiment, so the capacity regime is compared field by field and a
+    difference is refused rather than silently blended: mixing two K
+    derivations, two endpoints or flat with tiered into one ladder would
+    produce a curve that no single engine configuration ever produced.
+    """
+    path = Path(str(args.resume))
+    if not path.is_file() and "/" not in str(args.resume):
+        path = RUNS / ("e2e-capacity-%s.json" % args.resume)
+    if not path.is_file():
+        _die("--resume 找不到运行文件：%s（给 JSON 路径或 stamp）"
+             % args.resume)
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:                          # noqa: BLE001
+        _die("--resume 读不了 %s：%s" % (path, exc))
+    if not str(doc.get("schema", "")).startswith("kvpress.e2e.capacity-sweep/"):
+        _die("%s 不是 capacity-sweep 的运行 JSON" % path.name)
+    if doc.get("kind") == "compare":
+        _die("%s 是对比报表，不能被补跑" % path.name)
+    old_rows = [r for r in (doc.get("cells") or {}).values()
+                if (r.get("measure") or {}).get("requests")]
+    if not old_rows:
+        _die("%s 没有可沿用的测量（0 格）" % path.name)
+
+    bad: List[str] = []
+    if doc.get("endpoint") != args.endpoint:
+        bad.append("端点 %s → %s" % (doc.get("endpoint"), args.endpoint))
+    if bool(doc.get("flat")) != bool(args.flat):
+        bad.append("形态 %s → %s" % ("分层" if doc.get("flat") else "直跑",
+                                  "分层" if args.flat else "直跑"))
+    if float(doc.get("safety") or 0) != float(args.safety):
+        bad.append("安全系数 %s → %s" % (doc.get("safety"), args.safety))
+    if (doc.get("capacity_override") or None) != (args.capacity or None):
+        bad.append("容量覆盖 %s → %s"
+                   % (doc.get("capacity_override"), args.capacity))
+    old_caps = doc.get("capacities") or {}
+    for tier in ("device_tokens", "host_tokens", "storage_tokens"):
+        if old_caps.get(tier) != args.caps.get(tier):
+            bad.append("%s %s → %s" % (tier, old_caps.get(tier),
+                                       args.caps.get(tier)))
+    for row in old_rows:
+        wid = row.get("workload")
+        wl = (args.workloads or {}).get(wid)
+        if not wl:
+            continue
+        m = row.get("measure") or {}
+        old_pr = int(m.get("prompt_tokens") or 0)
+        if old_pr and wl["prompt"] and old_pr != wl["prompt"]:
+            bad.append("负载 %s 的前缀长度 %d → %d"
+                       % (wid, old_pr, wl["prompt"]))
+    if bad:
+        _die("无法补跑 %s：口径已变（%s）。把两套阈值/两台引擎并到一条阶梯上会"
+             "得到任何一次引擎配置都没真正跑出来的曲线；请开一次新的运行，再用 "
+             "--compare 做跨运行对比" % (path.name, "；".join(bad)))
+
+    if str(doc.get("version") or "") != str(args.caps.get("version") or ""):
+        log("NOTE: 沿用格的引擎版本是 %s，本次是 %s（容量口径一致，K 不受影响）"
+            % (doc.get("version"), args.caps.get("version")))
+    reps = max(1, int(args.repeats))
+    thin = [r for r in old_rows if len(r.get("rep_kinds") or []) < reps]
+    if thin and reps > 1:
+        log("NOTE: %d 个沿用格的重复波少于本次要求的 %d 次，不补测重复波；"
+            "要重测请开新运行" % (len(thin), reps))
+
+    args.resume_stamp = str(doc.get("stamp") or path.stem.replace(
+        "e2e-capacity-", ""))
+    args.resume_rows = old_rows
+    args.resume_from = (list(doc.get("resumed_runs") or []) + [
+        {"stamp": args.resume_stamp,
+         "cells": len(old_rows),
+         "at": doc.get("generated_at") or ""}])[-8:]
+    if not (args.run_label or ""):
+        args.run_label = doc.get("label") or ""
 
 
 def normalise_doc_profiles(doc: Dict[str, Any]) -> Dict[str, Any]:
@@ -2172,6 +2286,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--baseline", default=None, metavar="NAME",
                     help="series --compare computes deltas against (series "
                          "name or stamp; default: the first input file)")
+    ap.add_argument("--resume", default=None, metavar="RUN",
+                    help="continue an existing run (JSON path or stamp) "
+                         "instead of repeating it: cells already measured are "
+                         "carried over untouched and only the missing ones "
+                         "(a concurrency point left out, a workload or tier "
+                         "added later) are executed, into the SAME stamp.  "
+                         "Refused when the capacity regime, endpoint or "
+                         "flat/tiered mode differs -- that data belongs in a "
+                         "new run compared with --compare")
     ap.add_argument("--render-only", type=Path, default=None, metavar="JSON",
                     help="re-render a saved run's report offline")
     args = ap.parse_args(argv)
@@ -2185,6 +2308,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.tiers:
             _die("--compare 只读文件，不接受 --tiers（形态由各输入 JSON 自己"
                  "记录）")
+        if args.resume:
+            _die("--compare 与 --resume 互斥：前者合并多次运行，后者补跑一次")
         return compare_runs(args.compare, args.baseline, args.run_label)
 
     # config / endpoint / dataset
@@ -2235,8 +2360,32 @@ def main(argv: Optional[List[str]] = None) -> int:
     resolve_coverage(args)          # scenarios vs manual lengths (see above)
 
     caps, source = probe_capacities(args.endpoint, offline=args.dry_plan)
+
     args.caps = caps
     args.capacity_source = source
+
+    if args.resume:
+        load_resume(args)
+        # the carried cells widen the reported grid (and the axes the report
+        # iterates), but never the plan: they are in skip_cells below
+        carried = {r["profile"] for r in args.resume_rows}
+        args.profiles = ([x for x in PROFILE_ORDER if x in carried
+                          or x in args.profiles]
+                         + (["live"] if "live" in carried else []))
+        for r in args.resume_rows:
+            wid = r["workload"]
+            if wid and wid not in args.workloads:
+                m = r.get("measure") or {}
+                args.workloads[wid] = {
+                    "id": wid, "scenario": r.get("scenario"),
+                    "label": workload_label(r.get("scenario"),
+                                            int(m.get("prompt_tokens") or 0),
+                                            int(m.get("decode_tokens") or 0)),
+                    "prompt": int(m.get("prompt_tokens") or 0),
+                    "decode": int(m.get("decode_tokens") or 0)}
+        args.concurrency = sorted(set(args.concurrency) | {
+            int(r["conc"]) for r in args.resume_rows})
+        args.skip_cells = {_cell_key(r) for r in args.resume_rows}
 
     # Unmatchable prefixes are a RESULT, not a refusal: on this engine a
     # page-aligned prefix <= chunked_prefill_size matches zero tokens in
@@ -2255,7 +2404,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "结论（纯重算基线）；想看拐点用 ≥ 2×chunk（%d）的前缀。"
             % (2 * chunk))
 
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    stamp = getattr(args, "resume_stamp", None) or time.strftime(
+        "%Y%m%d-%H%M%S", time.localtime())
     chains = plan_chains(args, stamp)
     steps = _flatten(chains)
     reps = max(1, int(args.repeats))
@@ -2275,6 +2425,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "warm counts below assume every profile can hold all "
                 "concurrency.  Pass --capacity device=N,host=N,storage=N (or "
                 "run a real sweep once) for exact numbers.")
+        if getattr(args, "resume_rows", None):
+            log("# 补跑 %s：沿用已有 %d 格（不重跑），本次待跑 %d 格"
+                % (args.resume_stamp, len(args.resume_rows), len(cells)))
+            if not cells:
+                log("# 网格已全部有数据，无需补跑")
         _print_dry_plan(args, cells, steps, chains)
         return 0
 
@@ -2485,6 +2640,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                              inherited=bucket.get("inherited"))
         row["rep_kinds"] = list(bucket.get("rep_kinds") or [])
         ordered.append(row)
+    carried: List[Dict[str, Any]] = []
+    if getattr(args, "resume_rows", None):
+        # rows from the earlier run, tagged so §6 can say where each number
+        # came from; a cell measured twice (should not happen: the planner
+        # skipped them) is won by this run's fresher measurement
+        fresh = {r["cell"] for r in ordered}
+        for row in args.resume_rows:
+            if row["cell"] in fresh:
+                continue
+            row = dict(row)
+            row["origin"] = args.resume_stamp
+            carried.append(row)
+        log("[capacity] 补跑合并：沿用 %s 的 %d 格 + 本次新测 %d 格"
+            % (args.resume_stamp, len(carried), len(ordered)))
+        ordered = carried + ordered
+    args.kept_cells = len(carried)
     if not ordered:
         _die("没有任何测量波完成（0 格）：中止，不产出空报告。\n"
              "线索见上方日志（预热门归属/门禁/引擎拒绝）。数据文件仍在 "

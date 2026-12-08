@@ -1165,17 +1165,19 @@ def test_tiers_flag_and_its_contradictions(tmp_path, monkeypatch, capsys):
 
 
 def _write_run(tmp_path, name, concs, prompt, ttft0, flat=True, label="",
-               endpoint="http://ai4090:30000"):
+               endpoint="http://ai4090:30000", safety=0.9, caps=None,
+               decode=1):
     wid = cs.workload_id(None, prompt, 1)
     cells = {}
     for c in concs:
         prof = "live" if flat else "device"
-        cell = "%s-len%sxc%sxd1" % (prof, prompt, c)
+        cell = "%s-len%sxc%sxd%s" % (prof, prompt, c, decode)
         cells[cell] = {
             "cell": cell, "scenario": None, "workload": wid, "profile": prof,
-            "conc": c, "warm_target": 0 if flat else 1, "hits": 0,
+            "conc": c, "warm_target": 0 if flat else min(c, 1), "hits": 0,
             "beyond": 0, "false_hits": [],
             "measure": {"requests": c, "prompt_tokens": prompt,
+                        "decode_tokens": decode,
                         "ttft_mean_ms": ttft0 * c, "wall_mean_ms": ttft0 * c,
                         "decode_tps_mean": 50.0, "agg_tps": 1000.0,
                         "tier_counts": {"miss": c},
@@ -1183,6 +1185,11 @@ def _write_run(tmp_path, name, concs, prompt, ttft0, flat=True, label="",
     doc = {"schema": cs.SCHEMA, "stamp": name, "endpoint": endpoint,
            "engine": "sglang", "version": "0.5.20", "flat": flat,
            "label": label, "cells": cells,
+           "capacities": dict(caps if caps is not None else CAPS),
+           "safety": safety, "capacity_override": None, "settle": 5,
+           "grace": 30, "warm_chunk": 8, "warm_cap": None,
+           "generated_at": "2026-12-08T14:45:41",
+           "profiles": ["live"] if flat else list(cs.PROFILE_ORDER),
            "workloads": {wid: {"id": wid, "scenario": None, "label": "自定义 %d×1 tok" % prompt,
                                "prompt": prompt, "decode": 1}}}
     (tmp_path / ("e2e-capacity-%s.json" % name)).write_text(
@@ -1336,3 +1343,186 @@ def test_legacy_payloads_normalise_to_the_current_vocabulary(tmp_path,
     args = cs._args_from_doc(doc)
     assert args.profiles == ["device", "host", "storage"]
     assert cs.parse_cell(cell)[1] == "device"
+
+
+# ------------------------------------------------------------- resume --
+def _resume_args(monkeypatch, tmp_path, caps=None):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    monkeypatch.setattr(cs, "probe_capacities",
+                        lambda ep, **kw: (dict(caps or CAPS), "fake"))
+    monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
+
+
+def test_resume_plans_only_the_missing_cells(tmp_path, monkeypatch, capsys):
+    """Concurrency was left out of the first grid: --resume must run just the
+    holes and say so, with no purge/warm/wave for the carried cells."""
+    _resume_args(monkeypatch, tmp_path)
+    old = _write_run(tmp_path, "OLDGRID", [1, 2, 4], 16385, 100.0, flat=False)
+    capsys.readouterr()
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                  "--resume", str(old), "--tiers", "device",
+                  "--prompt-tokens", "16385", "--decode-tokens", "1",
+                  "--concurrency", "1,2,4,8,16"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "沿用已有 3 格（不重跑），本次待跑 2 格" in out
+    assert "c8" in out and "c16" in out and "c1 " not in out
+
+
+def test_resume_merges_into_the_same_stamp(tmp_path, monkeypatch, capsys):
+    _resume_args(monkeypatch, tmp_path)
+    old = _write_run(tmp_path, "MERGE1", [1, 2], 16385, 100.0, flat=False)
+    capsys.readouterr()
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            return {}
+        return _mk_meas(step["n"], tiers=["device"] * step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(old),
+                  "--tiers", "device", "--prompt-tokens", "16385",
+                  "--decode-tokens", "1", "--concurrency", "1,2,4"])
+    assert rc == 0
+    doc = json.loads((tmp_path / "e2e-capacity-MERGE1.json")
+                     .read_text(encoding="utf-8"))
+    rows = doc["cells"]
+    assert doc["stamp"] == "MERGE1" and doc["kept_cells"] == 2
+    assert len(rows) == 3                       # 2 carried + 1 new
+    carried = [r for r in rows.values() if r.get("origin")]
+    assert {r["conc"] for r in carried} == {1, 2}
+    assert all(r["origin"] == "MERGE1" for r in carried)
+    assert doc["resumed_runs"] and doc["resumed_runs"][0]["stamp"] == "MERGE1"
+    md = (tmp_path / "e2e-capacity-MERGE1.md").read_text(encoding="utf-8")
+    assert "本运行含补跑合并" in md
+    assert "补跑（`--resume`）只跑缺的格" in md
+    assert "沿用 MERGE1" in md                   # §6 wave-source column
+    assert ("补跑合并：沿用 MERGE1 的 2 格 + 本次新测 1 格"
+            in capsys.readouterr().out)        # capacity log writes to stdout
+
+
+def test_resume_refuses_a_changed_regime(tmp_path, monkeypatch, capsys):
+    """Two K derivations must not share one ladder: different endpoint,
+    safety, capacity or flat/tiered mode are all refused."""
+    _resume_args(monkeypatch, tmp_path)
+    a = _write_run(tmp_path, "EP", [1], 16385, 100.0, flat=False)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        cs.main(["--endpoint", "http://other:30000", "--resume", str(a),
+                 "--tiers", "device", "--prompt-tokens", "16385",
+                 "--decode-tokens", "1", "--concurrency", "1,2"])
+    assert e.value.code == 2
+    err = capsys.readouterr().err
+    assert "口径已变" in err and "端点" in err and "--compare" in err
+
+    b = _write_run(tmp_path, "SAFE", [1], 16385, 100.0, flat=False,
+                   safety=0.7)
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(b),
+                 "--tiers", "device", "--prompt-tokens", "16385",
+                 "--decode-tokens", "1", "--concurrency", "1,2"])
+    assert "安全系数" in capsys.readouterr().err
+
+    # engine grew its host pool since: same flag, different K regime
+    grown = dict(CAPS)
+    grown["host_tokens"] = 999999.0
+    _resume_args(monkeypatch, tmp_path, caps=grown)
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(a),
+                 "--tiers", "device", "--prompt-tokens", "16385",
+                 "--decode-tokens", "1", "--concurrency", "1,2"])
+    assert "host_tokens" in capsys.readouterr().err
+
+
+def test_resume_refuses_mixing_flat_with_tiered(tmp_path, monkeypatch,
+                                                capsys):
+    _resume_args(monkeypatch, tmp_path)
+    flat = _write_run(tmp_path, "FLAT1", [1, 2], 16385, 100.0, flat=True)
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(flat),
+                 "--tiers", "device", "--prompt-tokens", "16385",
+                 "--decode-tokens", "1", "--concurrency", "1,2,4"])
+    assert "形态" in capsys.readouterr().err
+
+
+def test_resume_accepts_a_bare_stamp(tmp_path, monkeypatch, capsys):
+    _resume_args(monkeypatch, tmp_path)
+    _write_run(tmp_path, "BARE1", [1, 2], 16385, 100.0, flat=False)
+    capsys.readouterr()
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                  "--resume", "BARE1", "--tiers", "device",
+                  "--prompt-tokens", "16385", "--decode-tokens", "1",
+                  "--concurrency", "1,2,4"])
+    assert rc == 0
+    assert "本次待跑 1 格" in capsys.readouterr().out
+
+
+def test_resume_with_nothing_left_to_run_renders_the_merged_report(
+        tmp_path, monkeypatch, capsys):
+    """A no-op resume must not die with '0 cells': the carried data alone is
+    a complete report."""
+    _resume_args(monkeypatch, tmp_path)
+
+    def boom(*a, **k):
+        raise AssertionError("nothing left to run -> no kvpress call")
+
+    monkeypatch.setattr(cs.subprocess, "run", boom)
+    old = _write_run(tmp_path, "DONE1", [1, 2, 4], 16385, 100.0, flat=False)
+    capsys.readouterr()
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(old),
+                  "--tiers", "device", "--prompt-tokens", "16385",
+                  "--decode-tokens", "1", "--concurrency", "1,2,4"])
+    assert rc == 0
+    doc = json.loads((tmp_path / "e2e-capacity-DONE1.json")
+                     .read_text(encoding="utf-8"))
+    assert doc["kept_cells"] == 3 and len(doc["cells"]) == 3
+    merged_md = (tmp_path / "e2e-capacity-DONE1.md").read_text(encoding="utf-8")
+    assert "本运行含补跑合并" in merged_md
+
+
+def test_resume_can_add_a_workload_to_the_same_run(tmp_path, monkeypatch,
+                                                   capsys):
+    _resume_args(monkeypatch, tmp_path)
+    old = _write_run(tmp_path, "ADDW", [1], 16385, 100.0, flat=False)
+    capsys.readouterr()
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            return {}
+        return _mk_meas(step["n"], tiers=["device"] * step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    # same endpoint/regime, second length added
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(old),
+                  "--tiers", "device", "--prompt-tokens", "16385,32001",
+                  "--decode-tokens", "1", "--concurrency", "1"])
+    assert rc == 0
+    doc = json.loads((tmp_path / "e2e-capacity-ADDW.json")
+                     .read_text(encoding="utf-8"))
+    assert len(doc["workloads"]) == 2 and len(doc["cells"]) == 2
+    md = (tmp_path / "e2e-capacity-ADDW.md").read_text(encoding="utf-8")
+    assert "32001" in md and "沿用 ADDW" in md
+
+
+def test_resume_rejects_a_compare_report_and_unknown_file(tmp_path,
+                                                          monkeypatch,
+                                                          capsys):
+    _resume_args(monkeypatch, tmp_path)
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                 "--resume", "NO-SUCH-RUN"])
+    assert "找不到运行文件" in capsys.readouterr().err
+    cmp_json = tmp_path / "e2e-capacity-cmp-X.json"
+    cmp_json.write_text(json.dumps({"schema": cs.SCHEMA,
+                                    "kind": "compare", "cells": {}}),
+                        encoding="utf-8")
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                 "--resume", str(cmp_json)])
+    assert "不能被补跑" in capsys.readouterr().err
