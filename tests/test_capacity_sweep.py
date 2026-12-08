@@ -1086,3 +1086,182 @@ def test_chain_ids_match_the_chain_that_owns_them():
     # the inherited wave of ch0 keeps ch0's prefix, not ch1's
     w16 = chains[0]["waves"][1]
     assert w16["inherited"] and w16["step"]["label"].count("ch1") == 0
+
+
+# ------------------------------------------------------ flat mode / compare --
+def test_parse_cell_rejects_unknown_profiles():
+    import pytest
+    with pytest.raises(ValueError):
+        cs.parse_cell("coding-hypothetical-len56000xc1xd700")
+    assert cs.parse_cell("live-len16385xc4xd1") == (None, "live", 16385, 4, 1)
+    assert cs.parse_cell("coding-live-len56000xc8xd700")[1] == "live"
+
+
+def test_flat_mode_collapses_the_axis(tmp_path, monkeypatch, capsys):
+    """--no-tiers: no K, no warm phase, one cold reset per cell (K >= M only
+    holds when nothing has been touched), deployment axis = one live entry."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    monkeypatch.setattr(cs, "probe_capacities",
+                        lambda ep, **kw: (dict(CAPS), "fake"))
+    monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
+    capsys.readouterr()
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                  "--no-tiers", "--scenario", "coding",
+                  "--concurrency", "1,4"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "live" in cs.PROFILES
+    assert "冷重置 2 次（逐格 2）" in out        # nothing can be inherited
+    assert "增量预热 0 行" in out
+    assert "warm=0" in out
+
+
+def test_flat_mode_rejects_contradictory_flags(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs, "probe_capacities",
+                        lambda ep, **kw: (dict(CAPS), "fake"))
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                 "--no-tiers", "--profiles", "hbm"])
+    assert e.value.code == 2
+    assert "--no-tiers 与 --profiles 冲突" in capsys.readouterr().err
+
+
+def _write_run(tmp_path, name, concs, prompt, ttft0, flat=True, label="",
+               endpoint="http://ai4090:30000"):
+    wid = cs.workload_id(None, prompt, 1)
+    cells = {}
+    for c in concs:
+        prof = "live" if flat else "hbm"
+        cell = "%s-len%sxc%sxd1" % (prof, prompt, c)
+        cells[cell] = {
+            "cell": cell, "scenario": None, "workload": wid, "profile": prof,
+            "conc": c, "warm_target": 0 if flat else 1, "hits": 0,
+            "beyond": 0, "false_hits": [],
+            "measure": {"requests": c, "prompt_tokens": prompt,
+                        "ttft_mean_ms": ttft0 * c, "wall_mean_ms": ttft0 * c,
+                        "decode_tps_mean": 50.0, "agg_tps": 1000.0,
+                        "tier_counts": {"miss": c},
+                        "analysis_path": "runs/x.analysis.json"}}
+    doc = {"schema": cs.SCHEMA, "stamp": name, "endpoint": endpoint,
+           "engine": "sglang", "version": "0.5.20", "flat": flat,
+           "label": label, "cells": cells,
+           "workloads": {wid: {"id": wid, "scenario": None, "label": "自定义 %d×1 tok" % prompt,
+                               "prompt": prompt, "decode": 1}}}
+    (tmp_path / ("e2e-capacity-%s.json" % name)).write_text(
+        json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    return tmp_path / ("e2e-capacity-%s.json" % name)
+
+
+def test_compare_merges_runs_with_deltas(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    a = _write_run(tmp_path, "RUN-A", [1, 2, 4], 16385, 100.0, label="on")
+    b = _write_run(tmp_path, "RUN-B", [1, 2, 4], 16385, 200.0, label="off")
+    assert cs.compare_runs([a, b], None, "hicache 对照") == 0
+    md = next(p for p in tmp_path.glob("e2e-capacity-cmp-*.md")
+              ).read_text(encoding="utf-8")
+    assert "# hicache 对照" in md
+    assert "| on（基准） | off |" in md          # named series, baseline first
+    assert "`+100%`" in md                       # TTFT doubled vs baseline
+    assert "运行清单" in md and "直跑（未分层）" in md
+    assert "每请求平均 TTFT" in md and "命中缓存的请求数" in md
+    assert "0/1" in md                           # hits column
+    payload = json.loads(next(tmp_path.glob("e2e-capacity-cmp-*.json")
+                              ).read_text(encoding="utf-8"))
+    assert payload["kind"] == "compare" and payload["baseline"] == "on"
+    assert [r["name"] for r in payload["runs"]] == ["on", "off"]
+    assert (tmp_path / "capacity-index.html").is_file()
+
+
+def test_compare_flags_incomparability_and_prunes_empty_columns(tmp_path,
+                                                                monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    a = _write_run(tmp_path, "A", [1, 2, 4], 16385, 100.0, label="a")
+    b = _write_run(tmp_path, "B", [1, 2], 8192, 100.0, label="b",
+                   endpoint="http://other:30000")
+    cs.compare_runs([a, b], "b", None)
+    md = next(tmp_path.glob("e2e-capacity-cmp-*.md")).read_text(encoding="utf-8")
+    assert "端点不同" in md                         # different engines
+    assert "整列略去" in md                         # no shared workload
+    assert "只有 a 有数据" in md or "只有 b 有数据" in md
+
+
+def test_compare_refuses_bad_inputs(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    a = _write_run(tmp_path, "A", [1], 16385, 100.0)
+    with pytest.raises(SystemExit):
+        cs.compare_runs([a], None, None)             # a single run
+    with pytest.raises(SystemExit):
+        cs.compare_runs([a, tmp_path / "nope.json"], None, None)
+    empty = tmp_path / "e2e-capacity-EMPTY.json"
+    empty.write_text(json.dumps({"schema": cs.SCHEMA, "stamp": "EMPTY",
+                                 "cells": {}}), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        cs.compare_runs([a, empty], None, None)      # 0-cell run
+    # baseline that is not among the inputs
+    b = _write_run(tmp_path, "B", [1], 16385, 100.0)
+    with pytest.raises(SystemExit):
+        cs.compare_runs([a, b], "nope", None)
+
+
+def test_compare_never_touches_the_engine(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+
+    def boom(*a, **k):
+        raise AssertionError("compare must not send engine traffic")
+
+    monkeypatch.setattr(cs.subprocess, "run", boom)
+    a = _write_run(tmp_path, "A", [1, 2], 16385, 100.0, label="a")
+    b = _write_run(tmp_path, "B", [1, 2], 16385, 150.0, label="b")
+    assert cs.compare_runs([a, b], None, None) == 0
+
+
+def test_centre_lists_compare_reports(tmp_path):
+    rs = cs.rs
+    (tmp_path / "e2e-capacity-cmp-S1.json").write_text(json.dumps(
+        {"schema": cs.SCHEMA, "kind": "compare", "stamp": "cmp-S1",
+         "baseline": "on", "label": "hicache 对照",
+         "runs": [{"name": "on", "endpoint": "http://e:1"},
+                  {"name": "off", "endpoint": "http://e:1"}],
+         "cells": {}}), encoding="utf-8")
+    (tmp_path / "e2e-capacity-cmp-S1.md").write_text("# x\n", encoding="utf-8")
+    rows = rs.collect_capacity_runs(tmp_path)
+    assert rows[0]["detail"].startswith("对比 2 次运行 · 基准 on")
+    assert "hicache 对照" in rows[0]["detail"]
+
+
+def test_flat_run_reports_without_tier_claims(tmp_path, monkeypatch):
+    """The flat report must not borrow the tier narrative: no K, no capacity
+    derivation, no chain ledger -- and a verdict that only states what the
+    waves measured."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    monkeypatch.setattr(cs, "probe_capacities",
+                        lambda ep, **kw: (dict(CAPS), "fake"))
+    monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
+
+    def fake_run(args, step):
+        if step["kind"] == "control":
+            return {}
+        return _mk_meas(step["n"], tiers=["miss"] * step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--no-tiers",
+                  "--scenario", "coding", "--concurrency", "1,4"])
+    assert rc == 0
+    md = next(tmp_path.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
+    assert "直跑模式（`--no-tiers`）" in md
+    assert "—（不分层，不预热）" in md
+    assert "引擎现状（仅作记录" in md
+    assert "不分层直跑" in md                      # flat verdict
+    assert "容量推算依据" not in md               # no tier claim made
+    assert "执行策略：**逐格冷重置**" in md        # nothing could be reused
+    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json")
+                          ).read_text(encoding="utf-8"))
+    assert doc["flat"] is True and doc["profiles"] == ["live"]

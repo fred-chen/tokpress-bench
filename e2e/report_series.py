@@ -44,6 +44,21 @@ def _scan(runs_dir: Path, prefixes: List[str]) -> List[Dict[str, Any]]:
                 d = json.loads(jp.read_text(encoding="utf-8"))
             except Exception:                        # noqa: BLE001
                 d = {}
+            if d.get("kind") == "compare":
+                # a merged comparison report, not a single sweep
+                runs = d.get("runs") or []
+                out.append({
+                    "stamp": stamp,
+                    "endpoint": (runs[0].get("endpoint") if runs
+                                 else d.get("endpoint")) or "—",
+                    "runs_md": jp.with_suffix(".md"),
+                    "runs_html": jp.with_suffix(".html"),
+                    "runs_json": jp,
+                    "detail": "对比 %d 次运行 · 基准 %s%s" % (
+                        len(runs), d.get("baseline") or "—",
+                        " · %s" % d["label"] if d.get("label") else ""),
+                })
+                continue
             wls = d.get("workloads") or d.get("scenarios") or {}
             out.append({
                 "stamp": stamp,

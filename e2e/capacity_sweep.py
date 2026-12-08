@@ -46,6 +46,7 @@ import re
 import subprocess
 import sys
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -93,6 +94,14 @@ PROFILES: Dict[str, Dict[str, Any]] = {
            "budget": ("device", "host"), "color": "#2f6feb"},
     "l3": {"label": "HBM + L2 + L3", "tiers": ("device", "host", "storage"),
            "budget": ("device", "host", "storage"), "color": "#2da44e"},
+    # --no-tiers: no capacity emulation at all, one curve for whatever the
+    # engine is currently configured as.  Every tier counts as a hit, so the
+    # run makes no claim about WHICH level served it -- it only reports what
+    # the engine said, which is exactly what a manual A/B of engine settings
+    # needs.  Not in PROFILE_ORDER, so ordinary sweeps never pick it up.
+    "live": {"label": "当前部署（未分层）",
+             "tiers": ("device", "host", "storage"),
+             "budget": ("device", "host", "storage"), "color": "#8250df"},
 }
 PROFILE_ORDER = ("hbm", "l2", "l3")
 IDEAL_LABEL = "理想（全命中）"
@@ -102,6 +111,7 @@ IDEAL_COLOR = "#9aa4b2"
 # chart builders already know (they fall back to grey for unknown names).
 cb.CHART_COLORS.update({PROFILES[p]["label"]: PROFILES[p]["color"]
                         for p in PROFILE_ORDER})
+cb.CHART_COLORS[PROFILES["live"]["label"]] = PROFILES["live"]["color"]
 cb.CHART_COLORS[IDEAL_LABEL] = IDEAL_COLOR
 
 TIER_PREFIX = ("sglang:", "vllm:")
@@ -345,7 +355,11 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
         jobs: Dict[Tuple[int, int], List[str]] = {}
         for profile in args.profiles:
             for conc in args.concurrency:
-                k = resolve_warm(args, profile, conc, per_request)
+                # flat mode measures the wave itself: no prefix is warmed,
+                # so K=0 and the chain rule gives every cell its own cold
+                # reset (nothing may hit -- that is the point of the curve)
+                k = 0 if getattr(args, "flat", False) else resolve_warm(
+                    args, profile, conc, per_request)
                 jobs.setdefault((k, conc), []).append(
                     cell_name(wl, profile, conc))
 
@@ -529,10 +543,14 @@ def parse_cell(cell: str) -> Tuple[Optional[str], str, int, int, int]:
     """'coding-hbm-len56000xc8xd700' -> (coding, hbm, 56000, 8, 700).
     Manual (no scenario) cells start with the profile:
     'hbm-len51201xc8xd8' -> (None, hbm, 51201, 8, 8)."""
-    m = re.fullmatch(r"(?:([a-z]+)-)?(hbm|l2|l3)-len(\d+)xc(\d+)xd(\d+)",
-                     cell)
+    m = re.fullmatch(r"(?:([a-z]+)-)?(%s)-len(\d+)xc(\d+)xd(\d+)"
+                     % "|".join(PROFILES), cell)
     if not m:
-        return None, "hbm", 0, 0, 0
+        # Never guess: an earlier version fell back to ("hbm", 0, 0, 0), which
+        # turned every unknown profile (e.g. the --no-tiers "live" cells) into
+        # a silent hbm cell with concurrency 0.
+        raise ValueError("无法解析格名 %r：应为 [场景-]<profile>-len<p>xc<c>"
+                         "xd<d>，profile ∈ %s" % (cell, "/".join(PROFILES)))
     scen, profile, length, conc, decode = m.groups()
     return scen, profile, int(length), int(conc), int(decode)
 
@@ -753,12 +771,17 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     for wid, wl in args.workloads.items():
         pr = wl["prompt"] + wl["decode"]
         for profile in args.profiles:
-            k = _profile_k(args, profile, max(args.concurrency), pr)
-            ktxt = "不限" if k is None else str(k)
-            if k is not None and k >= max(args.concurrency):
-                ktxt = "%d（≥ 最大并发 %d，全覆盖）" % (k, max(args.concurrency))
+            if getattr(args, "flat", False):
+                ktxt, full = "—（不分层，不预热）", None
+            else:
+                k = _profile_k(args, profile, max(args.concurrency), pr)
+                ktxt = "不限" if k is None else str(k)
+                if k is not None and k >= max(args.concurrency):
+                    ktxt = "%d（≥ 最大并发 %d，全覆盖）" % (k,
+                                                    max(args.concurrency))
+                full = _full_served_upto(cells, wid, profile,
+                                         args.concurrency)
             top = _find_any(cells, wid, profile)
-            full = _full_served_upto(cells, wid, profile, args.concurrency)
             hits = top["hits"] if top else None
             reqs = top["measure"].get("requests") if top else None
             row = ([wl["label"]] if multi else []) + [
@@ -774,38 +797,60 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         for v in verdict:
             A(lines, v)
             A(lines, "")
-    A(lines, "**容量推算依据**")
-    A(lines, "")
-    wlist2 = list(args.workloads.values())
-    A(lines, "| 累计层级 | 可用 token | %s | 来源 |"
-      % " | ".join("折算前缀数（%s）" % w["label"] for w in wlist2))
-    A(lines, "|" + "---|" * (len(wlist2) + 3))
-    dev = args.caps.get("device_tokens")
-    host = args.caps.get("host_tokens")
-    sto = args.caps.get("storage_tokens")
-    cum = 0.0
-    rows = [("device (HBM)", dev, "`/server_info.max_total_num_tokens`"),
-            ("+ host (L2)", host, "`/metrics sglang:hicache_host_total_tokens`"),
-            ("+ storage (L3)", sto, "后端不上报总量（Mooncake 视作足够大）")]
-    for label, tok, src in rows:
-        if tok is not None:
-            cum += float(tok)
-            ttxt = _thousands(cum)
-            ks = [str(max(0, int(math.floor(args.safety * cum
-                                           / (w["prompt"] + w["decode"])))))
-                  for w in wlist2]
-        else:
-            ttxt = ("%s（累计）" % _thousands(cum)) if label.startswith("+") \
-                else "—"
-            ks = ["不限"] * len(wlist2)
-        A(lines, "| %s | %s | %s | %s |" % (label, ttxt, " | ".join(ks), src))
-    A(lines, "")
-    A(lines, "安全系数 %.2f（留出引擎自身开销与在飞 KV 的余量）。K 是**预热"
-      "目标**；实测命中数见 §4，越界即标 ⚠。" % args.safety)
-    A(lines, "")
+    flat = getattr(args, "flat", False)
+    if flat:
+        A(lines, "**引擎现状（仅作记录：直跑模式不按容量折算 K，也不预热任何"
+          "前缀）**")
+        A(lines, "")
+        A(lines, "| 累计层级 | 可用 token | 来源 |")
+        A(lines, "|---|---|---|")
+        for tier, src in (("device", "`/server_info.max_total_num_tokens`"),
+                          ("host", "`/metrics sglang:hicache_host_total_"
+                                   "tokens`"),
+                          ("storage", "后端不上报总量")):
+            tok = args.caps.get("%s_tokens" % tier)
+            A(lines, "| %s | %s | %s |"
+                % (tier, "unbounded (backend does not report)" if tok is None
+                   else _thousands(tok), src))
+        A(lines, "")
+    else:
+        A(lines, "**容量推算依据**")
+        A(lines, "")
+        wlist2 = list(args.workloads.values())
+        A(lines, "| 累计层级 | 可用 token | %s | 来源 |"
+          % " | ".join("折算前缀数（%s）" % w["label"] for w in wlist2))
+        A(lines, "|" + "---|" * (len(wlist2) + 3))
+        dev = args.caps.get("device_tokens")
+        host = args.caps.get("host_tokens")
+        sto = args.caps.get("storage_tokens")
+        cum = 0.0
+        rows = [("device (HBM)", dev,
+                 "`/server_info.max_total_num_tokens`"),
+                ("+ host (L2)", host,
+                 "`/metrics sglang:hicache_host_total_tokens`"),
+                ("+ storage (L3)", sto,
+                 "后端不上报总量（Mooncake 视作足够大）")]
+        for label, tok, src in rows:
+            if tok is not None:
+                cum += float(tok)
+                ttxt = _thousands(cum)
+                ks = [str(max(0, int(math.floor(args.safety * cum
+                                               / (w["prompt"]
+                                                  + w["decode"])))))
+                      for w in wlist2]
+            else:
+                ttxt = ("%s（累计）" % _thousands(cum)) \
+                    if label.startswith("+") else "—"
+                ks = ["不限"] * len(wlist2)
+            A(lines, "| %s | %s | %s | %s |"
+              % (label, ttxt, " | ".join(ks), src))
+        A(lines, "")
+        A(lines, "安全系数 %.2f（留出引擎自身开销与在飞 KV 的余量）。K 是**"
+          "预热目标**；实测命中数见 §4，越界即标 ⚠。" % args.safety)
+        A(lines, "")
     unm = getattr(args, "unmatchable", None) or {}
     unm = {w: a for w, a in unm.items() if w in args.workloads}
-    if unm:
+    if unm and not flat:
         A(lines, "**注意（不可命中负载）**：%s 的前缀在本引擎上不超出一个 "
           "prefill chunk，读侧匹配覆盖 `chunk × (⌈对齐长度/chunk⌉ − 1)` 恒为 "
           "0 ⇒ **三层皆不可命中**，所以三档部署的曲线必然重合、看不到拐点。"
@@ -814,6 +859,12 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
           % "、".join("%s（对齐 %d）" % (args.workloads[w]["label"], a)
                       for w, a in unm.items()))
         A(lines, "")
+    elif unm and flat:
+        A(lines, "**注意**：%s 的前缀不超过一个 prefill chunk；直跑模式不看"
+          "命中，指标照常统计。"
+          % "、".join(args.workloads[w]["label"] for w in unm))
+        A(lines, "")
+
 
     # ---- 1..3 per-request metrics ----------------------------------------
     _metric_block(lines, args, cells, charts, stamp,
@@ -892,12 +943,22 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "互斥，长度自带，K 按各自长度分别折算）",
          "场景自带上下文与 decode 长度。" if args.mode == "scenario"
          else "每个长度组合是独立的工作负载，各自一份 K 与一组曲线。"))
+    if getattr(args, "flat", False):
+        A(lines, "- **直跑模式（`--no-tiers`）**：不折算 K、不预热。每格 = "
+          "`drop_cache --include-storage` → grace → 一次并发 C 的波（C 个绝不"
+          "相同的前缀）。链式条件 `K ≥ M` 在 K=0 时只有 M=0 成立 ⇒ **每格自带"
+          "一次冷重置**，这是语义要求而非浪费：任何残留副本都会污染下一个并发"
+          "档。tier 归属照实记录，只当「清理是否彻底」的证据，不作层级结论；"
+          "跨运行比较用 `--compare`。")
     A(lines, "- 每格流程：并发 C 的测量轮请求数据集行 `[0,C)`；该格要求行 "
       "`[0,K)` 常驻、行 `[K,C)` **从未算过**（K = 容量折算的预热行数）。"
       "预热带 **prefill-only**（`--decode-tokens 1`，命中只依赖前缀 KV），"
       "每块 ≤%d 行。" % args.warm_chunk)
     cost = getattr(args, "cost", None) or {}
     chained = bool(getattr(args, "chain_plan", None))
+    _cost = getattr(args, "cost", None) or {}
+    reused = chained and int(_cost.get("purges") or 0) < int(
+        _cost.get("naive_purges") or 0)
     A(lines, "- 执行策略：**%s**（%s）。行是数据集位置，一"
       "个并发 C 的波只触碰行 `[0,C)`；记 M = 本链内已触碰过的最高行号，则下"
       "一格当 **K ≥ M** 时可直接继承链内状态（它需要的冷行 `[K,C)` 落在所有"
@@ -906,14 +967,16 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
       "升序、同并发按 K 升序访问：先测带冷尾的格子，它的冷尾顺带把同并发"
       "「全服务」格子的预热行算好（免费）。降序不可行：c64 之后行 10..63 已"
       "热，c16(K=10) 就测不到自己的冷尾了。"
-      % ("链式复用" if chained else "逐格冷重置",
-         "复用可证明干净的 KV，而不是每格各自重置、各自预热" if chained else
-         "本运行由更早的逐格协议产出：每格各自 drop_cache、各自预热、各自"
-         "测量，没有复用"))
+      % ("链式复用" if reused else "逐格冷重置",
+         "复用可证明干净的 KV，而不是每格各自重置、各自预热" if reused else
+         ("本场没有任何可复用的 KV（直跑模式不预热 ⇒ K=0 ⇒ 链式条件只在链头"
+          "成立），所以每格各自冷重置" if chained else
+          "本运行由更早的逐格协议产出：每格各自 drop_cache、各自预热、各自"
+          "测量，没有复用")))
     if not chained:
         A(lines, "- 本运行无复用账：`chains`/`cost` 字段缺失说明它产自逐格"
           "协议；同一 `(K,C)` 的格子在链式版本里会由一次共享波测量。")
-    if chained:
+    if reused:
         A(lines, "- 复用带来的一处置换（**已 A/B 实测**，20261208）：当 K 恰好"
           "吃满某层预算时，该层能装的行数正好等于预热行数，**哪几行留在层内"
           "取决于最近使用顺序**。逐格协议的预热顺序是 `0..K-1`；链式会由链内"
@@ -932,7 +995,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
              cost.get("cold_rows", 0), cost.get("naive_cold_rows", 0),
              cost.get("hit_rows", 0), cost.get("waves", 0),
              cost.get("naive_waves", 0), MAX_ATTEMPTS))
-    if chained:
+    if reused:
         A(lines, "- 同一 `(K,C)` 的格子是**同一个实验**：引擎不认识「部署」，"
           "部署只决定哪些层算命中、哪些算越界。因此一次共享波同时测量它们，"
           "§6 的「波次来源」列标 `共享×n`，各档的命中/越界仍从同一份 tier "
@@ -1139,6 +1202,27 @@ def _verdict(cells, args) -> List[str]:
     """One-sentence reading per workload, derived from the cells."""
     out: List[str] = []
     multi = len(args.workloads) > 1
+    if getattr(args, "flat", False):
+        # No tier claim to make: report the curve and the hit count only.
+        for wid, wl in args.workloads.items():
+            got = [c for c in cells if c.get("workload") == wid]
+            if not got:
+                continue
+            top = max(got, key=lambda c: c["conc"])
+            hit = sum(int(c["hits"] or 0) for c in got)
+            req = sum(int((c["measure"] or {}).get("requests") or 0)
+                      for c in got)
+            out.append("%s**%s**（不分层直跑）：%d 个并发档全部实测；总命中 "
+                       "%d/%d 请求%s。曲线是「当前引擎配置下 场景×并发」的"
+                       "绝对值，层级归因不适用；换引擎参数再跑一次，用 "
+                       "`--compare` 合并对比。"
+                       % ("%s：" % wl["label"] if multi else "",
+                          PROFILES[top["profile"]]["label"], len(got), hit,
+                          req,
+                          "" if hit == 0 else
+                          "（非 0：说明冷重置后仍有副本，比较时注意）"
+                          if req else ""))
+        return out
     for wid, wl in args.workloads.items():
         parts = []
         for profile in args.profiles:
@@ -1249,6 +1333,304 @@ def write_charts(args, stamp: str, cells: List[Dict[str, Any]]
     return written
 
 
+def _series_name(doc: Dict[str, Any], used: set) -> str:
+    base = str(doc.get("label") or "").strip() or str(doc.get("stamp") or "run")
+    name, n = base, 2
+    while name in used:
+        name = "%s(%d)" % (base, n)
+        n += 1
+    used.add(name)
+    return name
+
+
+CMP_METRICS = (
+    ("ttft_mean_ms", "每请求平均 TTFT", "low", cb._fmt_s, True,
+     "ttft-vs-conc.svg"),
+    ("decode_tps_mean", "decode 速度", "high", cb._fmt_i, False,
+     "decode-vs-conc.svg"),
+    ("wall_mean_ms", "端到端完成时间", "low", cb._fmt_s, True,
+     "wall-vs-conc.svg"),
+    ("agg_tps", "整请求吞吐（prompt+completion）", "high", cb._fmt_i, False,
+     "agg-vs-conc.svg"),
+)
+
+
+def compare_runs(paths: List[Path], baseline: Optional[str] = None,
+                 out_label: Optional[str] = None) -> int:
+    """Merge several runs into ONE comparison report (offline: reads files,
+    sends no engine traffic).
+
+    Each input becomes one series (named by --run-label, else its stamp) and
+    the report keeps the axes the runs actually share: workload facet, plus a
+    deployment facet only when some input is tiered.  --no-tiers runs have a
+    single `live` deployment, which is the normal case for "I changed the
+    engine settings and reran the same scenario x concurrency grid".
+    """
+    used: set = set()
+    runs: List[Dict[str, Any]] = []
+    for pt in paths:
+        if not pt.is_file():
+            _die("找不到运行文件：%s" % pt)
+        try:
+            doc = json.loads(pt.read_text(encoding="utf-8"))
+        except Exception as exc:                     # noqa: BLE001
+            _die("运行文件读不了：%s（%s）" % (pt, exc))
+        if doc.get("kind") == "compare":
+            _die("%s 已经是对比报表，不能再作为输入" % pt.name)
+        if not doc.get("cells"):
+            _die("%s 没有任何格（0 格运行），不参与对比" % pt.name)
+        runs.append({"name": _series_name(doc, used), "path": pt, "doc": doc})
+    if len(runs) < 2:
+        _die("--compare 至少需要 2 次运行")
+
+    base_i = 0
+    if baseline:
+        hit = [i for i, r in enumerate(runs)
+               if baseline in (r["name"], str(r["doc"].get("stamp")))]
+        if not hit:
+            _die("--baseline %r 不在输入里（可选：%s）"
+                 % (baseline, "、".join(r["name"] for r in runs)))
+        base_i = hit[0]
+    base = runs[base_i]
+
+    warnings: List[str] = []
+    if len({r["doc"].get("endpoint") for r in runs}) > 1:
+        warnings.append("端点不同（%s）：不是同一台引擎的对照，差值可能来自"
+                        "机器本身" % "、".join(sorted(str(r["doc"].get("endpoint"))
+                                                for r in runs)))
+    if len({str(r["doc"].get("version")) for r in runs}) > 1:
+        warnings.append("引擎版本不同：%s" % "、".join(
+            "%s=%s" % (r["name"], r["doc"].get("version")) for r in runs))
+    if any(r["doc"].get("flat") for r in runs) and \
+            any(not r["doc"].get("flat") for r in runs):
+        warnings.append("混了直跑（--no-tiers）与分层运行：直跑没有层级归因，"
+                        "两边曲线并列展示但不作层级结论")
+    if any(int((c or {}).get("false_hits") and 1 or 0)
+           for r in runs for c in (r["doc"].get("cells") or {}).values()):
+        warnings.append("有运行存在假命中（冷重置不彻底）记录，见各自 §6")
+
+    # facets: workload x (deployment when any run is tiered)
+    facets: "OrderedDict[Tuple[str, Optional[str]], Dict[str, Any]]" \
+        = OrderedDict()
+    for r in runs:
+        doc = r["doc"]
+        wls = doc.get("workloads") or {}
+        for cell in (doc.get("cells") or {}).values():
+            wid = cell.get("workload") or workload_id(
+                cell.get("scenario"),
+                int((cell.get("measure") or {}).get("prompt_tokens") or 0), 0)
+            wl = wls.get(wid) or {}
+            prof = None if doc.get("flat") else cell.get("profile")
+            key = (wid, prof)
+            f = facets.setdefault(key, {
+                "wid": wid, "prof": prof,
+                "label": (wl.get("label") or workload_label(
+                    cell.get("scenario"),
+                    int((cell.get("measure") or {}).get("prompt_tokens") or 0),
+                    0)) + ("" if prof is None
+                           else " · %s" % PROFILES[prof]["label"]),
+                "runs": {}})
+            f["runs"].setdefault(r["name"], {})[int(cell["conc"])] = cell
+    # same workload id with different lengths across runs = different grid
+    for f in facets.values():
+        lens = {(int((c.get("measure") or {}).get("prompt_tokens") or 0))
+                for m in f["runs"].values() for c in m.values()}
+        if len(lens) > 1:
+            warnings.append("%s 在不同运行里的前缀长度不一致（%s）：同名但不同"
+                            "负载，已并列展示" % (f["label"], sorted(lens)))
+    for r in runs:
+        grid = sorted({int(c["conc"])
+                       for c in (r["doc"].get("cells") or {}).values()})
+        if grid != sorted({int(c["conc"])
+                           for c in (base["doc"].get("cells")
+                                     or {}).values()}):
+            warnings.append("%s 的并发档是 %s，与基准 %s 不同：缺失处标 —"
+                            % (r["name"], "/".join(map(str, grid)),
+                               base["name"]))
+
+    stamp = time.strftime("cmp-%Y%m%d-%H%M%S", time.localtime())
+    title = out_label or "容量阶梯 · 多次运行对比"
+    lines: List[str] = []
+    A = _append
+    A(lines, "# %s" % title)
+    A(lines, "")
+    A(lines, "- 基准系列：**%s**（Δ 相对它计算；`×` 为倍率，越大越好；`%%` 为"
+          "变化量，TTFT/端到端越低越好）" % base["name"])
+    A(lines, "- 输入 %d 份运行：%s" % (len(runs), "、".join(r["name"]
+                                                      for r in runs)))
+    A(lines, "")
+    A(lines, "## 0. 运行清单")
+    A(lines, "")
+    A(lines, "| 系列 | 时间戳 | 端点 | 引擎/版本 | 形态 | 负载 | 并发档 | "
+              "格数 | 假命中 | 越界 |")
+    A(lines, "|" + "---|" * 10)
+    for r in runs:
+        doc = r["doc"]
+        cs = list((doc.get("cells") or {}).values())
+        concs = sorted({int(c["conc"]) for c in cs})
+        A(lines, "| %s%s | %s | %s | %s/%s | %s | %d | %s | %d | %d | %d |"
+          % ("**" + r["name"] + "**" if r is base else r["name"],
+             "（基准）" if r is base else "",
+             doc.get("stamp") or "—", doc.get("endpoint") or "—",
+             doc.get("engine") or "—", doc.get("version") or "—",
+             "直跑（未分层）" if doc.get("flat") else "分层",
+             len(doc.get("workloads") or {}),
+             "/".join(map(str, concs)), len(cs),
+             sum(1 for c in cs if c.get("false_hits")),
+             sum(1 for c in cs if c.get("beyond"))))
+    A(lines, "")
+    if warnings:
+        A(lines, "> ⚠ **可比性提示**：" + "；".join(warnings))
+        A(lines, "")
+
+    charts = _compare_charts(stamp, facets, runs, base["name"])
+    n = 1
+    for mkey, mtitle, direction, fmt, ylog, fname in CMP_METRICS:
+        A(lines, "## %d. %s" % (n, mtitle))
+        n += 1
+        A(lines, "")
+        img = charts.get(fname)
+        if img:
+            A(lines, "![图：%s 随并发（每条曲线一次运行）](%s)" % (mtitle, img))
+            A(lines, "")
+        for f in facets.values():
+            concs = sorted({c for m in f["runs"].values() for c in m})
+            if not concs:
+                continue
+            here = [r for r in runs if f["runs"].get(r["name"])]
+            A(lines, "**%s**" % f["label"])
+            A(lines, "")
+            if len(here) < len(runs):
+                A(lines, "> 本负载只有 %s 有数据（%s 未测它，整列略去）。"
+                  % ("、".join(r["name"] for r in here),
+                     "、".join(r["name"] for r in runs if r not in here)))
+                A(lines, "")
+            A(lines, "| 并发 | %s |" % " | ".join(
+                "%s%s" % (r["name"], "（基准）" if r["name"] == base["name"]
+                          else "") for r in here))
+            A(lines, "|" + "---|" * (len(here) + 1))
+            for conc in concs:
+                vals = []
+                for r in here:
+                    cell = f["runs"].get(r["name"], {}).get(conc)
+                    v = (cell or {}).get("measure", {}).get(mkey)
+                    bv = (f["runs"].get(base["name"], {}).get(conc)
+                          or {}).get("measure", {}).get(mkey)
+                    vals.append(_cmp_cell(v, bv, fmt, direction,
+                                          r["name"] == base["name"]))
+                A(lines, "| %d | %s |" % (conc, " | ".join(vals)))
+            A(lines, "")
+    A(lines, "## %d. 命中缓存的请求数" % n)
+    A(lines, "")
+    n += 1
+    for f in facets.values():
+        concs = sorted({c for m in f["runs"].values() for c in m})
+        if not concs:
+            continue
+        A(lines, "**%s**" % f["label"])
+        A(lines, "")
+        here = [r for r in runs if f["runs"].get(r["name"])]
+        A(lines, "| 并发 | %s |" % " | ".join(r["name"] for r in here))
+        A(lines, "|" + "---|" * (len(here) + 1))
+        for conc in concs:
+            vals = []
+            for r in here:
+                cell = f["runs"].get(r["name"], {}).get(conc)
+                if not cell:
+                    vals.append("—")
+                    continue
+                req = int((cell.get("measure") or {}).get("requests") or 0)
+                vals.append("%d/%d" % (int(cell.get("hits") or 0), req))
+            A(lines, "| %d | %s |" % (conc, " | ".join(vals)))
+        A(lines, "")
+    A(lines, "## %d. 口径" % n)
+    A(lines, "")
+    A(lines, "- 本报告只读已有的运行 JSON，不发引擎请求；每个系列内部的口径"
+          "（链式复用或直跑、探针、自愈重跑）见各自原报表 §5。")
+    A(lines, "- 直跑（`--no-tiers`）系列没有层级归因：它的「命中」只说明冷"
+          "重置后是否还有副本，不代表某一层。")
+    A(lines, "- 同一并发档在不同系列间未测得的格子标 `—`，不当 0 处理。")
+    A(lines, "- 每格仍是单次测量：跨运行的差值小于单系列内重复波的散布"
+          "（实测 ±3~10%）时不应解读为差异。")
+    A(lines, "")
+
+    md = "\n".join(lines)
+    out_md = RUNS / ("e2e-capacity-%s.md" % stamp)
+    out_md.write_text(md, encoding="utf-8")
+    payload = {
+        "schema": SCHEMA, "kind": "compare", "stamp": stamp,
+        "label": out_label or "", "title": title,
+        "baseline": base["name"],
+        "warnings": warnings,
+        "runs": [{"name": r["name"], "stamp": r["doc"].get("stamp"),
+                  "path": str(r["path"]),
+                  "endpoint": r["doc"].get("endpoint"),
+                  "engine": r["doc"].get("engine"),
+                  "version": r["doc"].get("version"),
+                  "flat": bool(r["doc"].get("flat")),
+                  "cells": len(r["doc"].get("cells") or {})} for r in runs],
+        "facets": [{"label": f["label"], "wid": f["wid"], "prof": f["prof"],
+                    "points": {name: {str(c): _cmp_point(cell, mkey)
+                                      for c, cell in m.items()}
+                               for name, m in f["runs"].items()}}
+                   for f in facets.values()],
+        "charts": sorted(charts.values()),
+    }
+    (RUNS / ("e2e-capacity-%s.json" % stamp)).write_text(
+        json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    out_html = emit_html(stamp, md, out_md,
+                         RUNS / ("e2e-capacity-%s.json" % stamp))
+    centre = write_index(stamp)
+    log("[capacity] 对比报表 : %s" % out_md)
+    log("[capacity] 对比 HTML: %s" % out_html)
+    log("[capacity] 中心页   : %s" % centre)
+    return 0
+
+
+def _cmp_point(cell: Dict[str, Any], mkey: str) -> Dict[str, Any]:
+    m = cell.get("measure") or {}
+    return {"v": m.get(mkey), "hits": cell.get("hits"),
+            "requests": m.get("requests")}
+
+
+def _cmp_cell(val, base_val, fmt, direction: str, is_base: bool) -> str:
+    """`1.23×` for more-is-better metrics, `+7%` for lower-is-better ones --
+    matching the space's convention of ratios and signed deltas."""
+    txt = fmt(val) if val is not None else "—"
+    if is_base or val is None or not base_val:
+        return txt
+    if direction == "high":
+        return "%s `%s×`" % (txt, "%.2f" % (val / base_val))
+    return "%s `%+d%%`" % (txt, round((val - base_val) / base_val * 100))
+
+
+def _compare_charts(stamp: str, facets: "OrderedDict", runs: List[Dict],
+                    base_name: str) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for mkey, mtitle, direction, fmt, ylog, fname in CMP_METRICS:
+        panels = []
+        for f in facets.values():
+            concs = sorted({c for m in f["runs"].values() for c in m})
+            if not concs:
+                continue
+            series = []
+            for r in runs:
+                vals = [(f["runs"].get(r["name"], {}).get(c) or {}).get(
+                    "measure", {}).get(mkey) for c in concs]
+                series.append(("%s%s" % (r["name"], "（基准）"
+                                        if r["name"] == base_name else ""),
+                              vals))
+            panels.append((f["label"], concs, series))
+        svg = cb.svg_panel_lines(panels, ylog, fmt, mtitle) if panels else ""
+        if svg:
+            name = fname
+            base = RUNS / "charts-capacity" / stamp
+            base.mkdir(parents=True, exist_ok=True)
+            (base / name).write_text(svg, encoding="utf-8")
+            out[name] = "charts-capacity/%s/%s" % (stamp, name)
+    return out
+
+
 # ------------------------------------------------------------------- report --
 def emit_html(stamp: str, md: str, out_md: Path,
               out_json: Path) -> Path:
@@ -1313,6 +1695,8 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "warm_cap": args.warm_cap,
         "capacity_override": args.capacity,
         "cost": dict(getattr(args, "cost", None) or {}),
+        "flat": bool(getattr(args, "flat", False)),
+        "label": (getattr(args, "run_label", None) or ""),
         "chains": list(getattr(args, "chain_plan", None) or []),
         "unmatchable": dict(getattr(args, "unmatchable", None) or {}),
         "charts": list(charts),
@@ -1393,6 +1777,8 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
             if a.caps.get("chunked_prefill_size"):
                 break
     a.cost = doc.get("cost") or {}
+    a.flat = bool(doc.get("flat"))
+    a.run_label = doc.get("label") or ""
     a.chain_plan = doc.get("chains") or []
     a.unmatchable = doc.get("unmatchable")
     if a.unmatchable is None:
@@ -1609,7 +1995,8 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         log("#   %s [%s] 冷重置1 · 增量预热 %d 行 · 波 %d"
             % (ch["id"], wl["label"], ch["warm_rows"], len(ch["waves"])))
         for w in ch["waves"]:
-            who = "、".join(parse_cell(c)[1] for c in w["cells"])
+            who = "、".join(PROFILES[parse_cell(c)[1]]["label"]
+                            for c in w["cells"])
             log("#      c%-3d warm=%-4s 共享 %d 档部署(%s)%s"
                 % (w["c"], w["k"], len(w["cells"]), who,
                    "" if w["k"] >= w["c"] else
@@ -1713,12 +2100,36 @@ def main(argv: Optional[List[str]] = None) -> int:
                          % cb.REPORT_SERVER_PORT)
     ap.add_argument("--dry-plan", action="store_true",
                     help="print the plan and stop; no engine traffic")
+    ap.add_argument("--no-tiers", action="store_true",
+                    help="忽略部署形态：不折算 K、不预热，每格 = 冷重置 + 一次"
+                         "并发波（C 个互不相同的前缀），只统计 场景×并发 的"
+                         "TTFT / decode 速度 / 端到端 / 命中数。用来在你自己改"
+                         "引擎参数（开关 hicache、换 hicache-size、关 L3）前后"
+                         "各跑一条曲线，再用 --compare 合并成一张报表")
+    ap.add_argument("--run-label", default=None, metavar="NAME",
+                    help="给本次运行起名（如 hicache-on / l3-off），--compare "
+                         "合并时作为曲线名；缺省用时间戳")
+    ap.add_argument("--compare", type=Path, nargs="+", default=None,
+                    metavar="JSON",
+                    help="把多次运行（含 --no-tiers 直跑）的 JSON 合并成一张对"
+                         "比报表并写入报表中心；与实跑互斥，只读文件不发请求")
+    ap.add_argument("--baseline", default=None, metavar="NAME",
+                    help="--compare 时以哪个系列为 Δ 基准（系列名或时间戳，"
+                         "缺省取第一个输入文件）")
     ap.add_argument("--render-only", type=Path, default=None, metavar="JSON",
                     help="re-render a saved run's report offline")
     args = ap.parse_args(argv)
 
     if args.render_only:
         return render_only(args.render_only)
+
+    # Merging is a pure file operation: no config, no endpoint, no engine
+    # traffic, so it works while a sweep is occupying the engine.
+    if args.compare:
+        if args.no_tiers or args.profiles != ",".join(PROFILE_ORDER):
+            _die("--compare 只读文件，不接受 --no-tiers / --profiles"
+                 "（形态由各输入 JSON 自己记录）")
+        return compare_runs(args.compare, args.baseline, args.run_label)
 
     # config / endpoint / dataset
     if args.config:
@@ -1735,9 +2146,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args.profiles = [p.strip() for p in str(args.profiles).split(",")
                      if p.strip()]
+    args.flat = bool(args.no_tiers)
+    if args.flat:
+        if args.profiles != list(PROFILE_ORDER):
+            _die("--no-tiers 与 --profiles 冲突：直跑模式不模拟层级组合，"
+                 "部署轴收成「%s」" % PROFILES["live"]["label"])
+        if args.capacity:
+            _die("--no-tiers 与 --capacity 冲突：直跑模式不按容量折算 K")
+        args.profiles = ["live"]
     for p in args.profiles:
         if p not in PROFILES:
-            _die("unknown profile %r (choose from hbm,l2,l3)" % p)
+            _die("unknown profile %r (choose from hbm,l2,l3；或用 "
+                 "--no-tiers 直跑)" % p)
     args.capacity = _parse_capacity(args.capacity)
     resolve_coverage(args)          # scenarios vs manual lengths (see above)
 
