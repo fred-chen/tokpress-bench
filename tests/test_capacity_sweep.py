@@ -56,6 +56,9 @@ def _args(**kw):
     a.caps = kw.get("caps", CAPS)
     a.per_request_tokens = kw.get("per_request_tokens", PER_REQ)
     a.safety = kw.get("safety", 0.9)
+    # tests that spell out step shapes describe the single-turn model; the
+    # multi-turn default is covered by its own tests below
+    a.turns = kw.get("turns", 1)
     return a
 
 
@@ -1144,8 +1147,8 @@ def test_parse_cell_rejects_unknown_profiles():
 
 
 def test_flat_mode_collapses_the_axis(tmp_path, monkeypatch, capsys):
-    """--no-tiers: no K, no warm phase, one cold reset per cell (K >= M only
-    holds when nothing has been touched), deployment axis = one live entry."""
+    """--no-tiers with --turns 1: no K, no warm phase, one cold reset per cell
+    (K >= M only holds when nothing has been touched), one live deployment."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     monkeypatch.setattr(cs, "probe_capacities",
@@ -1153,7 +1156,8 @@ def test_flat_mode_collapses_the_axis(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
     capsys.readouterr()
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                  "--scenario", "coding", "--concurrency", "1,4"])
+                  "--scenario", "coding", "--concurrency", "1,4",
+                  "--turns", "1"])
     assert rc == 0
     out = capsys.readouterr().out
     assert "live" in cs.PROFILES
@@ -2152,3 +2156,267 @@ def test_dry_plan_can_ask_the_engine_instead_of_the_stale_cache(
     out = capsys.readouterr().out
     assert "capacity : live detect" in out
     assert "host     1,597,728 tokens" in out
+
+
+# ------------------------------------------------- multi-turn cells ----
+def _convo(turns=2, prompt=8193, decode=128, **kw):
+    d = {"id": "len8193xd128" if turns <= 1 else "len8193xd128-t%d" % turns,
+         "scenario": None,
+         "label": cs.workload_label(None, prompt, decode, turns),
+         "prompt": prompt, "decode": decode, "turns": turns}
+    d.update(kw)
+    return d
+
+
+def test_turn_geometry_is_pure_arithmetic():
+    wl = _convo()
+    assert cs.turn_prompt(wl, 1) == 8193 and cs.turn_prompt(wl, 2) == 8321
+    assert cs.turn_prompt(wl, 3) == 8449
+    assert cs.measured_prompt(wl) == 8321
+    # the recorded round can only find what the round BEFORE it wrote
+    assert cs.hit_prefix(wl) == 8193
+    assert cs.hit_prefix(_convo(turns=3)) == 8321
+    # capacity divides by what the conversation occupies while it is recorded
+    assert cs.row_footprint(wl) == 8321 + 128
+    one = _convo(turns=1)
+    assert cs.measured_prompt(one) == 8193 and cs.hit_prefix(one) == 8193
+    assert cs.row_footprint(one) == 8321          # the historic prompt+decode
+    assert cs.turns_of({}) == 1                   # payloads predate the model
+    assert cs.cell_turns("device-len8193xc8xd128t2") == 2
+    assert cs.cell_turns("device-len8193xc8xd128") == 1
+    # an old cell name still parses
+    assert cs.parse_cell("device-len8193xc8xd128t2")[2:5] == (8193, 8, 128)
+
+
+def test_label_and_id_say_which_round_is_recorded():
+    assert cs.workload_label(None, 8193, 128, 2) == (
+        "自定义 8193×128 tok ×2 轮（记录第 2 轮，前缀 8321）")
+    assert cs.workload_label(None, 8193, 128, 1) == "自定义 8193×128 tok"
+    # identity: a 2-round experiment must never be merged with (or resumed as)
+    # a 1-round one of the same length
+    assert cs.workload_id(None, 8193, 128, 2) == "len8193xd128-t2"
+    assert cs.workload_id(None, 8193, 128) == "len8193xd128"
+
+
+def test_flat_two_turn_cell_warms_itself_then_measures_the_grown_prefix(
+        monkeypatch):
+    """C users send round 1 (prefix M, decode N); the SAME C are recorded on
+    round 2 (prefix M+N).  That is the whole point: the recorded request
+    arrives with a prefix the earlier round just grew."""
+    a = _plan_args(workloads={"len8193xd128-t2": _convo()}, profiles=["live"],
+                   concurrency=[4], turns=2)
+    a.flat = True
+    steps = cs.build_steps(a, "S")
+    assert [s["kind"] for s in steps] == ["control", "warm", "measure"]
+    warm, meas = steps[1], steps[2]
+    assert (warm["n"], warm["turn"]) == (4, 1)
+    assert warm["prompt_tokens"] == 8193
+    assert warm["decode_tokens"] == 128       # a real turn, not a prefill stub
+    assert (meas["n"], meas["turn"]) == (4, 2)
+    assert meas["prompt_tokens"] == 8321 and meas["decode_tokens"] == 128
+    assert meas["cell"].endswith("t2")
+    # and run_step sends the round-2 length, not the workload's base M
+    sent = {}
+
+    class _Stop(Exception):
+        pass
+
+    def fake(argv, **kw):
+        sent["argv"] = list(argv)
+        raise _Stop()                        # stop before any result parsing
+
+    monkeypatch.setattr(cs.subprocess, "run", fake)
+    with pytest.raises(_Stop):
+        cs.run_step(a, meas)
+    argv = sent["argv"]
+    assert argv[argv.index("--prompt-tokens") + 1] == "8321"
+    assert argv[argv.index("--decode-tokens") + 1] == "128"
+
+
+def test_flat_one_turn_cell_is_still_the_historic_single_shot():
+    a = _plan_args(workloads={"len8193xd128": _convo(turns=1)},
+                   profiles=["live"], concurrency=[4], turns=1)
+    a.flat = True
+    steps = cs.build_steps(a, "S")
+    assert [s["kind"] for s in steps] == ["control", "measure"]
+    assert "prompt_tokens" not in steps[1] and "turn" not in steps[1]
+    assert not steps[1]["cell"].endswith("t1")
+
+
+def test_tiered_rounds_shrink_the_warm_budget():
+    """K = capacity ÷ what a row occupies.  A second round adds its own decode
+    length, so fewer conversations fit and the warm count goes down."""
+    one = _plan_args(workloads={"len8193xd128": _convo(turns=1)},
+                     profiles=["device"], concurrency=[128], turns=1)
+    two = _plan_args(workloads={"len8193xd128-t2": _convo()},
+                     profiles=["device"], concurrency=[128], turns=2)
+    k1 = [w["k"] for ch in cs.plan_chains(one, "S") for w in ch["waves"]][0]
+    k2 = [w["k"] for ch in cs.plan_chains(two, "S") for w in ch["waves"]][0]
+    assert k1 == int(656768 * 0.9) // 8321
+    assert k2 == int(656768 * 0.9) // 8449
+    assert k2 < k1
+
+
+def test_two_rounds_cost_about_twice_the_work():
+    one = _plan_args(workloads={"len8193xd128": _convo(turns=1)},
+                     profiles=["live"], concurrency=[8], turns=1)
+    two = _plan_args(workloads={"len8193xd128-t2": _convo()},
+                     profiles=["live"], concurrency=[8], turns=2)
+    for a in (one, two):
+        a.flat = True
+    t1 = cs.plan_cost(one, [], cs.plan_chains(one, "S"))
+    t2 = cs.plan_cost(two, [], cs.plan_chains(two, "S"))
+    w1, w2 = t1["cold_tokens"] + t1["hit_tokens"], t2["cold_tokens"] + t2["hit_tokens"]
+    assert 1.85 < w2 / w1 < 2.15
+    # the recorded round is charged as a HIT round (its prefix was just written)
+    assert t2["hit_tokens"] > 0 and t1["hit_tokens"] == 0
+
+
+def test_run_too_many_rounds_for_the_dataset_rows_is_refused_up_front(
+        tmp_path, monkeypatch, capsys):
+    """rows512-len9000 says each row is 9,000 tokens.  Round 8 would send a
+    8193+7*128 = 9,089 token prompt: refuse now, not after minutes of prefill,
+    and say how many rounds DO fit."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    _cached_detect(tmp_path, "http://e:1", {
+        "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
+        "hicache_ratio": 1.2, "chunked_prefill_size": 4096, "page_size": 32})
+    with pytest.raises(SystemExit) as exc:
+        cs.main(["--endpoint", "http://e:1", "--dry-plan",
+                 "--dataset", "datasets/dataset-x-rows512-len9000.ids",
+                 "--scenario", "8193+128", "--concurrency", "4",
+                 "--turns", "8"])
+    assert exc.value.code == 2
+    got = capsys.readouterr()
+    msg = got.out + got.err
+    assert "数据集每行只有 9000 tok" in msg
+    assert "9089" in msg and "--turns 降到 ≤7" in msg
+    # 7 rounds (8193+6*128 = 8961) fits and plans
+    assert cs.main(["--endpoint", "http://e:1", "--dry-plan",
+                    "--dataset", "datasets/dataset-x-rows512-len9000.ids",
+                    "--scenario", "8193+128", "--concurrency", "4",
+                    "--turns", "7"]) == 0
+
+
+def test_dry_plan_shows_the_rounds_it_will_send(tmp_path, monkeypatch,
+                                                capsys):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    _cached_detect(tmp_path, "http://e:1", {
+        "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
+        "hicache_ratio": 1.2, "chunked_prefill_size": 4096, "page_size": 32})
+    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--tiers",
+                    "device", "--scenario", "8193+128",
+                    "--concurrency", "4", "--turns", "3"]) == 0
+    out = capsys.readouterr().out
+    assert "×3 轮（记录第 3 轮，前缀 8449）" in out
+    assert "预热 4 行×2 轮" in out
+
+
+def test_section5_explains_the_conversation_and_its_bias(tmp_path, monkeypatch):
+    """A reader of the report must be able to tell what was actually sent: how
+    many rounds, which one is recorded, how much of it can hit, and in which
+    direction the dataset-continuation approximation biases the result."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    args.turns = 2
+    wl = _convo(turns=2, prompt=56000, decode=700)
+    wl.update({"id": "coding", "scenario": "coding"})
+    args.workloads = {"coding": wl}
+    md = cs.render_markdown(args, "S", _cells(), {})
+    assert "每格是一场 2 轮对话" in md
+    assert "只有第 2 轮被记录" in md
+    assert "M+(K-2)N" in md                      # what may hit at all
+    assert "比真对话保守一个 N" in md             # and which way it errs
+    assert "return_token_ids" in md              # how to close the gap
+    assert "×2 轮（记录第 2 轮，前缀 56700）" in md
+    # a single-round run says none of this (its numbers mean the old thing)
+    args1 = _render_args()
+    args1.turns = 1
+    md1 = cs.render_markdown(args1, "S", _cells(), {})
+    assert "每格是一场" not in md1 and "保守一个 N" not in md1
+
+
+def test_only_the_first_round_is_a_first_touch(tmp_path, monkeypatch):
+    """Round 2+ of a conversation is EXPECTED to hit the round before it; if
+    those waves kept the `warm: 0` gate every legitimate hit would read as
+    contamination and the chain would redo until the retry cap."""
+    a = _plan_args(workloads={"len8193xd128-t3": _convo(turns=3)},
+                   profiles=["device"], concurrency=[4], turns=3,
+                   warm_chunk=8)
+    chains = cs.plan_chains(a, "S")
+    warms = [st for ch in chains for st in ch["warms"]]
+    assert [st["turn"] for st in warms] == [1, 2]
+    assert warms[0]["warm"] == 0        # first touch: any hit is contamination
+    assert warms[1]["warm"] == 4        # continuation: rows < 4 must hit
+    meas = [w["step"] for ch in chains for w in ch["waves"]][0]
+    assert meas["warm"] == 4 and meas["turn"] == 3
+    assert meas["prompt_tokens"] == 8193 + 2 * 128
+
+
+def test_flat_two_turn_run_end_to_end(tmp_path, monkeypatch):
+    """Whole path with a faked engine: purge, round 1 at M, recorded round 2 at
+    M+N, and a report that says so.  Also proves the progress ledger counts the
+    extra warm waves."""
+    _fake_main_args(tmp_path, monkeypatch)      # writes land in tmp_path (RUNS)
+    seen = []
+
+    def fake(args, step):
+        if step["kind"] == "control":
+            return {"cleared": True}
+        seen.append((step["kind"], step.get("turn"),
+                     step.get("prompt_tokens")))
+        if step["kind"] == "measure":
+            return _mk_meas(step["n"], tiers=["device"] * step["n"])
+        return _mk_meas(step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
+                    "8193+128", "--concurrency", "1,4"]) == 0
+    assert seen == [("warm", 1, 8193), ("measure", 2, 8321),
+                    ("warm", 1, 8193), ("measure", 2, 8321)]
+    js = sorted(tmp_path.glob("e2e-capacity-*.json"))[-1]
+    doc = json.loads(js.read_text(encoding="utf-8"))
+    assert doc["turns"] == 2 and doc["flat"] is True
+    cells = sorted(doc["cells"].values(), key=lambda c: c["conc"])
+    # each cell warmed exactly its own rows, and the recorded round hit them
+    assert [c["warm_target"] for c in cells] == [1, 4]
+    assert [c["hits"] for c in cells] == [1, 4]
+    assert all(c["cell"].endswith("t2") for c in cells)
+    md = js.with_suffix(".md").read_text(encoding="utf-8")
+    assert "×2 轮（记录第 2 轮，前缀 8321）" in md
+    assert "每格是一场 2 轮对话" in md
+    assert "比真对话保守一个 N" in md
+
+
+def test_resume_inherits_the_round_count(tmp_path, monkeypatch, capsys):
+    """A --turns 2 run resumed without saying --turns stays a 2-round run (its
+    cells carry -t2 and must keep matching); saying --turns 3 is a new
+    experiment and re-measures everything."""
+    _fake_main_args(tmp_path, monkeypatch)
+
+    def fake(args, step):
+        if step["kind"] == "control":
+            return {"cleared": True}
+        return _mk_meas(step["n"], tiers=["device"] * step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
+                    "8193+128", "--concurrency", "1", "--run-label",
+                    "two"]) == 0
+    js = sorted(tmp_path.glob("e2e-capacity-*.json"))[-1]
+    capsys.readouterr()
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                    "--resume", str(js), "--scenario", "8193+128",
+                    "--concurrency", "1,4"]) == 0
+    out2 = capsys.readouterr().out
+    assert "沿用已有 1 格" in out2 and "本次待跑 1 格" in out2
+    assert "8193+128" in out2 or "×2 轮" in out2      # still the 2-round model
+    capsys.readouterr()
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                    "--resume", str(js), "--scenario", "8193+128",
+                    "--concurrency", "1,4", "--turns", "3"]) == 0
+    out3 = capsys.readouterr().out
+    assert "×3 轮" in out3                      # a different experiment now

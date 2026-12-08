@@ -346,7 +346,10 @@ def degenerate_workloads(caps: Dict[str, Any],
     page = int(caps.get("page_size") or 1)
     bad = []
     for wl in workloads.values():
-        aligned = (int(wl["prompt"]) // page) * page
+        # what must beat one chunk is the prefix a round can find ALREADY
+        # CACHED, i.e. the previous round's whole prompt (M+(K-2)N) -- not the
+        # round's own longer prompt, whose fresh tail is prefilled anyway
+        aligned = (hit_prefix(wl) // page) * page
         if aligned <= int(chunk):
             bad.append((wl, aligned))
     return bad
@@ -393,13 +396,62 @@ def resolve_warm(args, profile: str, conc: int,
 
 
 # ------------------------------------------------------------------- steps --
+# --------------------------------- multi-turn conversation model ----------
+DEFAULT_TURNS = 2
+
+
+def turns_of(wl: Dict[str, Any]) -> int:
+    """Conversation rounds in one cell.  Rounds 1..K-1 are warming (never
+    recorded); round K is the recorded one."""
+    # an absent key means the run predates this model, NOT "use today's
+    # default": re-rendering an old payload must reproduce the old numbers
+    return max(1, int(wl.get("turns") or 1))
+
+
+def turn_prompt(wl: Dict[str, Any], turn: int) -> int:
+    """Prompt length of `turn` (1-based): M + (turn-1)*N.
+
+    The N tokens a turn adds come from the SAME dataset row, continuing right
+    after the previous turn's prompt (2026-12-09 decision: no engine change).
+    A real conversation would add its own decoded tokens instead, whose KV is
+    already in the tree -- so this model hits one N shorter than a real
+    conversation and re-prefills that N.  It is reported as the conservative
+    bias it is, never as an engine result.
+    """
+    return int(wl["prompt"]) + (int(turn) - 1) * int(wl["decode"])
+
+
+def measured_prompt(wl: Dict[str, Any]) -> int:
+    return turn_prompt(wl, turns_of(wl))
+
+
+def hit_prefix(wl: Dict[str, Any]) -> int:
+    """Longest prefix the recorded turn can find already cached: the whole
+    prompt of the turn before it.  turns=1 (the legacy same-prefix warm) hits
+    its own warmed prefix, so this returns M."""
+    k = turns_of(wl)
+    return int(wl["prompt"]) if k == 1 else turn_prompt(wl, k - 1)
+
+
+def row_footprint(wl: Dict[str, Any]) -> int:
+    """KV one conversation occupies while the recorded turn runs: its prompt
+    plus the N tokens it is generating.  This is what capacity is divided by,
+    so a longer conversation means fewer rows fit."""
+    return measured_prompt(wl) + int(wl["decode"])
+
+
 def cell_name(wl: Dict[str, Any], profile: str, conc: int) -> str:
     """Scenario cells keep the historic '<scen>-<profile>-len..xc..xd..'
     shape; manual cells have no scenario prefix."""
+    # the turn count is part of the cell's IDENTITY: a 2-turn cell measures a
+    # different experiment than a 1-turn cell of the same length, and --resume
+    # must never treat one as the other.  Legacy names (and legacy payloads)
+    # simply have no suffix, which parses as turns=1.
+    tail = "" if turns_of(wl) == 1 else "t%d" % turns_of(wl)
     if wl.get("scenario"):
         return (f"{wl['scenario']}-{profile}-len{wl['prompt']}"
-                f"xc{conc}xd{wl['decode']}")
-    return (f"{profile}-len{wl['prompt']}xc{conc}xd{wl['decode']}")
+                f"xc{conc}xd{wl['decode']}{tail}")
+    return (f"{profile}-len{wl['prompt']}xc{conc}xd{wl['decode']}{tail}")
 
 
 MAX_ATTEMPTS = 3                # 1 planned try + 2 purge-repair retries,
@@ -449,7 +501,13 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
     skip = getattr(args, "skip_cells", None) or set()
 
     for wid, wl in args.workloads.items():
-        per_request = int(wl["prompt"]) + int(wl["decode"])
+        turns_n = turns_of(wl)
+        # capacity is divided by what a conversation ACTUALLY occupies while
+        # the recorded round runs (its prompt plus the tokens it is generating)
+        per_request = row_footprint(wl)
+        # flat mode with a conversation warms exactly the rows it records:
+        # C users each send round 1, then the same C are measured on round 2.
+        flat_multi = bool(getattr(args, "flat", False)) and turns_n >= 2
         prof_set = getattr(args, "plan_profiles", None) or args.profiles
         grid = getattr(args, "plan_concurrency", None) or args.concurrency
         rep_cell = cell_name(wl, args.profiles[0], max(args.concurrency))
@@ -462,8 +520,13 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                 # flat mode measures the wave itself: no prefix is warmed,
                 # so K=0 and the chain rule gives every cell its own cold
                 # reset (nothing may hit -- that is the point of the curve)
-                k = 0 if getattr(args, "flat", False) else resolve_warm(
-                    args, profile, conc, per_request)
+                if flat_multi:
+                    k = conc
+                elif getattr(args, "flat", False):
+                    k = 0        # single-shot flat: nothing is warmed, nothing
+                                 # may hit -- that is what the curve measures
+                else:
+                    k = resolve_warm(args, profile, conc, per_request)
                 jobs.setdefault((k, conc), []).append(
                     cell_name(wl, profile, conc))
 
@@ -475,15 +538,35 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                     "rounds": 0}
 
         def _warm(cid: str, off: int, n: int, k: int,
-                  suffix: str = "") -> Dict[str, Any]:
+                  suffix: str = "") -> List[Dict[str, Any]]:
             # "warm": 0 -- EVERY warm row is a first touch since the purge
             # (chain deltas only cover untouched rows), so any hit in a warm
             # round proves the state was not cold.  The old per-cell planner
             # used the chunk offset as the floor, which let a stale replica on
             # a low row slip through chunk 2 and beyond.
-            return {"kind": "warm", "cell": rep_cell, "chain": cid,
-                    "label": "%s-%s-w%d%s" % (tag, cid, off, suffix),
-                    "offset": off, "n": n, "warm": 0, "rounds": 0}
+            if turns_n == 1:
+                return [{"kind": "warm", "cell": rep_cell, "chain": cid,
+                         "label": "%s-%s-w%d%s" % (tag, cid, off, suffix),
+                         "offset": off, "n": n, "warm": 0, "rounds": 0}]
+            # A conversation: rounds 1..K-1 are real turns (each decodes N,
+            # because what it produces is what the next turn continues from --
+            # here, as the dataset's own continuation, see turn_prompt).  Only
+            # round K is recorded.  Every round is a first touch since the
+            # purge for these rows, so a hit in any of them still proves the
+            # state was not cold: `warm: 0` keeps that gate on all of them.
+            return [{"kind": "warm", "cell": rep_cell, "chain": cid,
+                     "label": "%s-%s-w%dt%d%s" % (tag, cid, off, t, suffix),
+                     "offset": off, "n": n, "rounds": 0,
+                     "turn": t, "prompt_tokens": turn_prompt(wl, t),
+                     "decode_tokens": int(wl["decode"]),
+                     # round 1 is a first touch since the purge: ANY hit there
+                     # proves the reset did not happen, so the floor is row 0.
+                     # Round t>=2 is a conversation continuation: its own rows
+                     # are SUPPOSED to hit the round before them, so the floor
+                     # moves to k -- a hit at row >= k (a row this cell never
+                     # sent) is still contamination, a hit below it is physics.
+                     "warm": 0 if t == 1 else int(k)}
+                    for t in range(1, turns_n)]
 
         def _wave(cid: str, k: int, conc: int, cells: List[str],
                   suffix: str = "") -> Dict[str, Any]:
@@ -507,13 +590,20 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                     # overwrite the first run's analysis files
                     "label": "%s-%s-c%dk%d%s"
                              % (tag, cid, conc, k, suffix),
-                    "n": conc, "offset": 0}
+                    "n": conc, "offset": 0,
+                    # a conversation states its own (longer) prompt; the legacy
+                    # single-round shape stays byte-identical so old payloads
+                    # and old expectations mean exactly what they meant
+                    **({} if turns_n == 1 else {
+                        "turn": turns_n,
+                        "prompt_tokens": measured_prompt(wl),
+                        "decode_tokens": int(wl["decode"])})}
 
         cur: Optional[Dict[str, Any]] = None
         m = 0
         for (k, conc), shared in sorted(jobs.items(),
                                         key=lambda kv: (kv[0][1], kv[0][0])):
-            if cur is None or k < m:
+            if cur is None or k < m or flat_multi:
                 # a new chain: the id must come from the chain count, and it
                 # is stamped into every label of THIS chain only (an earlier
                 # draft recomputed it per job, so inherited waves were
@@ -527,7 +617,7 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                 cid = cur["id"]
                 low = m
             for off, n in _chunks(low, k, chunk):
-                cur["warms"].append(_warm(cid, off, n, k))
+                cur["warms"].extend(_warm(cid, off, n, k))
             cur["warm_rows"] += max(0, k - low)
             cur["max_k"] = max(cur["max_k"], k)
             m = max(m, k)
@@ -539,17 +629,18 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                     sfx = "-r%d" % rep
                     wave["redos"].append({
                         "purge": _purge(cid, sfx), "cell": shared[0],
-                        "warms": [_warm(cid, off, n, k, sfx)
-                                  for off, n in _chunks(0, k, chunk)],
+                        "warms": [st for off, n in _chunks(0, k, chunk)
+                                  for st in _warm(cid, off, n, k, sfx)],
                         "wave": _wave(cid, k, conc, shared, sfx)})
             wave["inherited"] = bool(cur["waves"])
             cur["waves"].append(wave)
             m = max(m, conc)
         for ch in chains:
             if ch["workload"] == wid:
-                ch["repair_warms"] = [_warm(ch["id"], off, n, ch["max_k"])
-                                      for off, n in
-                                      _chunks(0, ch["max_k"], chunk)]
+                ch["repair_warms"] = [st for off, n in
+                                      _chunks(0, ch["max_k"], chunk)
+                                      for st in _warm(ch["id"], off, n,
+                                                      ch["max_k"])]
     return chains
 
 
@@ -639,7 +730,12 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
     _scenario, _profile, length, _conc, decode = parse_cell(step["cell"])
     # warm rounds are prefill-only: the prefix KV is what a later hit reads,
     # and 700 decode tokens per warm request would only add queue time.
-    dec = 1 if kind == "warm" else decode
+    # a multi-turn step carries its own geometry: turn t prompts M+(t-1)*N and
+    # decodes the workload's N (its output is what the next turn continues
+    # from).  Steps without these keys are the legacy shape: warm rounds are
+    # prefill-only (dec=1) because their only job was to plant prefix KV.
+    dec = int(step.get("decode_tokens")
+              or (1 if kind == "warm" else decode))
     # NOTE: never pass --capture-raw here.  The tier attribution reads the
     # engine's sglext.cached_tokens_details out of the raw reply extras; an
     # override to "none" makes EVERY attribution "unavailable" and blinds
@@ -648,6 +744,7 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
     # --prompt-tokens MUST be passed: the experiment TOML carries its own
     # (51201 on ai4090) and would silently override the scenario length,
     # which would also skew the K = capacity / per-request-token maths.
+    length = int(step.get("prompt_tokens") or length)
     extra = ["--label", step["label"],
              "--prompt-tokens", str(length),
              "--dataset-offset", str(step.get("offset", 0)),
@@ -674,13 +771,19 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
     return meas
 
 
+def cell_turns(cell: str) -> int:
+    """Turn count encoded in a cell name (absent = the legacy single turn)."""
+    m = re.search(r"t(\d+)$", cell)
+    return int(m.group(1)) if m else 1
+
+
 def parse_cell(cell: str) -> Tuple[Optional[str], str, int, int, int]:
     """'coding-hbm-len56000xc8xd700' -> (coding, hbm, 56000, 8, 700).
     Manual (no scenario) cells start with the profile:
     'hbm-len51201xc8xd8' -> (None, hbm, 51201, 8, 8)."""
     alt = "|".join(re.escape(x) for x in list(PROFILES) + sorted(
         set(CELL_PROFILE_MAP) - set(PROFILES)))
-    m = re.fullmatch(r"(?:([a-z]+)-)?(%s)-len(\d+)xc(\d+)xd(\d+)"
+    m = re.fullmatch(r"(?:([a-z]+)-)?(%s)-len(\d+)xc(\d+)xd(\d+)(?:t\d+)?"
                      % alt, cell)
     if not m:
         # Never guess: an earlier version fell back to ("hbm", 0, 0, 0), which
@@ -695,15 +798,30 @@ def parse_cell(cell: str) -> Tuple[Optional[str], str, int, int, int]:
             int(length), int(conc), int(decode))
 
 
-def workload_id(scenario: Optional[str], prompt: int, decode: int) -> str:
-    """Stable key for one workload: a scenario name, or a manual length."""
-    return scenario or ("len%dxd%d" % (prompt, decode))
+def workload_id(scenario: Optional[str], prompt: int, decode: int,
+                turns: int = 1) -> str:
+    """Stable key for one workload: a scenario name, or a manual length.
+
+    The round count belongs in the IDENTITY: 2 rounds of M/N measures a
+    different experiment than 1 round of the same M/N, and a --compare must
+    never fold the two into one facet (nor a --resume treat one as the other).
+    """
+    base = scenario or ("len%dxd%d" % (prompt, decode))
+    return base if turns <= 1 else "%s-t%d" % (base, turns)
 
 
-def workload_label(scenario: Optional[str], prompt: int, decode: int) -> str:
-    if scenario and scenario in cb.SCENARIO_TABLE:
-        return cb.SCENARIO_TABLE[scenario][0]
-    return "自定义 %d×%d tok" % (prompt, decode)
+def workload_label(scenario: Optional[str], prompt: int, decode: int,
+                   turns: int = 1) -> str:
+    """Display name.  Rounds are part of what the reader is looking at: the
+    recorded request is the LAST round's, on a prefix the earlier rounds grew
+    (M + (K-1)*N), not the M written after the ×."""
+    base = (cb.SCENARIO_TABLE[scenario][0]
+            if scenario and scenario in cb.SCENARIO_TABLE
+            else "自定义 %d×%d tok" % (prompt, decode))
+    if turns <= 1:
+        return base
+    return "%s ×%d 轮（记录第 %d 轮，前缀 %d）" % (
+        base, turns, turns, prompt + (turns - 1) * decode)
 
 
 def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
@@ -1047,8 +1165,11 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
             A(lines, "")
     flat = getattr(args, "flat", False)
     if flat:
-        A(lines, "**引擎现状（仅作记录：直跑模式不按容量折算 K，也不预热任何"
-          "前缀）**")
+        A(lines, "**引擎现状（仅作记录：直跑模式不按容量折算 K%s）**"
+          % ("；每格自己预热前 %d 轮" % (max(
+              (turns_of(wl) for wl in args.workloads.values()), default=1) - 1)
+             if max((turns_of(wl) for wl in args.workloads.values()),
+                    default=1) > 1 else "，也不预热任何前缀"))
         A(lines, "")
         A(lines, "| 累计层级 | 可用 token | 来源 |")
         A(lines, "|---|---|---|")
@@ -1111,8 +1232,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                       for w, a in unm.items()))
         A(lines, "")
     elif unm and flat:
-        A(lines, "**注意**：%s 的前缀不超过一个 prefill chunk；直跑模式不看"
-          "命中，指标照常统计。"
+        A(lines, "**注意**：%s 能被命中的前缀不超过一个 prefill chunk（记录轮"
+          "可命中的是上一轮的整个前缀）；即使多轮也命中不了，指标照常统计。"
           % "、".join(args.workloads[w]["label"] for w in unm))
         A(lines, "")
 
@@ -1194,13 +1315,41 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "互斥，长度自带，K 按各自长度分别折算）",
          "场景自带上下文与 decode 长度。" if args.mode == "scenario"
          else "每个长度组合是独立的工作负载，各自一份 K 与一组曲线。"))
+    rounds = max((turns_of(wl) for wl in args.workloads.values()), default=1)
+    if rounds > 1:
+        A(lines, "- **每格是一场 %d 轮对话**（`--turns %d`）：并发 C 个请求 = C 个"
+              "用户，第 t 轮发前缀 M+(t-1)N、解码 N；第 1..%d 轮只用来把 KV 写"
+              "进缓存，**只有第 %d 轮被记录**（TTFT 与时延）。所以记录的那一条到"
+              "达时，前缀比第一轮长了 %d 个 token，而它理论上能命中的只有**上一轮"
+              "的整个前缀 M+(K-2)N**，本轮新加的那 N 个必然重算。"
+              % (rounds, rounds, rounds - 1, rounds,
+                 (rounds - 1) * max(int(wl["decode"])
+                                    for wl in args.workloads.values())))
+        A(lines, "- **每轮新增的 N 个 token 取的是数据集同一行的后续 token**，不是"
+              "引擎真的解码出来的那 N 个（这是不改动引擎的代价）。真对话里上一轮解码"
+              "的 KV 已经在树里、能一并命中，本模型命不中 ⇒ **比真对话保守一个 N**，"
+              "只会低估收益，不会高估。要精确到真实 token，让 kvpress 用 "
+              "`return_token_ids` 记回解码结果即可（口径已留好）。")
+        A(lines, "- 容量折算按**记录轮真正占用**的行大小 M+%dN（前缀 + 正在生成的 "
+              "N）来除，所以对话越长、装得下的行数越少。" % rounds)
+        A(lines, "")
+
     if getattr(args, "flat", False):
-        A(lines, "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、不预热。"
-          "`drop_cache --include-storage` → grace → 一次并发 C 的波（C 个绝不"
-          "相同的前缀）。链式条件 `K ≥ M` 在 K=0 时只有 M=0 成立 ⇒ **每格自带"
-          "一次冷重置**，这是语义要求而非浪费：任何残留副本都会污染下一个并发"
-          "档。tier 归属照实记录，只当「清理是否彻底」的证据，不作层级结论；"
-          "跨运行比较用 `--compare`。")
+        A(lines, "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、**格间不复"
+              "用**——每格自己 `drop_cache --include-storage` → grace →（多轮"
+              "形态下）第 1..K-1 轮的预热波 → 第 K 轮的测量波，C 个请求各带一条"
+              "绝不相同的 row。每格自带一次冷重置是语义要求而非浪费：上一格留下的"
+              "副本会污染下一个并发档的起点。tier 归属照实记录（多轮形态下那是"
+              "**真命中**：上一轮写进去的 KV 被这一轮读到），但直跑没有「部署」概"
+              "念，不作层级结论；跨配置比较用 `--compare` 合并。"
+              if max((turns_of(wl) for wl in args.workloads.values()),
+                     default=1) > 1 else
+              "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、不预热。"
+              "`drop_cache --include-storage` → grace → 一次并发 C 的波（C 个绝不"
+              "相同的前缀）。链式条件 `K ≥ M` 在 K=0 时只有 M=0 成立 ⇒ **每格自带"
+              "一次冷重置**，这是语义要求而非浪费：任何残留副本都会污染下一个并发"
+              "档。tier 归属照实记录，只当「清理是否彻底」的证据，不作层级结论；"
+              "跨运行比较用 `--compare`。")
     if runs_hist and kept:
         A(lines, "- **补跑（`--resume`）只跑缺的格**：沿用格不进规划，所以没有"
               " purge、没有预热、没有波。链式复用**只在本次新测的格之间**成立——"
@@ -1225,8 +1374,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
       "热，c16(K=10) 就测不到自己的冷尾了。"
       % ("链式复用" if reused else "逐格冷重置",
          "复用可证明干净的 KV，而不是每格各自重置、各自预热" if reused else
-         ("本场没有任何可复用的 KV（直跑模式不预热 ⇒ K=0 ⇒ 链式条件只在链头"
-          "成立），所以每格各自冷重置" if chained else
+         ("本场没有**跨格**复用的 KV（直跑每格自成一条链：格内预热轮与测量波连着"
+          "跑，格与格之间一律冷重置），所以每格各自冷重置" if chained else
           "本运行由更早的逐格协议产出：每格各自 drop_cache、各自预热、各自"
           "测量，没有复用")))
     if not chained:
@@ -1848,8 +1997,10 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
     A(lines, "")
     A(lines, "- 本报告只读已有的运行 JSON，不发引擎请求；每个系列内部的口径"
           "（链式复用或直跑、探针、自愈重跑）见各自原报表 §5。")
-    A(lines, "- 直跑系列（未加 `--tiers`）没有层级归因：它的「命中」只说明冷"
-          "重置后是否还有副本，不代表某一层。")
+    A(lines, "- 直跑系列（未加 `--tiers`）没有**部署**口径：它的「命中」是引擎"
+          "当前挂着的层给出来的，不区分该不该由这一层代劳。多轮形态（`--turns ≥ "
+          "2`）下这些命中是真的（记录轮读到上一轮写进去的 KV），单轮形态下它们只"
+          "说明冷重置没清干净。")
     A(lines, "- 同一并发档在不同系列间未测得的格子标 `—`，不当 0 处理。")
     A(lines, "- 每格仍是单次测量：跨运行的差值小于单系列内重复波的散布"
           "（实测 ±3~10%）时不应解读为差异。")
@@ -1997,6 +2148,9 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "capacity_override": args.capacity,
         "cost": dict(getattr(args, "cost", None) or {}),
         "flat": bool(getattr(args, "flat", False)),
+        # part of the run's identity: --resume and --compare need to know how
+        # many rounds produced these numbers
+        "turns": int(getattr(args, "turns", None) or 1),
         "l3_clears": int(getattr(args, "l3_clears", 0) or 0),
         "l3_clear_failures": int(getattr(args, "l3_clear_failures", 0) or 0),
         "label": (getattr(args, "run_label", None) or ""),
@@ -2062,6 +2216,10 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     a.warm_cap = doc.get("warm_cap")
     a.capacity = doc.get("capacity_override")
     a.allow_unproven = False
+    # a run recorded before the conversation model exists (or with
+    # --turns 1) is that shape; --resume must continue the SAME experiment, so
+    # the turn count comes from the payload unless --turns is passed explicitly
+    a.turns = int(doc.get("turns") or 1)
     if not a.caps.get("chunked_prefill_size"):
         # payloads recorded before the geometry was stored: the same detect
         # lives in every per-round analysis file on disk (offline read)
@@ -2100,6 +2258,22 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
 
 def _cell_key(row: Dict[str, Any]) -> Tuple[Any, str, int]:
     return (row.get("workload"), row.get("profile"), int(row["conc"]))
+
+
+def _payload_turns(path: str) -> int:
+    """Turn count of a --resume payload (1 for runs recorded before the
+    conversation model).  Read-only; load_resume reports the real errors."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:                                # noqa: BLE001
+        return 1
+    turns = int(doc.get("turns") or 0)
+    if turns:
+        return turns
+    # a payload that predates the top-level field still records it per workload
+    rounds = [int((w or {}).get("turns") or 0)
+              for w in (doc.get("workloads") or {}).values()]
+    return max(rounds) if rounds else 1
 
 
 def load_resume(args) -> None:
@@ -2372,10 +2546,11 @@ def resolve_coverage(args) -> None:
     args.concurrency = conc_list
     workloads: Dict[str, Dict[str, Any]] = {}
     for scen, pr, dec in specs:
-        wid = workload_id(scen, pr, dec)
+        rounds = int(getattr(args, "turns", None) or DEFAULT_TURNS)
+        wid = workload_id(scen, pr, dec, rounds)
         workloads[wid] = {"id": wid, "scenario": scen, "label":
-                          workload_label(scen, pr, dec), "prompt": pr,
-                          "decode": dec}
+                          workload_label(scen, pr, dec, rounds),
+                          "prompt": pr, "decode": dec, "turns": rounds}
     args.workloads = workloads
     # the longest workload drives the dry-plan cost and the default K line
     args.per_request_tokens = max(w["prompt"] + w["decode"]
@@ -2418,15 +2593,28 @@ def plan_cost(args, cells: Sequence[Dict[str, Any]],
     host).  Waves are charged their own rows; the 35s per reset is the
     documented settle+purge+grace floor, never shortened to save time.
     """
-    pr_of = {wid: int(wl["prompt"]) + int(wl["decode"])
-             for wid, wl in args.workloads.items()}
     reps = max(1, int(args.repeats))
+
+    def step_tokens(wl: Dict[str, Any], st: Dict[str, Any]) -> int:
+        """What one step asks the engine to compute: its own prompt length
+        plus the tokens it decodes.  With a conversation each round has its
+        own length (M, M+N, ...), so pricing rows at a single average would
+        under-count the warming rounds -- which is most of the work."""
+        pr = int(st.get("prompt_tokens") or wl["prompt"])
+        dec = int(st.get("decode_tokens")
+                  or (1 if st.get("kind") == "warm" else wl["decode"]))
+        return int(st["n"]) * (pr + dec)
+
     out = {"cold_rows": 0, "hit_rows": 0, "waves": 0, "purges": 0,
-           "l3_clears": 0,
+           "l3_clears": 0, "cold_tokens": 0, "hit_tokens": 0,
            "naive_cold_rows": 0, "naive_hit_rows": 0, "naive_waves": 0,
-           "naive_purges": 0}
+           "naive_purges": 0, "naive_cold_tokens": 0}
     for ch in chains:
-        pr = pr_of[ch["workload"]]        # noqa: F841 (per-workload pr)
+        wl = args.workloads[ch["workload"]]
+        foot = row_footprint(wl)          # what one row costs in the recorded round
+        for st in ch["warms"]:
+            # every warm row is a first touch: full prefill, no restore
+            out["cold_tokens"] += step_tokens(wl, st)
         out["cold_rows"] += ch["warm_rows"]
         out["purges"] += 1
         for w in ch["waves"]:
@@ -2437,16 +2625,29 @@ def plan_cost(args, cells: Sequence[Dict[str, Any]],
                 out["l3_clears"] += 1
             out["cold_rows"] += max(0, w["c"] - w["k"])
             out["hit_rows"] += min(w["k"], w["c"])
+            out["cold_tokens"] += max(0, w["c"] - w["k"]) * foot
+            out["hit_tokens"] += min(w["k"], w["c"]) * foot
             if w["in_place"]:
                 out["waves"] += reps - 1
                 out["hit_rows"] += (reps - 1) * w["c"]
+                out["hit_tokens"] += (reps - 1) * w["c"] * foot
             out["purges"] += len(w["redos"])
             out["waves"] += len(w["redos"])
+            for unit in w["redos"]:
+                # a redo is a fresh chain unit: purge, re-warm cold, then the
+                # same split of hit rows and cold tail
+                out["cold_tokens"] += sum(step_tokens(wl, st)
+                                          for st in unit["warms"])
+                out["cold_tokens"] += max(0, w["c"] - w["k"]) * foot
+                out["hit_tokens"] += min(w["k"], w["c"]) * foot
     for cell in cells:
-        k = cell["warm_target"] or 0
+        # hand-built cell lists (tests, older callers) may not name a workload
+        wl = args.workloads.get(cell.get("workload") or "") or {}
+        foot = row_footprint(wl) if wl else 0
         out["naive_purges"] += 1
         out["naive_waves"] += 1
         out["naive_cold_rows"] += cell["conc"]          # warm + cold tail
+        out["naive_cold_tokens"] += cell["conc"] * foot
         out["naive_hit_rows"] += 0
     return out
 
@@ -2467,7 +2668,7 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
                                     if tok is None else _thousands(tok)))
     custom = [w for w in args.workloads.values() if not w["scenario"]]
     log("# coverage   : %s" % (
-        ("scenario（场景表长度 + %d 条自定义 <prompt>-<decode> 规格）"
+        ("scenario（场景表长度 + %d 条自定义 <prompt>+<decode> 规格）"
          % len(custom)) if (args.mode == "scenario" and custom) else
         "scenario（长度取自场景表）" if args.mode == "scenario" else
         "manual（%s；长度 %s）" % (
@@ -2489,17 +2690,29 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
             ks.append("%s K=%s" % (plabel(profile, args),
                                    "unbounded" if k is None else k))
         log("#   %-22s prompt %-6d decode %-5d KV %-6d | %s"
-            % (wl["label"], wl["prompt"], wl["decode"], pr, " · ".join(ks)))
+            % (wl["label"], wl["prompt"], wl["decode"],
+             # what K is divided by: the recorded round's footprint
+             row_footprint(wl), " · ".join(ks)))
     log("# 形态：%s" % (
-        "直跑（默认）：不折算 K、不预热，一条「当前部署」曲线；分层实验请加 "
+        "直跑（默认）：不折算 K、格间不复用，一条「当前部署」曲线；分层实验请加 "
         "--tiers device,device+host,device+host+storage" if args.flat else
         "分层 --tiers %s" % ",".join(args.profiles)))
-    log("# 执行策略：链式复用（并发升序、同并发按 warm 升序；warm ≥ 链内"
-        "已触碰行上限则继承状态并只增量预热，否则另起一链冷重置）")
+    log("# 执行策略：%s" % (
+        "每格自成一条链：格内按轮发（第 1..K-1 轮预热 → 第 K 轮记录），格与格"
+        "之间一律冷重置" if getattr(args, "flat", False) and max(
+            (turns_of(wl) for wl in args.workloads.values()), default=1) >= 2
+        else "链式复用（并发升序、同并发按 warm 升序；warm ≥ 链内已触碰行上限"
+             "则继承状态并只增量预热，否则另起一链冷重置）"))
     for ch in chains:
         wl = args.workloads[ch["workload"]]
-        log("#   %s [%s] 冷重置1 · 增量预热 %d 行 · 波 %d"
-            % (ch["id"], wl["label"], ch["warm_rows"], len(ch["waves"])))
+        # with a conversation the warm rows are walked turn by turn, so the
+        # step count (not just the row count) is what tells you the cost
+        rounds = max(turns_of(wl) for wl in args.workloads.values()) \
+            if args.workloads else 1
+        warm_note = ("增量预热 %d 行" % ch["warm_rows"] if rounds == 1 else
+                     "预热 %d 行×%d 轮" % (ch["warm_rows"], rounds - 1))
+        log("#   %s [%s] 冷重置1 · %s · 波 %d"
+            % (ch["id"], wl["label"], warm_note, len(ch["waves"])))
         for w in ch["waves"]:
             who = "、".join(PROFILES[parse_cell(c)[1]]["label"]
                             for c in w["cells"])
@@ -2509,27 +2722,30 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
                    "  ← 冷尾 %d 行" % (w["c"] - w["k"]),
                    " · 波前清 L3" if w["step"].get("clear_l3") else ""))
     cost = plan_cost(args, cells, chains)
-    pr_mean = (sum(w["prompt"] + w["decode"]
-                   for w in args.workloads.values())
-               / max(1, len(args.workloads)))
-    tokens = cost["cold_rows"] * pr_mean
-    est = (tokens / 5170.0 + cost["hit_rows"] * pr_mean / 20000.0
+    tokens = cost["cold_tokens"]
+    est = (tokens / 5170.0 + cost["hit_tokens"] / 20000.0
            + cost["purges"] * 35.0 + cost.get("l3_clears", 0) * 4.0)
-    naive = (cost["naive_cold_rows"] * pr_mean / 5170.0
+    naive = (cost["naive_cold_tokens"] / 5170.0
              + cost["naive_purges"] * 35.0 + cost.get("l3_clears", 0) * 4.0)
     log("# 复用后：冷重置 %d 次（逐格 %d）· 预热+冷尾 %d 行（逐格 %d）· "
         "波 %d 次（逐格 %d）· 波前清空 L3 %d 次"
         % (cost["purges"], cost["naive_purges"], cost["cold_rows"],
            cost["naive_cold_rows"], cost["waves"], cost["naive_waves"],
            cost.get("l3_clears", 0)))
-    log("# 预计：≈ %s（逐格冷重置 ≈ %s，约 %.1fx）"
-        % (cb._fmt_dur(est), cb._fmt_dur(naive),
-           naive / est if est else 0))
+    # the "chained vs per-cell" ratio only means something when chaining
+    # actually saved resets -- a conversation cell in flat mode carries its own
+    # warm rounds, so naive and chained coincide
+    reused = cost["naive_purges"] > cost["purges"]
+    log("# 预计：≈ %s%s"
+        % (cb._fmt_dur(est),
+           "（逐格冷重置 ≈ %s，约 %.1fx）"
+           % (cb._fmt_dur(naive), naive / est if est else 0) if reused
+           else "（每格独立冷重置：无跨格复用可省）"))
     log("#           冷 prefill %s tok @5.17k tok/s + 命中恢复 %d 行 "
-        "@20k tok/s + %d 次冷重置 ×35s · 共 %d 波（并发不加速 prefill，"
-        "已实测 5.17k tok/s）"
-        % (_thousands(tokens), cost["hit_rows"], cost["purges"],
-           cost["waves"]))
+        "(%s tok) @20k tok/s + %d 次冷重置 ×35s · 共 %d 波（并发不加速 "
+        "prefill，已实测 5.17k tok/s）"
+        % (_thousands(tokens), cost["hit_rows"],
+           _thousands(cost["hit_tokens"]), cost["purges"], cost["waves"]))
 
 
 def serve_report(stamp: str, args) -> Optional[int]:
@@ -2603,6 +2819,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--repeats", type=int, default=1,
                     help="measured waves per cell; median across repeats "
                          "(default 1)")
+    ap.add_argument("--turns", type=int, default=None, metavar="K",
+                    help="conversation rounds per cell (default 2): rounds "
+                         "1..K-1 only warm the cache, round K is the recorded "
+                         "one.  Round t sends prefix M+(t-1)*N and decodes N, "
+                         "so the recorded request arrives with a prefix the "
+                         "previous round just grew -- which is what has to "
+                         "still be resident to be a hit.  Use --turns 1 for "
+                         "the single-shot shape (warm the exact prefix, then "
+                         "measure it)")
     ap.add_argument("--strict", action="store_true",
                     help="exit 3 when a cell hit a tier deeper than its "
                          "profile allows")
@@ -2653,6 +2878,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--render-only", type=Path, default=None, metavar="JSON",
                     help="re-render a saved run's report offline")
     args = ap.parse_args(argv)
+
+    # Resolved before ANYTHING reads a workload: the round count is part of the
+    # workload identity (cell names, capacity maths, step shapes), and a
+    # resumed run continues the experiment it started, so its turn count comes
+    # from the payload unless the user says otherwise.
+    if args.turns is None:
+        args.turns = _payload_turns(args.resume) if args.resume \
+            else DEFAULT_TURNS
+    if args.turns < 1:
+        _die("--turns 至少 1（1 = 单轮老形态：预热什么就测什么）")
 
     if args.render_only:
         return render_only(args.render_only)
@@ -2712,10 +2947,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.capacity:
             _die("--capacity 只在 --tiers 分层模式有意义：直跑不按容量折算 K")
         if args.warm_cap is not None:
-            _die("--warm-cap 只在 --tiers 分层模式有意义：直跑不预热任何前缀")
+            _die("--warm-cap 只在 --tiers 分层模式有意义：直跑预热的是本格自己要"
+                 "测的那 C 行（C 个用户各发一轮），不按容量设上限")
         if args.safety != DEFAULT_SAFETY or args.warm_chunk != DEFAULT_WARM_CHUNK:
-            log("NOTE: 直跑模式不折算容量也不预热，--safety / --warm-chunk "
-                "不会起作用")
+            log("NOTE: 直跑模式不按容量折算，--safety / --warm-chunk 不起作用"
+                "（预热波仍按 --warm-chunk 分批发送，但不受容量上限约束）")
     args.capacity = _parse_capacity(args.capacity)
     resolve_coverage(args)          # scenarios vs manual lengths (see above)
 
@@ -2773,13 +3009,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             wid = r["workload"]
             if wid and wid not in args.workloads:
                 m = r.get("measure") or {}
+                dec = int(m.get("decode_tokens") or 0)
+                k = cell_turns(r["cell"]) if r.get("cell") else int(
+                    args.turns or 1)
+                # what the payload recorded is turn K's prompt; the geometry
+                # helpers need the BASE length M
+                pr = int(m.get("prompt_tokens") or 0) - (k - 1) * dec
                 args.workloads[wid] = {
                     "id": wid, "scenario": r.get("scenario"),
-                    "label": workload_label(r.get("scenario"),
-                                            int(m.get("prompt_tokens") or 0),
-                                            int(m.get("decode_tokens") or 0)),
-                    "prompt": int(m.get("prompt_tokens") or 0),
-                    "decode": int(m.get("decode_tokens") or 0)}
+                    "label": workload_label(r.get("scenario"), pr, dec, k),
+                    "prompt": pr, "decode": dec, "turns": k}
         args.concurrency = sorted(set(args.concurrency) | {
             int(r["conc"]) for r in args.resume_rows})
         args.skip_cells = {_cell_key(r) for r in args.resume_rows}
@@ -2788,6 +3027,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     # page-aligned prefix <= chunked_prefill_size matches zero tokens in
     # every tier, so all three deployments necessarily give identical
     # curves.  Say so up front, then keep going.
+    # The conversation grows each round's prompt by N, and every round's tokens
+    # have to come from somewhere: the dataset's own row.  `rows< R>-len<L>` in
+    # the file name states L, so refuse here instead of letting the engine fail
+    # minutes into the run.
+    ds_name = str(getattr(args, "dataset", "") or "")
+    m_len = re.search(r"rows(\d+)-len(\d+)", ds_name)
+    if m_len and args.workloads:
+        row_len = int(m_len.group(2))
+        over = [wl for wl in args.workloads.values()
+                if measured_prompt(wl) > row_len]
+        if over:
+            wl = over[0]
+            fit = 1 + (row_len - int(wl["prompt"])) // max(1, int(wl["decode"]))
+            _die("数据集每行只有 %d tok（%s），而 %d 轮的最后一轮要发 %d tok 前缀"
+                 "（M+(K-1)N = %d+(%d-1)×%d）。把 --turns 降到 ≤%d，或换每行更长"
+                 "的数据集。" % (row_len, Path(ds_name).name, turns_of(wl),
+                                 measured_prompt(wl), wl["prompt"],
+                                 turns_of(wl), wl["decode"], max(1, fit)))
+
     bad = degenerate_workloads(args.caps, args.workloads)
     args.unmatchable = {w["id"]: aligned for w, aligned in bad}
     if bad:
