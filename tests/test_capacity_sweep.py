@@ -1526,3 +1526,22 @@ def test_resume_rejects_a_compare_report_and_unknown_file(tmp_path,
         cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
                  "--resume", str(cmp_json)])
     assert "不能被补跑" in capsys.readouterr().err
+
+
+def test_resume_in_flat_mode_fills_a_single_hole(tmp_path, monkeypatch,
+                                                 capsys):
+    """Flat mode is the common case for 补跑 (one concurrency point left
+    out).  The new cell may not inherit anything: flat means K=0, so it gets
+    its own cold reset -- carried cells contribute state to nobody."""
+    _resume_args(monkeypatch, tmp_path)
+    old = _write_run(tmp_path, "FLATH", [1, 2, 4], 16385, 100.0, flat=True)
+    capsys.readouterr()
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                  "--resume", str(old), "--prompt-tokens", "16385",
+                  "--decode-tokens", "1", "--concurrency", "1,2,4,8"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "沿用已有 3 格（不重跑），本次待跑 1 格" in out
+    assert "形态：直跑（默认）" in out
+    assert "冷尾 8 行" in out                  # the one new wave, own reset
+    assert "warm=1 " not in out and "warm=2 " not in out
