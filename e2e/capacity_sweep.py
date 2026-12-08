@@ -236,13 +236,16 @@ def warm_target(profile: str, conc: int, caps: Dict[str, Any],
     return max(1, int(math.floor(safety * total / per_request_tokens)))
 
 
-def resolve_warm(args, profile: str, conc: int) -> Optional[int]:
-    """warm count for one cell: capacity estimate, explicit override, cap."""
+def resolve_warm(args, profile: str, conc: int,
+                 per_request: int) -> Optional[int]:
+    """warm count for one cell: capacity estimate, explicit override, cap.
+    per_request is the WORKLOAD's prompt+decode: K = capacity ÷ per-request
+    KV, so a manual length changes the budget and must never reuse the
+    scenario's pre-computed number."""
     if args.capacity and profile in args.capacity:
         k: Optional[int] = args.capacity[profile]
     else:
-        k = warm_target(profile, conc, args.caps, args.per_request_tokens,
-                        args.safety)
+        k = warm_target(profile, conc, args.caps, per_request, args.safety)
     if k is None:
         k = conc if args.warm_cap is None else min(conc, args.warm_cap)
     else:
@@ -253,23 +256,32 @@ def resolve_warm(args, profile: str, conc: int) -> Optional[int]:
 
 
 # ------------------------------------------------------------------- steps --
+def cell_name(wl: Dict[str, Any], profile: str, conc: int) -> str:
+    """Scenario cells keep the historic '<scen>-<profile>-len..xc..xd..'
+    shape; manual cells have no scenario prefix."""
+    if wl.get("scenario"):
+        return (f"{wl['scenario']}-{profile}-len{wl['prompt']}"
+                f"xc{conc}xd{wl['decode']}")
+    return (f"{profile}-len{wl['prompt']}xc{conc}xd{wl['decode']}")
+
+
 def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
-    """Flat step list: per cell a cold reset (settle → drop → grace), the
-    warm runs, then the measured wave."""
+    """Flat step list grouped into execution units.  One unit = one repeat
+    of one cell: cold reset (control) -> warm chunks -> measured wave.  The
+    executor re-runs the whole unit when either phase proves the purge was
+    incomplete, and a repeat re-issues the cold reset as well (re-measuring
+    a still-warm cell would silently turn cold rows into hits)."""
     steps: List[Dict[str, Any]] = []
-    for scenario in args.scenario_ids:
-        _label, prompt, decode = cb.SCENARIO_TABLE[scenario]
+    for wid, wl in args.workloads.items():
+        prompt, decode = int(wl["prompt"]), int(wl["decode"])
+        per_request = prompt + decode
         for profile in args.profiles:
             for conc in args.concurrency:
-                cell = "%s-%s-len%dxc%dxd%d" % (scenario, profile, prompt,
-                                                conc, decode)
-                k = resolve_warm(args, profile, conc)
-                tag = "cap-%s-%s-%s" % (stamp, profile, scenario)
+                cell = cell_name(wl, profile, conc)
+                k = resolve_warm(args, profile, conc, per_request)
+                tag = "cap-%s-%s-%s" % (stamp, profile, wid)
                 for rep in range(max(1, int(args.repeats))):
                     sfx = "" if rep == 0 else "-r%d" % rep
-                    # one execution unit: cold reset -> warm -> measure.
-                    # the executor re-runs the WHOLE unit when either phase
-                    # proves the purge was incomplete (false hits).
                     steps.append({"kind": "control", "cell": cell,
                                   "label": "%s-c%d%s" % (tag, conc, sfx),
                                   "settle": args.settle, "grace": args.grace,
@@ -285,7 +297,7 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
                                       "rounds": 0})
                         off += n
                     steps.append({"kind": "measure", "cell": cell,
-                                  "rep": rep,
+                                  "rep": rep, "workload": wid,
                                   "label": "%s-c%d-meas%s"
                                            % (tag, conc, sfx),
                                   "n": conc, "warm": k, "rounds": 1})
@@ -333,9 +345,7 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
                  % (proc.returncode, proc.stdout[-600:], proc.stderr[-600:]))
         return {"dropped_at": time.time(), "elapsed": time.time() - started}
 
-    scenario, _profile, length, _conc, decode = parse_cell(step["cell"])
-    label, _p, _d = cb.SCENARIO_TABLE[scenario]
-    assert int(_p) == length
+    _scenario, _profile, length, _conc, decode = parse_cell(step["cell"])
     # warm rounds are prefill-only: the prefix KV is what a later hit reads,
     # and 700 decode tokens per warm request would only add queue time.
     dec = 1 if kind == "warm" else decode
@@ -367,24 +377,33 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
     meas = parse_measurement(path, step.get("warm"))
     got = meas.get("prompt_tokens")
     if got is not None and int(got) != int(length):
-        _die("引擎实际用了 %s tok 前缀，场景 %s 要求 %d：本次的容量折算"
+        _die("引擎实际用了 %s tok 前缀，本次要求 %d：容量折算"
              "（K = 容量 ÷ 每请求 KV）不成立，中止。检查 --config 与 "
-             "--prompt-tokens 传递链。" % (got, scenario, length), 6)
+             "--prompt-tokens 传递链。" % (got, length), 6)
     return meas
 
 
-def parse_cell(cell: str) -> Tuple[str, str, int, int, int]:
-    """'coding-hbm-len56000xc8xd700' -> (scenario, profile, len, conc, dec)."""
-    parts = cell.split("-")
-    scenario, profile = parts[0], parts[1]
-    m = [p for p in parts if p.startswith("len")]
-    length, conc, decode = 0, 0, 0
-    if m:
-        hit = re.match(r"len(\d+)xc(\d+)xd(\d+)", m[0])
-        if hit:
-            length, conc, decode = (int(hit.group(1)), int(hit.group(2)),
-                                    int(hit.group(3)))
-    return scenario, profile, length, conc, decode
+def parse_cell(cell: str) -> Tuple[Optional[str], str, int, int, int]:
+    """'coding-hbm-len56000xc8xd700' -> (coding, hbm, 56000, 8, 700).
+    Manual (no scenario) cells start with the profile:
+    'hbm-len51201xc8xd8' -> (None, hbm, 51201, 8, 8)."""
+    m = re.fullmatch(r"(?:([a-z]+)-)?(hbm|l2|l3)-len(\d+)xc(\d+)xd(\d+)",
+                     cell)
+    if not m:
+        return None, "hbm", 0, 0, 0
+    scen, profile, length, conc, decode = m.groups()
+    return scen, profile, int(length), int(conc), int(decode)
+
+
+def workload_id(scenario: Optional[str], prompt: int, decode: int) -> str:
+    """Stable key for one workload: a scenario name, or a manual length."""
+    return scenario or ("len%dxd%d" % (prompt, decode))
+
+
+def workload_label(scenario: Optional[str], prompt: int, decode: int) -> str:
+    if scenario and scenario in cb.SCENARIO_TABLE:
+        return cb.SCENARIO_TABLE[scenario][0]
+    return "手动 len%d×dec%d" % (prompt, decode)
 
 
 def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
@@ -505,9 +524,10 @@ def _beyond(measure: Dict[str, Any], profile: str) -> int:
 
 
 # ------------------------------------------------------------- aggregation --
-def summarise_cell(cell: str, profile: str, scenario: str, conc: int,
-                   warm: Optional[int], runs: List[Dict[str, Any]],
-                   measure: Dict[str, Any]) -> Dict[str, Any]:
+def summarise_cell(cell: str, profile: str, scenario: Optional[str],
+                   conc: int, warm: Optional[int],
+                   runs: List[Dict[str, Any]], measure: Dict[str, Any],
+                   workload: Optional[str] = None) -> Dict[str, Any]:
     hits = _hits(measure, profile)
     beyond = _beyond(measure, profile)
     contam = sum(1 for m in runs if m.get("false_hits")) \
@@ -517,6 +537,9 @@ def summarise_cell(cell: str, profile: str, scenario: str, conc: int,
     return {
         "cell": cell,
         "scenario": scenario,
+        "workload": workload or workload_id(scenario,
+                                            int(measure.get("prompt_tokens")
+                                                or 0), 0),
         "profile": profile,
         "conc": conc,
         "warm_target": warm,
@@ -536,9 +559,11 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                     charts: Dict[str, str]) -> str:
     A = _append
     lines: List[str] = []
-    scen_label = "、".join(args.scenario_labels[s]
-                          for s in args.scenario_ids)
-    per_req = args.per_request_tokens
+    multi = len(args.workloads) > 1
+    wlist = "、".join(
+        "%s（前缀 %d + decode %d ⇒ 每请求 KV %d tok）"
+        % (w["label"], w["prompt"], w["decode"], w["prompt"] + w["decode"])
+        for w in args.workloads.values())
     A(lines, "# 容量阶梯：缓存层级组合 × 并发 —— 每请求指标怎么塌")
     A(lines, "")
     A(lines, "- 目标：同一份工作集（每请求一个**不同**前缀）在并发 "
@@ -547,8 +572,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
       % ("/".join(str(c) for c in args.concurrency),
          "、".join("**%s**" % PROFILES[p]["label"] for p in args.profiles),
          len(args.profiles)))
-    A(lines, "- 场景：%s（前缀 %d tok · decode %d tok ⇒ 每请求 KV ≈ %d tok）"
-      % (scen_label, args.scenario_prompt, args.scenario_decode, per_req))
+    A(lines, "- 工作负载（%s）：%s" % ("场景模式" if args.mode == "scenario"
+                                    else "手动模式", wlist))
     A(lines, "- 端点：%s · 引擎：%s %s · 配置：`%s`"
       % (args.endpoint, args.caps.get("engine") or "-",
          args.caps.get("version") or "", args.config or "-"))
@@ -558,32 +583,42 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     # ---- 0. verdict + capacity derivation --------------------------------
     A(lines, "## 0. 速览：每一档能撑住多少并发")
     A(lines, "")
-    A(lines, "| 部署 | 预热上限 K | 可全服务的并发 | 最大命中/请求 | 最大并发格 TTFT | 端到端 |")
-    A(lines, "|---|---|---|---|---|---|")
-    for profile in args.profiles:
-        k = _profile_k(args, profile, max(args.concurrency))
-        full = _full_served_upto(cells, profile, args.concurrency)
-        top = _find(cells, None, profile, max(args.concurrency)) or \
-            _find_any(cells, profile)
-        hits = top["hits"] if top else None
-        reqs = (top["measure"].get("requests") if top else None)
-        A(lines, "| %s | %s | %s | %s | %s | %s |"
-          % (PROFILES[profile]["label"],
-             "不限" if k is None else k,
-             ("≤ %d" % full) if full else "—",
-             "%d/%s" % (hits, reqs) if top else "—",
-             cb._fmt_s(top["measure"].get("ttft_mean_ms")) if top else "—",
-             cb._fmt_s(top["measure"].get("wall_mean_ms")) if top else "—"))
+    head = "| 工作负载 | 部署 | 预热上限 K | 可全服务的并发 | 最大命中/请求 |" \
+        " 最大并发格 TTFT | 端到端 |" if multi else \
+        "| 部署 | 预热上限 K | 可全服务的并发 | 最大命中/请求 | " \
+        "最大并发格 TTFT | 端到端 |"
+    A(lines, head)
+    A(lines, "|---" * (7 if multi else 6) + "|")
+    for wid, wl in args.workloads.items():
+        pr = wl["prompt"] + wl["decode"]
+        for profile in args.profiles:
+            k = _profile_k(args, profile, max(args.concurrency), pr)
+            ktxt = "不限" if k is None else str(k)
+            if k is not None and k >= max(args.concurrency):
+                ktxt = "%d（≥ 最大并发 %d，全覆盖）" % (k, max(args.concurrency))
+            top = _find_any(cells, wid, profile)
+            full = _full_served_upto(cells, wid, profile, args.concurrency)
+            hits = top["hits"] if top else None
+            reqs = top["measure"].get("requests") if top else None
+            row = ([wl["label"]] if multi else []) + [
+                PROFILES[profile]["label"], ktxt,
+                ("≤ %d" % full) if full else "—",
+                "%d/%s" % (hits, reqs) if top else "—",
+                cb._fmt_s(top["measure"].get("ttft_mean_ms")) if top else "—",
+                cb._fmt_s(top["measure"].get("wall_mean_ms")) if top else "—"]
+            A(lines, "| %s |" % " | ".join(row))
     A(lines, "")
     verdict = _verdict(cells, args)
     if verdict:
-        A(lines, verdict)
-        A(lines, "")
-    A(lines, "**容量推算依据**（每请求 KV ≈ %d tok = 前缀 %d + decode %d）"
-      % (per_req, args.scenario_prompt, args.scenario_decode))
+        for v in verdict:
+            A(lines, v)
+            A(lines, "")
+    A(lines, "**容量推算依据**")
     A(lines, "")
-    A(lines, "| 累计层级 | 可用 token | 折算前缀数 | 来源 |")
-    A(lines, "|---|---|---|---|")
+    wlist2 = list(args.workloads.values())
+    A(lines, "| 累计层级 | 可用 token | %s | 来源 |"
+      % " | ".join("折算前缀数（%s）" % w["label"] for w in wlist2))
+    A(lines, "|" + "---|" * (len(wlist2) + 3))
     dev = args.caps.get("device_tokens")
     host = args.caps.get("host_tokens")
     sto = args.caps.get("storage_tokens")
@@ -594,36 +629,36 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     for label, tok, src in rows:
         if tok is not None:
             cum += float(tok)
-            ktxt = "%d" % max(0, int(math.floor(args.safety * cum / per_req)))
             ttxt = _thousands(cum)
+            ks = [str(max(0, int(math.floor(args.safety * cum
+                                           / (w["prompt"] + w["decode"])))))
+                  for w in wlist2]
         else:
-            ktxt, ttxt = "不限", ("%s（累计）" % _thousands(cum)) if label.startswith("+") else "—"
-        A(lines, "| %s | %s | %s | %s |" % (label, ttxt, ktxt, src))
+            ttxt = ("%s（累计）" % _thousands(cum)) if label.startswith("+") \
+                else "—"
+            ks = ["不限"] * len(wlist2)
+        A(lines, "| %s | %s | %s | %s |" % (label, ttxt, " | ".join(ks), src))
     A(lines, "")
     A(lines, "安全系数 %.2f（留出引擎自身开销与在飞 KV 的余量）。K 是**预热"
       "目标**；实测命中数见 §4，越界即标 ⚠。" % args.safety)
     A(lines, "")
 
-    # ---- 1. TTFT ----------------------------------------------------------
+    # ---- 1..3 per-request metrics ----------------------------------------
     _metric_block(lines, args, cells, charts, stamp,
                   key="ttft_mean_ms", chart="ttft-vs-conc.svg",
-                  chart_alt="图：每请求平均 TTFT 随并发（对数轴，三档部署）",
+                  chart_alt="图：每请求平均 TTFT 随并发（对数轴，各档部署）",
                   title="1. 一、TTFT 随并发",
                   fmt=cb._fmt_s,
                   note="TTFT = 首 token 时延（`ttft_ms.mean`，逐请求平均）。"
                        "超出 K 的请求没有副本可读，只能整段重算 ⇒ 曲线陡升。")
-
-    # ---- 2. decode speed --------------------------------------------------
     _metric_block(lines, args, cells, charts, stamp,
                   key="decode_tps_mean", chart="decode-tps-vs-conc.svg",
                   chart_alt="图：每请求 decode 速度随并发（completion tok/s）",
                   title="2. 二、decode 速度随并发",
                   fmt=cb._fmt_i,
                   note="decode 速度 = 每请求 `output_tokens_per_s` 的平均"
-                       "（= 1000 ÷ TPOT）。并发越高、批内 decode 越挤，"
-                       "速度下降与缓存层级无关；重算把队列拖长会进一步压低它。")
-
-    # ---- 3. wall ----------------------------------------------------------
+                       "（= 1000 ÷ TPOT）。并发越高、批内 decode 越挤，速度"
+                       "下降与缓存层级无关；重算把队列拖长会进一步压低它。")
     _metric_block(lines, args, cells, charts, stamp,
                   key="wall_mean_ms", chart="wall-vs-conc.svg",
                   chart_alt="图：每请求端到端完成时间随并发（对数轴）",
@@ -635,32 +670,37 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     # ---- 4. throughput / servable concurrency -----------------------------
     A(lines, "## 4. 四、可服务并发与吞吐")
     A(lines, "")
-    rp = "charts-capacity/%s/hits-vs-conc.svg" % stamp
-    if rp in charts:
-        A(lines, "![图：命中缓存的请求数随并发（与理想全命中对比）](%s)" % rp)
+    for chart, alt in (("hits-vs-conc.svg",
+                        "图：命中缓存的请求数随并发（与理想全命中对比）"),
+                       ("agg-tps-vs-conc.svg",
+                        "图：整请求吞吐随并发（prompt+completion tok/s，"
+                        "wall 口径）")):
+        rp = "charts-capacity/%s/%s" % (stamp, chart)
+        if rp in charts:
+            A(lines, "![%s](%s)" % (alt, rp))
+            A(lines, "")
+    for wid, wl in args.workloads.items():
+        if multi:
+            A(lines, "#### %s" % wl["label"])
+            A(lines, "")
+        A(lines, "| 并发 | %s |"
+          % " | ".join("%s 命中 | 整请求 tok/s" % PROFILES[pp]["label"]
+                       for pp in args.profiles))
+        A(lines, "|---" + "|---" * (2 * len(args.profiles)) + "|")
+        for conc in args.concurrency:
+            row = [str(conc)]
+            for profile in args.profiles:
+                cell = _find(cells, wid, profile, conc)
+                if not cell:
+                    row += ["—", "—"]
+                    continue
+                m = cell["measure"]
+                row.append("%d/%d%s" % (cell["hits"],
+                                        m.get("requests") or 0,
+                                        " ⚠" if cell["beyond"] else ""))
+                row.append(cb._fmt_i(m.get("agg_tps")))
+            A(lines, "| %s |" % " | ".join(row))
         A(lines, "")
-    rp = "charts-capacity/%s/agg-tps-vs-conc.svg" % stamp
-    if rp in charts:
-        A(lines, "![图：整请求吞吐随并发（prompt+completion tok/s，wall 口径）]"
-                 "(%s)" % rp)
-        A(lines, "")
-    A(lines, "| 并发 | %s |"
-      % " | ".join("%s 命中 | 整请求 tok/s" % PROFILES[p]["label"]
-                   for p in args.profiles))
-    A(lines, "|---" + "|---" * (2 * len(args.profiles)) + "|")
-    for conc in args.concurrency:
-        row = [str(conc)]
-        for profile in args.profiles:
-            cell = _find(cells, None, profile, conc)
-            if not cell:
-                row += ["—", "—"]
-                continue
-            m = cell["measure"]
-            row.append("%d/%d%s" % (cell["hits"], m.get("requests") or 0,
-                                    " ⚠" if cell["beyond"] else ""))
-            row.append(cb._fmt_i(m.get("agg_tps")))
-        A(lines, "| %s |" % " | ".join(row))
-    A(lines, "")
     A(lines, "「命中」= 逐请求 tier 归属落在该档允许层内的请求数。**⚠ 的两种"
       "含义**：(a) 越界命中——hbm 档却报 host 等，说明预热数超出容量推算；"
       "(b) 假命中——第 K 行之后本应无副本的请求报了命中（或预热轮命中），"
@@ -671,6 +711,12 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     # ---- 5. method --------------------------------------------------------
     A(lines, "## 5. 五、方法与口径")
     A(lines, "")
+    A(lines, "- 覆盖模式：**%s**。%s"
+      % ("场景模式（`--scenario`）" if args.mode == "scenario"
+         else "手动模式（`--prompt-tokens` / `--decode-tokens`；与 --scenario "
+              "互斥，长度自带，K 按各自长度分别折算）",
+         "场景自带上下文与 decode 长度。" if args.mode == "scenario"
+         else "每个长度组合是独立的工作负载，各自一份 K 与一组曲线。"))
     A(lines, "- 每格流程：`drop_cache --include-storage` 清空三层 → grace "
       "%ss → 预热前 K 个前缀（每块 ≤%d 行，**prefill-only**："
       "`--decode-tokens 1`，命中只依赖前缀 KV）→ 并发 C 测量轮。"
@@ -701,7 +747,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
       "不是总时延）；decode 速度取逐请求 `output_tokens_per_s` 的均值；"
       "整请求 tok/s = prompt+completion ÷ wall（服务端实测）。")
     A(lines, "- 图表：`runs/charts-capacity/%s/*.svg` 由本报告数据确定性生成"
-      "（纯 SVG，暗色自适应）；每场景一个分面，分面内三档部署三条线。"
+      "（纯 SVG，暗色自适应）；每工作负载一个分面，分面内各档部署各一条线。"
       % stamp)
     A(lines, "- 数据文件：同戳 `.json`（结构化全量）与逐轮 `kvpress-*.analysis.json`"
       "（逐请求明细 + tier 证据）。")
@@ -710,32 +756,30 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     # ---- 6. evidence ------------------------------------------------------
     A(lines, "## 6. 六、证据链（每格测量轮）")
     A(lines, "")
-    A(lines, "| 部署 | 并发 | K(预热) | 命中/请求 | TTFT ms | TTFT p95 | "
-      "decode tok/s | 端到端 ms | tier 归属 | 文件 |")
-    A(lines, "|---|---|---|---|---|---|---|---|---|---|")
-    for cell in sorted(cells, key=lambda c: (c["profile"],
-                                             PROFILES[c["profile"]]["label"],
-                                             c["conc"])):
-        m = cell["measure"]
-        A(lines, "| %s%s | %d | %s | %d/%d | %s | %s | %s | %s | %s | `%s` |"
-          % (PROFILES[cell["profile"]]["label"],
-             " ⚠" if cell.get("beyond") or cell.get("false_hits") else "",
+    A(lines, "| %s部署 | 并发 | K(预热) | 命中/请求 | TTFT ms | TTFT p95 | "
+      "decode tok/s | 端到端 ms | tier 归属 | 文件 |"
+      % ("工作负载 | " if multi else ""))
+    A(lines, "|---" * (11 if multi else 10) + "|")
+    for cell in sorted(cells, key=lambda c: (c.get("workload") or "",
+                                             c["profile"], c["conc"])):
+        A(lines, "| %s%s%s | %d | %s | %d/%d | %s | %s | %s | %s | %s "
+              "| `%s` |"
+          % ("%s | " % args.workloads[cell["workload"]]["label"] if multi
+             else "",
+             PROFILES[cell["profile"]]["label"],
+             " ⚠" if cell["beyond"] or cell.get("false_hits") else "",
              cell["conc"],
              "—" if cell["warm_target"] is None else cell["warm_target"],
-             cell["hits"], m.get("requests") or 0,
-             _f1(m.get("ttft_mean_ms")), _f1(m.get("ttft_p95_ms")),
-             _f1(m.get("decode_tps_mean")), _f1(m.get("wall_mean_ms")),
+             cell["hits"], cell["measure"].get("requests") or 0,
+             _f1(cell["measure"].get("ttft_mean_ms")),
+             _f1(cell["measure"].get("ttft_p95_ms")),
+             _f1(cell["measure"].get("decode_tps_mean")),
+             _f1(cell["measure"].get("wall_mean_ms")),
              ",".join("%s×%d" % (k, v) for k, v in
-                      _sorted_tiers(m.get("tier_counts") or {})) or "-",
-             Path(m["analysis_path"]).name))
+                      _sorted_tiers(cell["measure"].get("tier_counts") or {}))
+             or "-",
+             Path(cell["measure"]["analysis_path"]).name))
     A(lines, "")
-    bad = [c for c in cells if c["beyond"]]
-    if bad:
-        A(lines, "⚠ **越界命中**：%s —— 相应格的 K 超过该档真实容量，"
-          "指标偏乐观，勿直接引用（--strict 下脚本退出 3）。"
-          % "、".join("%s/c%d" % (PROFILES[c["profile"]]["label"], c["conc"])
-                      for c in bad))
-        A(lines, "")
     unknown = [c for c in cells if c.get("unproven")]
     if unknown:
         A(lines, "◌ **无法证明归属**：%s —— 引擎未回传缓存字段"
@@ -744,6 +788,13 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
           % "、".join("%s/c%d（%d 请求）" % (PROFILES[c["profile"]]["label"],
                                             c["conc"], c["unproven"])
                       for c in unknown))
+        A(lines, "")
+    bad = [c for c in cells if c["beyond"]]
+    if bad:
+        A(lines, "⚠ **越界命中**：%s —— 相应格的 K 超过该档真实容量，"
+          "指标偏乐观，勿直接引用（--strict 下脚本退出 3）。"
+          % "、".join("%s/c%d" % (PROFILES[c["profile"]]["label"], c["conc"])
+                      for c in bad))
         A(lines, "")
     dirty = [c for c in cells if c.get("false_hits")]
     if dirty:
@@ -774,19 +825,31 @@ def _k_int(tokens: Optional[float], per_req: int, safety: float) -> str:
     return "%d" % max(0, int(math.floor(safety * tokens / per_req)))
 
 
-def _profile_k(args, profile: str, conc: int) -> Optional[int]:
+def _profile_k(args, profile: str, conc: int,
+               per_request: Optional[int] = None) -> Optional[int]:
     if args.capacity and profile in args.capacity:
         return args.capacity[profile]
-    return warm_target(profile, conc, args.caps, args.per_request_tokens,
-                       args.safety)
+    if per_request is None:
+        per_request = args.per_request_tokens
+    return warm_target(profile, conc, args.caps, per_request, args.safety)
 
 
-def _find(cells, scenario: Optional[str], profile: str,
+def _wl(args, wid: str) -> Dict[str, Any]:
+    return (getattr(args, "workloads", None) or {}).get(wid) or {}
+
+
+def _wl_pr(args, wid: str) -> int:
+    wl = _wl(args, wid)
+    pr = int(wl.get("prompt") or 0) + int(wl.get("decode") or 0)
+    return pr or int(args.per_request_tokens or 0)
+
+
+def _find(cells, workload: Optional[str], profile: str,
           conc: int) -> Optional[Dict[str, Any]]:
     for cell in cells:
         if cell["profile"] != profile or cell["conc"] != conc:
             continue
-        if scenario is None or cell["scenario"] == scenario:
+        if workload is None or cell.get("workload") == workload:
             return cell
     return None
 
@@ -804,37 +867,47 @@ def _metric_block(lines: List[str], args, cells, charts: Dict[str, str],
     else:
         A(lines, "（本指标无图：数据不足。）")
         A(lines, "")
-    A(lines, "| 并发 | %s |"
-      % " | ".join("%s（命中/请求）" % PROFILES[p]["label"]
-                   for p in args.profiles))
-    A(lines, "|---" + "|---" * len(args.profiles) + "|")
-    for conc in args.concurrency:
-        row = [str(conc)]
-        for profile in args.profiles:
-            cell = _find(cells, None, profile, conc)
-            if not cell:
-                row.append("—")
-                continue
-            m = cell["measure"]
-            val = m.get(key)
-            shown = "—" if val is None else fmt(val)
-            row.append("%s（%d/%d%s）"
-                       % (shown, cell["hits"], m.get("requests") or 0,
-                          " ⚠" if cell["beyond"] else ""))
-        A(lines, "| %s |" % " | ".join(row))
-    A(lines, "")
+    multi = len(args.workloads) > 1
+    for wid, wl in args.workloads.items():
+        if multi:
+            A(lines, "#### %s" % wl["label"])
+            A(lines, "")
+        A(lines, "| 并发 | %s |"
+          % " | ".join("%s（命中/请求）" % PROFILES[pp]["label"]
+                       for pp in args.profiles))
+        A(lines, "|---" + "|---" * len(args.profiles) + "|")
+        for conc in args.concurrency:
+            row = [str(conc)]
+            for profile in args.profiles:
+                cell = _find(cells, wid, profile, conc)
+                if not cell:
+                    row.append("—")
+                    continue
+                m = cell["measure"]
+                val = m.get(key)
+                shown = "—" if val is None else fmt(val)
+                row.append("%s（%d/%d%s）"
+                           % (shown, cell["hits"], m.get("requests") or 0,
+                              " ⚠" if cell["beyond"] else ""))
+            A(lines, "| %s |" % " | ".join(row))
+        A(lines, "")
     A(lines, note)
     A(lines, "")
 
 
+def _find_any(cells, workload: Optional[str],
+              profile: str) -> Optional[Dict[str, Any]]:
+    got = [c for c in cells if c["profile"] == profile
+           and (workload is None or c.get("workload") == workload)]
+    return max(got, key=lambda c: c["conc"]) if got else None
 
-def _full_served_upto(cells, profile: str,
+
+def _full_served_upto(cells, workload: Optional[str], profile: str,
                       concs: Sequence[int]) -> Optional[int]:
     """Largest concurrency whose wave was entirely cache-served."""
     best = None
     for conc in sorted(concs):
-        cell = _find([c for c in cells if c["profile"] == profile],
-                     None, profile, conc)
+        cell = _find(cells, workload, profile, conc)
         if cell and cell.get("all_served"):
             best = conc
         elif cell:
@@ -842,96 +915,106 @@ def _full_served_upto(cells, profile: str,
     return best
 
 
-def _find_any(cells, profile: str) -> Optional[Dict[str, Any]]:
-    got = [c for c in cells if c["profile"] == profile]
-    return max(got, key=lambda c: c["conc"]) if got else None
-
-
-def _verdict(cells, args) -> str:
-    """One-sentence reading of the whole sweep, derived from the cells."""
-    parts = []
-    for profile in args.profiles:
-        cell = _find_any(cells, profile)
-        if not cell:
-            continue
-        full = _full_served_upto(cells, profile, args.concurrency)
-        top = _find(cells, None, profile, max(args.concurrency))
-        if full and full >= max(args.concurrency):
-            parts.append("**%s** 在全部并发下都命中（c%d 仍有 %d/%d）"
-                         % (PROFILES[profile]["label"], max(args.concurrency),
-                            cell["hits"],
-                            cell["measure"].get("requests") or 0))
-        elif full:
-            tail = ""
-            if top and not top.get("all_served"):
-                tail = "；c%d 时只命中 %d/%d，平均 TTFT %s" % (
-                    max(args.concurrency), top["hits"],
-                    top["measure"].get("requests") or 0,
-                    cb._fmt_s(top["measure"].get("ttft_mean_ms")))
-            parts.append("**%s** 可全服务到 c%d%s"
-                         % (PROFILES[profile]["label"], full, tail))
-        else:
-            parts.append("**%s** 没有任何并发档全部命中" % PROFILES[profile]["label"])
-    if not parts:
-        return ""
-    return "结论：" + "；".join(parts) + "。"
+def _verdict(cells, args) -> List[str]:
+    """One-sentence reading per workload, derived from the cells."""
+    out: List[str] = []
+    multi = len(args.workloads) > 1
+    for wid, wl in args.workloads.items():
+        parts = []
+        for profile in args.profiles:
+            cell = _find_any(cells, wid, profile)
+            if not cell:
+                continue
+            full = _full_served_upto(cells, wid, profile, args.concurrency)
+            top = _find(cells, wid, profile, max(args.concurrency))
+            if full and full >= max(args.concurrency):
+                parts.append("**%s** 在全部并发下都命中（c%d 仍有 %d/%d）"
+                             % (PROFILES[profile]["label"],
+                                max(args.concurrency), cell["hits"],
+                                cell["measure"].get("requests") or 0))
+            elif full:
+                tail = ""
+                if top and not top.get("all_served"):
+                    tail = "；c%d 时只命中 %d/%d，平均 TTFT %s" % (
+                        max(args.concurrency), top["hits"],
+                        top["measure"].get("requests") or 0,
+                        cb._fmt_s(top["measure"].get("ttft_mean_ms")))
+                parts.append("**%s** 可全服务到 c%d%s"
+                             % (PROFILES[profile]["label"], full, tail))
+            else:
+                parts.append("**%s** 没有任何并发档全部命中"
+                             % PROFILES[profile]["label"])
+        if parts:
+            out.append(("结论（%s）：" % wl["label"] if multi else "结论：")
+                       + "；".join(parts) + "。")
+    return out
 
 
 # ------------------------------------------------------------------ charts --
-def _series_for(cells, args, key: str, scenario: str,
+def _series_for(cells, args, key: str, wid: str,
                 concs: Sequence[int]) -> List[Tuple[str, List]]:
     out = []
     for profile in args.profiles:
         vals = []
         for conc in concs:
-            cell = _find([c for c in cells if c["scenario"] == scenario],
-                         None, profile, conc)
+            cell = _find(cells, wid, profile, conc)
             vals.append(None if not cell else cell["measure"].get(key))
         out.append((PROFILES[profile]["label"], vals))
     return out
 
 
-def _hits_series(cells, args, scenario: str,
+def _hits_series(cells, args, wid: str,
                  concs: Sequence[int]) -> List[Tuple[str, List]]:
     sers = []
     for profile in args.profiles:
         vals = []
         for conc in concs:
-            cell = _find([c for c in cells if c["scenario"] == scenario],
-                         None, profile, conc)
+            cell = _find(cells, wid, profile, conc)
             vals.append(None if not cell else cell["hits"])
         sers.append((PROFILES[profile]["label"], vals))
     sers.append((IDEAL_LABEL, [float(c) for c in concs]))
     return sers
 
 
+CHART_SPECS = (
+    ("ttft_mean_ms", "ttft-vs-conc.svg", True, cb._fmt_s,
+     "每请求平均 TTFT 随并发（对数轴）"),
+    ("decode_tps_mean", "decode-tps-vs-conc.svg", False, cb._fmt_i,
+     "每请求 decode 速度随并发（completion tok/s）"),
+    ("wall_mean_ms", "wall-vs-conc.svg", True, cb._fmt_s,
+     "每请求端到端完成时间随并发（对数轴）"),
+    ("agg_tps", "agg-tps-vs-conc.svg", False, cb._fmt_i,
+     "整请求吞吐随并发（prompt+completion tok/s，wall 口径）"))
+
+
 def write_charts(args, stamp: str, cells: List[Dict[str, Any]]
                  ) -> Dict[str, str]:
-    out: Dict[str, str] = {}
-    for scenario in args.scenario_ids:
-        label = args.scenario_labels[scenario]
+    """One SVG per metric; every workload becomes a facet (panel) inside
+    it.  (Facets used to be written one-per-call into the same filename,
+    so a multi-scenario run silently kept only the last scenario's chart.)
+    """
+    panels: Dict[str, List[Tuple[str, List, List[Tuple[str, List]]]]] = {}
+    hits_panels = []
+    for wid, wl in args.workloads.items():
         concs = [c for c in args.concurrency
-                 if _find([x for x in cells if x["scenario"] == scenario],
-                          None, args.profiles[0], c)]
+                 if _find(cells, wid, args.profiles[0], c)]
         if not concs:
             continue
-        for key, fname, ylog, fmt, ttl in (
-                ("ttft_mean_ms", "ttft-vs-conc.svg", True, cb._fmt_s,
-                 "每请求平均 TTFT 随并发（对数轴）"),
-                ("decode_tps_mean", "decode-tps-vs-conc.svg", False,
-                 cb._fmt_i, "每请求 decode 速度随并发（completion tok/s）"),
-                ("wall_mean_ms", "wall-vs-conc.svg", True, cb._fmt_s,
-                 "每请求端到端完成时间随并发（对数轴）"),
-                ("agg_tps", "agg-tps-vs-conc.svg", False, cb._fmt_i,
-                 "整请求吞吐随并发（prompt+completion tok/s，wall 口径）")):
-            svg = cb.svg_panel_lines(
-                [(label, concs, _series_for(cells, args, key, scenario, concs))],
-                ylog, fmt, ttl)
+        for key, fname, ylog, _fmt, _ttl in CHART_SPECS:
+            panels.setdefault(fname, []).append(
+                (wl["label"], concs, _series_for(cells, args, key, wid, concs)))
+        hits_panels.append(
+            (wl["label"], concs, _hits_series(cells, args, wid, concs)))
+    out: Dict[str, str] = {}
+    for key, fname, ylog, fmt, ttl in CHART_SPECS:
+        if panels.get(fname):
+            svg = cb.svg_panel_lines(panels[fname], ylog, fmt, ttl)
             if svg:
                 out[fname] = svg
+    if hits_panels:
         svg = cb.svg_panel_lines(
-            [(label, concs, _hits_series(cells, args, scenario, concs))],
-            False, lambda v: "—" if v is None else "%d" % round(v),
+            hits_panels, False,
+            lambda v: "—" if v is None else "%d" % round(v),
             "命中缓存的请求数随并发（与理想全命中对比）")
         if svg:
             out["hits-vs-conc.svg"] = svg
@@ -994,10 +1077,8 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "config": str(args.config) if args.config else None,
         "endpoint": args.endpoint,
         "engine": args.caps.get("engine"),
-        "scenarios": {s: {"label": args.scenario_labels[s],
-                          "prompt": cb.SCENARIO_TABLE[s][1],
-                          "decode": cb.SCENARIO_TABLE[s][2]}
-                      for s in args.scenario_ids},
+        "mode": args.mode,
+        "workloads": {wid: dict(wl) for wid, wl in args.workloads.items()},
         "concurrency": list(args.concurrency),
         "profiles": list(args.profiles),
         "capacities": args.caps,
@@ -1032,7 +1113,9 @@ class _Args:
 
 def _args_from_doc(doc: Dict[str, Any]) -> Any:
     """Rebuild the render-time argument namespace from a saved JSON so a
-    past run re-renders without any engine traffic."""
+    past run re-renders without any engine traffic.  Reads the `workloads`
+    block; older JSONs (pre manual-mode) only carry `scenarios`, which is a
+    subset of the same idea, so it is upgraded in place."""
     a = _Args()
     a.config = doc.get("config")
     a.endpoint = doc.get("endpoint") or "-"
@@ -1040,14 +1123,21 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     a.capacity_source = doc.get("capacity_source") or "saved run"
     a.concurrency = doc.get("concurrency") or DEFAULT_CONCURRENCY
     a.profiles = doc.get("profiles") or list(PROFILE_ORDER)
-    a.scenario_ids = list(doc.get("scenarios") or {})
-    a.scenario_labels = {k: (v or {}).get("label", k)
-                         for k, v in (doc.get("scenarios") or {}).items()}
-    a.per_request_tokens = int(doc.get("per_request_tokens") or 0)
-    a.scenario_prompt = (doc.get("scenarios") or {}).get(
-        (a.scenario_ids or ["-"])[0], {}).get("prompt", 0)
-    a.scenario_decode = (doc.get("scenarios") or {}).get(
-        (a.scenario_ids or ["-"])[0], {}).get("decode", 0)
+    wls = doc.get("workloads")
+    if not wls:                                   # legacy scenario-only JSON
+        wls = {}
+        for wid, v in (doc.get("scenarios") or {}).items():
+            v = v or {}
+            pr, dec = int(v.get("prompt") or 0), int(v.get("decode") or 0)
+            wls[wid] = {"id": wid, "scenario": wid, "label":
+                        v.get("label") or wid, "prompt": pr, "decode": dec}
+    a.workloads = wls
+    a.mode = doc.get("mode") or "scenario"
+    first = next(iter(wls.values()), {"prompt": 0, "decode": 0})
+    a.scenario_prompt = int(first.get("prompt") or 0)
+    a.scenario_decode = int(first.get("decode") or 0)
+    a.per_request_tokens = int(doc.get("per_request_tokens")
+                               or (a.scenario_prompt + a.scenario_decode))
     a.safety = float(doc.get("safety") or 0.9)
     a.settle = doc.get("settle") or 5
     a.grace = doc.get("grace") or 15
@@ -1070,6 +1160,14 @@ def render_only(json_path: Path) -> int:
     cells = list((doc.get("cells") or {}).values())
     if not cells:
         _die("render-only: JSON has no cells")
+    for c in cells:
+        if not c.get("workload"):
+            # pre-workload runs keyed everything on the scenario, and those
+            # scenario ids ARE the workload ids resolve_coverage would make
+            pr = int(c.get("per_request") or args.per_request_tokens)
+            c["workload"] = c.get("scenario") or workload_id(
+                None, pr, 0)
+        c.setdefault("per_request", args.per_request_tokens)
     charts = write_charts(args, stamp, cells)
     md = render_markdown(args, stamp, cells, charts)
     out_json = json_path
@@ -1083,11 +1181,11 @@ def render_only(json_path: Path) -> int:
 
 
 # --------------------------------------------------------------------- main --
-def _resolve_scenarios(raw: Optional[str]) -> List[str]:
-    if not raw:
-        return [DEFAULT_SCENARIO]
+def _scenario_ids(raw: Optional[str]) -> List[str]:
+    """Resolve --scenario (Chinese aliases and 'all' accepted)."""
     out: List[str] = []
-    for tok in [t.strip() for t in str(raw).split(",") if t.strip()]:
+    for tok in [t.strip() for t in str(raw or DEFAULT_SCENARIO).split(",")
+                if t.strip()]:
         low = tok.lower()
         sid = cb.SCENARIO_ALIASES.get(low, cb.SCENARIO_ALIASES.get(tok, low))
         if sid == "all":
@@ -1103,6 +1201,64 @@ def _resolve_scenarios(raw: Optional[str]) -> List[str]:
             seen.add(sid)
             uniq.append(sid)
     return uniq
+
+
+def resolve_coverage(args) -> None:
+    """Same mental model as cache_benefit.py (#1):
+
+      * nothing given            -> scenario mode, coding (its own lengths)
+      * --scenario [...]         -> scenario mode (+ --concurrency as a sweep)
+      * --prompt-tokens / --decode-tokens given
+                                 -> manual mode: sweep lengths x concurrency
+      * --concurrency alone      -> manual mode too (lengths fall back to
+                                    51201 x 8, exactly like #1)
+      * --scenario AND a length flag -> refused: a scenario carries its own
+                                    context + decode length
+    """
+    scen_given = args.scenario is not None
+    len_given = (args.prompt_tokens is not None
+                 or args.decode_tokens is not None)
+    manual_given = len_given or args.concurrency is not None
+    if scen_given and len_given:
+        _die("--scenario 与 --prompt-tokens / --decode-tokens 互斥：场景自带"
+             "上下文长度与 decode 长度（%s）。--concurrency 可与场景组合。"
+             % "，".join("%s=%s/%s" % (k, v[1], v[2])
+                         for k, v in cb.SCENARIO_TABLE.items()))
+    conc_list = (cb.parse_int_list("--concurrency", args.concurrency)
+                 if args.concurrency is not None
+                 else list(DEFAULT_CONCURRENCY))
+    conc_list = sorted({max(1, int(c)) for c in conc_list})
+    specs: List[Tuple[Optional[str], int, int]] = []
+    if scen_given or not manual_given:
+        args.mode = "scenario"
+        for sid in _scenario_ids(args.scenario):
+            specs.append((sid, int(cb.SCENARIO_TABLE[sid][1]),
+                          int(cb.SCENARIO_TABLE[sid][2])))
+    else:
+        args.mode = "manual"
+        prompts = (cb.parse_int_list("--prompt-tokens", args.prompt_tokens)
+                   if args.prompt_tokens is not None else [51201])
+        decodes = (cb.parse_int_list("--decode-tokens", args.decode_tokens)
+                   if args.decode_tokens is not None else [8])
+        prompts = [max(1, int(x)) for x in prompts]
+        decodes = [max(1, int(x)) for x in decodes]
+        for pr in prompts:
+            for dec in decodes:
+                specs.append((None, pr, dec))
+    args.concurrency = conc_list
+    workloads: Dict[str, Dict[str, Any]] = {}
+    for scen, pr, dec in specs:
+        wid = workload_id(scen, pr, dec)
+        workloads[wid] = {"id": wid, "scenario": scen, "label":
+                          workload_label(scen, pr, dec), "prompt": pr,
+                          "decode": dec}
+    args.workloads = workloads
+    # the longest workload drives the dry-plan cost and the default K line
+    args.per_request_tokens = max(w["prompt"] + w["decode"]
+                                  for w in workloads.values())
+    first = next(iter(workloads.values()))
+    args.scenario_prompt = first["prompt"]
+    args.scenario_decode = first["decode"]
 
 
 def _parse_capacity(raw: Optional[str]) -> Optional[Dict[str, int]]:
@@ -1131,10 +1287,11 @@ def plan_cost(args, cells: Sequence[Dict[str, Any]]) -> Tuple[int, int]:
     measured wave has to recompute."""
     tokens = 0
     for cell in cells:
+        pr = cell.get("per_request") or args.per_request_tokens
         k = cell["warm_target"]
         warmed = cell["conc"] if k is None else min(k, cell["conc"])
-        tokens += warmed * args.per_request_tokens
-        tokens += max(0, cell["conc"] - warmed) * args.per_request_tokens
+        tokens += warmed * pr
+        tokens += max(0, cell["conc"] - warmed) * pr
     return tokens, len(cells)
 
 
@@ -1151,13 +1308,18 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         tok = args.caps.get("%s_tokens" % tier)
         log("#   %-8s %s tokens" % (tier, "unbounded (backend does not report)"
                                     if tok is None else _thousands(tok)))
-    log("# per-request KV: %d tokens (prompt %d + decode %d)"
-        % (args.per_request_tokens, args.scenario_prompt,
-           args.scenario_decode))
-    for profile in args.profiles:
-        k = _profile_k(args, profile, max(args.concurrency))
-        log("#   %-14s K = %s" % (PROFILES[profile]["label"],
-                                  "unbounded" if k is None else k))
+    log("# coverage   : %s" % ("scenario" if args.mode == "scenario"
+                               else "manual (--prompt-tokens/--decode-tokens)"))
+    top_c = max(args.concurrency)
+    for wid, wl in args.workloads.items():
+        pr = wl["prompt"] + wl["decode"]
+        ks = []
+        for profile in args.profiles:
+            k = _profile_k(args, profile, top_c, pr)
+            ks.append("%s K=%s" % (PROFILES[profile]["label"],
+                                   "unbounded" if k is None else k))
+        log("#   %-22s prompt %-6d decode %-5d KV %-6d | %s"
+            % (wl["label"], wl["prompt"], wl["decode"], pr, " · ".join(ks)))
     for cell in cells:
         log("#   %-40s warm=%-3s conc=%d"
             % (cell["cell"], cell["warm_target"], cell["conc"]))
@@ -1191,7 +1353,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--scenario", default=None, metavar="LIST",
                     help="comma list of coding,agent,chat,math,doc,sci or "
                          "'all' (default %s); each carries its own context + "
-                         "decode length" % DEFAULT_SCENARIO)
+                         "decode length.  Mutually exclusive with "
+                         "--prompt-tokens / --decode-tokens (same rule as "
+                         "cache_benefit.py); giving either length flag "
+                         "switches to manual mode, where a length not given "
+                         "falls back to 51201 x 8" % DEFAULT_SCENARIO)
+    ap.add_argument("--prompt-tokens", default=None, metavar="LIST",
+                    help="manual mode: comma-separated prefix lengths to "
+                         "sweep (default 51201); K is re-derived per length")
+    ap.add_argument("--decode-tokens", default=None, metavar="LIST",
+                    help="manual mode: comma-separated decode lengths to "
+                         "sweep (default 8)")
     ap.add_argument("--concurrency", default=None, metavar="LIST",
                     help="comma list of concurrent requests (default %s)"
                          % ",".join(str(c) for c in DEFAULT_CONCURRENCY))
@@ -1251,35 +1423,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.endpoint:
         _die("--endpoint (or --config with [target].endpoint) is required")
 
-    args.scenario_ids = _resolve_scenarios(args.scenario)
-    args.scenario_labels = {s: cb.SCENARIO_TABLE[s][0]
-                            for s in args.scenario_ids}
-    first = args.scenario_ids[0]
-    args.scenario_prompt = int(cb.SCENARIO_TABLE[first][1])
-    args.scenario_decode = int(cb.SCENARIO_TABLE[first][2])
-
-    args.concurrency = (cb.parse_int_list("--concurrency", args.concurrency)
-                        if args.concurrency else list(DEFAULT_CONCURRENCY))
-    args.concurrency = sorted({max(1, int(c)) for c in args.concurrency})
     args.profiles = [p.strip() for p in str(args.profiles).split(",")
                      if p.strip()]
     for p in args.profiles:
         if p not in PROFILES:
             _die("unknown profile %r (choose from hbm,l2,l3)" % p)
     args.capacity = _parse_capacity(args.capacity)
+    resolve_coverage(args)          # scenarios vs manual lengths (see above)
 
     caps, source = probe_capacities(args.endpoint, offline=args.dry_plan)
     args.caps = caps
     args.capacity_source = source
-    args.per_request_tokens = args.scenario_prompt + args.scenario_decode
 
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
     steps = build_steps(args, stamp)
-    # one probe cell per (scenario, profile, concurrency)
+    # one probe cell per (workload, profile, concurrency)
     cells = [{"cell": s["cell"],
+              "workload": s.get("workload"),
               "scenario": parse_cell(s["cell"])[0],
               "profile": parse_cell(s["cell"])[1],
               "conc": parse_cell(s["cell"])[3],
+              "per_request": _wl_pr(args, s.get("workload")),
               "warm_target": s.get("warm")}
              for s in steps if s["kind"] == "measure"]
 
@@ -1307,7 +1471,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             scen, profile, _l, conc, _d = parse_cell(cell)
             per_cell[cell] = {"scenario": scen, "profile": profile,
                               "conc": conc, "warm": None,
-                              "warm_runs": [], "measures": []}
+                              "workload": None, "warm_runs": [],
+                              "measures": []}
             cell_order.append(cell)
         return per_cell[cell]
 
@@ -1412,6 +1577,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if unit["measure"] is not None:
             bucket = _bucket(unit["cell"])
             bucket["warm"] = unit["measure"].get("warm")
+            bucket["workload"] = unit["measure"].get("workload")
             _execute_unit(unit)
         i = j
 
@@ -1424,7 +1590,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ordered.append(summarise_cell(cell, bucket["profile"],
                                       bucket["scenario"], bucket["conc"],
                                       bucket["warm"], bucket["warm_runs"],
-                                      merged))
+                                      merged, workload=bucket["workload"]))
     if not ordered:
         _die("没有任何测量波完成（0 格）：中止，不产出空报告。\n"
              "线索见上方日志（预热门归属/门禁/引擎拒绝）。数据文件仍在 "

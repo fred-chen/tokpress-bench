@@ -47,9 +47,9 @@ def collect_capacity(runs_dir: Path) -> List[Dict[str, Any]]:
             d = json.loads(jp.read_text(encoding="utf-8"))
         except Exception:                            # noqa: BLE001
             d = {}
+        wls = d.get("workloads") or d.get("scenarios") or {}
         scenarios = "、".join(
-            (v or {}).get("label", k)
-            for k, v in (d.get("scenarios") or {}).items()) or "—"
+            (v or {}).get("label", k) for k, v in wls.items()) or "—"
         cells = d.get("cells") or {}
         flagged = sum(1 for c in cells.values()
                       if isinstance(c, dict)

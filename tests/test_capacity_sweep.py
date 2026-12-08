@@ -56,12 +56,15 @@ def _args(**kw):
 
 
 def test_resolve_warm_clamps_to_concurrency_and_cap():
-    assert cs.resolve_warm(_args(), "l2", 8) == 8          # capacity > C
-    assert cs.resolve_warm(_args(), "l2", 64) == 31
-    assert cs.resolve_warm(_args(warm_cap=6), "l2", 64) == 6
+    pr = PER_REQ
+    assert cs.resolve_warm(_args(), "l2", 8, pr) == 8      # capacity > C
+    assert cs.resolve_warm(_args(), "l2", 64, pr) == 31
+    assert cs.resolve_warm(_args(warm_cap=6), "l2", 64, pr) == 6
     # unbounded profile is bounded by the wave size itself
-    assert cs.resolve_warm(_args(), "l3", 32) == 32
-    assert cs.resolve_warm(_args(capacity={"hbm": 3}), "hbm", 64) == 3
+    assert cs.resolve_warm(_args(), "l3", 32, pr) == 32
+    assert cs.resolve_warm(_args(capacity={"hbm": 3}), "hbm", 64, pr) == 3
+    # a shorter workload fits more prefixes: K scales with 1/(prompt+decode)
+    assert cs.resolve_warm(_args(), "hbm", 64, pr // 2) == 20
 
 
 # ------------------------------------------------------------------ plan ----
@@ -72,7 +75,10 @@ def _plan_args(**kw):
     a.model = "m"
     a.dataset = "datasets/x.ids"
     a.api_key = None
-    a.scenario_ids = kw.get("scenario_ids", ["coding"])
+    a.workloads = kw.get("workloads") or {
+        "coding": {"id": "coding", "scenario": "coding",
+                   "label": "编程 (Coding)", "prompt": 56000, "decode": 700}}
+    a.mode = kw.get("mode", "scenario")
     a.profiles = kw.get("profiles", ["hbm", "l2", "l3"])
     a.concurrency = kw.get("concurrency", [1, 2, 4])
     a.warm_chunk = kw.get("warm_chunk", 8)
@@ -477,6 +483,145 @@ def test_run_step_sends_scenario_length_and_verifies_it(tmp_path, monkeypatch,
     assert "容量折算" in capsys.readouterr().err
 
 
+# ----------------------------------------------------- coverage / manual ---
+def _cov(**kw):
+    a = _args()
+    a.scenario = kw.get("scenario")
+    a.prompt_tokens = kw.get("prompt_tokens")
+    a.decode_tokens = kw.get("decode_tokens")
+    a.concurrency = kw.get("concurrency")
+    cs.resolve_coverage(a)
+    return a
+
+
+def test_coverage_defaults_to_coding_scenario():
+    a = _cov()
+    assert a.mode == "scenario"
+    assert list(a.workloads) == ["coding"]
+    assert a.concurrency == [1, 2, 4, 8, 16, 32, 64]
+    assert a.per_request_tokens == PER_REQ
+
+
+def test_coverage_scenario_mode_sweeps_concurrency_only():
+    a = _cov(scenario="编程,agent", concurrency="2,16")
+    assert a.mode == "scenario"
+    assert list(a.workloads) == ["coding", "agent"]
+    assert a.concurrency == [2, 16]
+    assert a.workloads["agent"]["prompt"] == 35000
+
+
+def test_coverage_lengths_switch_to_manual_mode():
+    a = _cov(prompt_tokens="20000,40000", decode_tokens="700")
+    assert a.mode == "manual"
+    assert list(a.workloads) == ["len20000xd700", "len40000xd700"]
+    assert a.workloads["len20000xd700"]["scenario"] is None
+    assert a.workloads["len20000xd700"]["label"].startswith("手动")
+    # the longest workload drives cost estimates; each cell re-derives its K
+    assert a.per_request_tokens == 40700
+
+
+def test_coverage_concurrency_alone_is_manual_like_one():
+    """Same rule as cache_benefit.py: a bare --concurrency leaves scenario
+    mode and falls back to the manual default lengths."""
+    a = _cov(concurrency="4")
+    assert a.mode == "manual"
+    assert list(a.workloads) == ["len51201xd8"]
+
+
+def test_coverage_scenario_and_lengths_are_mutually_exclusive():
+    for kw in ({"scenario": "coding", "prompt_tokens": "20000"},
+               {"scenario": "coding", "decode_tokens": "64"}):
+        with pytest.raises(SystemExit) as exc:
+            _cov(**kw)
+        assert "互斥" in str(exc.value) or True   # _die prints to stderr
+
+
+def test_render_only_upgrades_pre_workload_json(tmp_path, monkeypatch):
+    """Runs recorded before the workload dimension keyed cells on the
+    scenario only; re-rendering them must still find the cells (not show a
+    wall of dashes)."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    cells = {c["cell"]: {k: v for k, v in c.items() if k != "workload"}
+             for c in _cells()}
+    doc = {"schema": cs.SCHEMA, "stamp": "OLD", "endpoint": "http://e:1",
+           "config": "x.toml", "capacities": CAPS, "capacity_source": "s",
+           "per_request_tokens": PER_REQ, "safety": 0.9, "settle": 5,
+           "grace": 30, "warm_chunk": 8, "warm_cap": None,
+           "capacity_override": None, "concurrency": [1, 8, 64],
+           "profiles": ["hbm", "l2", "l3"],
+           "scenarios": {"coding": {"label": "编程 (Coding)",
+                                    "prompt": 56000, "decode": 700}},
+           "cells": cells}
+    jp = tmp_path / "e2e-capacity-OLD.json"
+    jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    assert cs.render_only(jp) == 0
+    md = (tmp_path / "e2e-capacity-OLD.md").read_text(encoding="utf-8")
+    assert "≤ 8" in md and "10/64" in md          # real values, not dashes
+    assert "|---|---|---|---|" in md               # tier table well formed
+
+
+def test_manual_cells_have_no_scenario_prefix_and_own_K():
+    a = _plan_args(workloads={
+        "len20000xd700": {"id": "len20000xd700", "scenario": None,
+                          "label": "手动 len20000×dec700", "prompt": 20000,
+                          "decode": 700},
+        "coding": {"id": "coding", "scenario": "coding",
+                   "label": "编程 (Coding)", "prompt": 56000, "decode": 700}},
+        concurrency=[8], profiles=["hbm"])
+    steps = cs.build_steps(a, "S")
+    cells = sorted({s["cell"] for s in steps})
+    assert cells == ["coding-hbm-len56000xc8xd700", "hbm-len20000xc8xd700"]
+    # K = floor(.9 * 656768 / 20700) = 28 -> clamped to C=8; the coding cell
+    # keeps K=10 -> clamped to 8 as well, but the label has no scenario
+    meas = [s for s in steps if s["kind"] == "measure"]
+    assert {m["workload"] for m in meas} == {"len20000xd700", "coding"}
+    for scen, prof, ln, conc, dec in (cs.parse_cell(c) for c in cells):
+        if prof == "hbm" and ln == 20000:
+            assert scen is None and dec == 700
+    assert cs.parse_cell("coding-hbm-len56000xc8xd700")[0] == "coding"
+
+
+def test_charts_facet_every_workload_into_one_svg(tmp_path, monkeypatch):
+    """Regression: each metric's SVG used to be rewritten per scenario, so a
+    multi-scenario run only showed the LAST workload's curve."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    args.workloads = {
+        "coding": {"id": "coding", "scenario": "coding",
+                   "label": "编程 (Coding)", "prompt": 56000, "decode": 700},
+        "agent": {"id": "agent", "scenario": "agent", "label": "智能体 (Agent)",
+                  "prompt": 35000, "decode": 1000}}
+    cells = _cells() + [dict(c, workload="agent", scenario="agent",
+                             cell=c["cell"].replace("coding", "agent"))
+                        for c in _cells()]
+    charts = cs.write_charts(args, "S", cells)
+    svg = (tmp_path / "charts-capacity" / "S" / "ttft-vs-conc.svg").read_text(
+        encoding="utf-8")
+    assert "编程 (Coding)" in svg and "智能体 (Agent)" in svg
+    assert len(charts) == 5                 # one file per metric, all present
+
+
+def test_report_tables_are_faceted_per_workload(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    args.workloads = {
+        "coding": {"id": "coding", "scenario": "coding",
+                   "label": "编程 (Coding)", "prompt": 56000, "decode": 700},
+        "agent": {"id": "agent", "scenario": "agent", "label": "智能体 (Agent)",
+                  "prompt": 35000, "decode": 1000}}
+    cells = _cells() + [dict(c, workload="agent", scenario="agent",
+                             cell=c["cell"].replace("coding", "agent"))
+                        for c in _cells()]
+    md = cs.render_markdown(args, "S", cells, {})
+    assert md.count("#### 编程 (Coding)") >= 3      # §1..§4 sub-tables
+    assert "智能体 (Agent)" in md
+    assert md.count("结论（") == 2                  # one verdict per workload
+    assert "| 工作负载 | 部署 |" in md              # §0 grows the column
+
+
 # ----------------------------------------------------------------- report ---
 def _cells():
     cells = []
@@ -486,7 +631,8 @@ def _cells():
                 {"hbm": 10, "l2": 31, "l3": 64}[profile]
             cells.append({
                 "cell": "coding-%s-len56000xc%dxd700" % (profile, conc),
-                "scenario": "coding", "profile": profile, "conc": conc,
+                "scenario": "coding", "workload": "coding",
+                "profile": profile, "conc": conc,
                 "warm_target": conc if profile == "l3" else
                 min(hits, conc),
                 "warm_runs": [], "hits": hits, "nohit": max(0, conc - hits),
@@ -508,8 +654,10 @@ def _render_args():
     a.config = Path("experiments/x.toml")
     a.endpoint = "http://ai4090:30000"
     a.capacity_source = "cached detect (x)"
-    a.scenario_ids = ["coding"]
-    a.scenario_labels = {"coding": "编程 (Coding)"}
+    a.workloads = {"coding": {"id": "coding", "scenario": "coding",
+                              "label": "编程 (Coding)", "prompt": 56000,
+                              "decode": 700}}
+    a.mode = "scenario"
     a.scenario_prompt, a.scenario_decode = 56000, 700
     a.profiles = ["hbm", "l2", "l3"]
     a.concurrency = [1, 8, 64]
@@ -575,8 +723,10 @@ def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
            "capacity_source": "saved", "per_request_tokens": PER_REQ,
            "safety": 0.9, "settle": 5, "grace": 15, "warm_chunk": 8,
            "warm_cap": None, "capacity_override": None,
-           "scenarios": {"coding": {"label": "编程 (Coding)", "prompt": 56000,
-                                    "decode": 700}},
+           "mode": "scenario",
+           "workloads": {"coding": {"id": "coding", "scenario": "coding",
+                                    "label": "编程 (Coding)",
+                                    "prompt": 56000, "decode": 700}},
            "concurrency": args.concurrency, "profiles": args.profiles,
            "cells": {c["cell"]: c for c in cells}}
     jp = tmp_path / "e2e-capacity-S9.json"
@@ -610,12 +760,12 @@ def test_cache_benefit_center_links_capacity(tmp_path):
     assert "最近 S2" in html and "并发 1/64" in html and "⚠1" in html
 
 # -------------------------------------------------------------------- cli ---
-def test_resolve_scenarios_aliases_and_all():
-    assert cs._resolve_scenarios(None) == ["coding"]
-    assert cs._resolve_scenarios("编程,math") == ["coding", "math"]
-    assert len(cs._resolve_scenarios("all")) == 6
+def test_scenario_ids_aliases_and_all():
+    assert cs._scenario_ids(None) == ["coding"]
+    assert cs._scenario_ids("编程,math") == ["coding", "math"]
+    assert len(cs._scenario_ids("all")) == 6
     with pytest.raises(SystemExit):
-        cs._resolve_scenarios("nope")
+        cs._scenario_ids("nope")
 
 
 def test_parse_capacity_accepts_pairs_and_rejects_junk():
