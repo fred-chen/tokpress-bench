@@ -2619,7 +2619,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "with the cache-benefit series)"
                          % cb.REPORT_SERVER_PORT)
     ap.add_argument("--dry-plan", action="store_true",
-                    help="print the plan and stop; no engine traffic")
+                    help="print the plan and stop; sends no requests")
+    ap.add_argument("--refresh-detect", action="store_true",
+                    help="with --dry-plan: ask the engine what it has RIGHT "
+                         "NOW (GET /server_info and /metrics only, still no "
+                         "requests) instead of trusting the newest cached "
+                         "detect.  Use it after restarting the server: a "
+                         "plan built from a pre-restart detect sizes the "
+                         "deployments against hardware that is no longer "
+                         "there")
     ap.add_argument("--run-label", default=None, metavar="NAME",
                     help="name this run (e.g. hicache-on / l3-off); used as "
                          "its series name in --compare reports (default: the "
@@ -2711,7 +2719,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args.capacity = _parse_capacity(args.capacity)
     resolve_coverage(args)          # scenarios vs manual lengths (see above)
 
-    caps, source = probe_capacities(args.endpoint, offline=args.dry_plan)
+    caps, source = probe_capacities(
+        args.endpoint, offline=args.dry_plan and not args.refresh_detect)
 
     args.caps = caps
     args.capacity_source = source

@@ -2111,3 +2111,44 @@ def test_probe_prefers_the_cache_block_the_engine_resolved(tmp_path,
     # geometry still comes from server_info (the block keeps a copy, but the
     # raw fields are authoritative for page/chunk sizes)
     assert caps["chunked_prefill_size"] == 256.0
+
+
+def test_dry_plan_can_ask_the_engine_instead_of_the_stale_cache(
+        tmp_path, monkeypatch, capsys):
+    """--dry-plan is offline by design, which silently plans against yesterday's
+    hardware after a server restart (hit on 2026-12-09: the endpoint had just
+    come back with L2, the cached detect still said device-only, and the L2
+    line was refused).  --refresh-detect does a read-only probe instead."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    _cached_detect(tmp_path, "http://e:1", {
+        "max_total_num_tokens": 798848, "enable_hierarchical_cache": False,
+        "hicache_size": 0, "hicache_ratio": 0, "chunked_prefill_size": 4096,
+        "page_size": 32})
+    argv = ["--endpoint", "http://e:1", "--dry-plan", "--tiers",
+            "device,device+host", "--prompt-tokens", "8193",
+            "--decode-tokens", "128", "--concurrency", "96"]
+    with pytest.raises(SystemExit):
+        cs.main(list(argv))                       # stale cache -> refused
+    refused = capsys.readouterr()
+    assert "device+host 缺 host" in refused.out + refused.err
+
+    class P:
+        returncode = 0
+        stderr = ""
+        stdout = json.dumps({
+            "engine": "sglang", "version": "0.5.22",
+            "server_info": {"max_total_num_tokens": 798848,
+                            "enable_hierarchical_cache": True,
+                            "hicache_ratio": 2.0, "chunked_prefill_size": 4096,
+                            "page_size": 32},
+            "metrics": {"hicache_host_total_tokens": 1597728},
+            "cache": {"layers": ["device", "host"],
+                      "device_tokens": 798848, "host_tokens": 1597728}})
+
+    monkeypatch.setattr(cs.subprocess, "run", lambda *a, **k: P())
+    argv.append("--refresh-detect")
+    assert cs.main(list(argv)) == 0
+    out = capsys.readouterr().out
+    assert "capacity : live detect" in out
+    assert "host     1,597,728 tokens" in out
