@@ -14,7 +14,8 @@ from .adaptors import adaptor_for
 from .detect import detect
 from .telemetry import capture
 
-SUPPORTED_ACTIONS = ("drop_cache", "pause", "resume", "sleep", "wake")
+SUPPORTED_ACTIONS = ("drop_cache", "clear_storage", "pause", "resume",
+                     "sleep", "wake")
 # Engine-neutral effects.  How each engine implements an action (which route,
 # which payload) belongs to that engine's adaptor, not to this help text.
 ACTION_HELP = {
@@ -22,6 +23,9 @@ ACTION_HELP = {
                   "Nothing is copied to another tier, and an attached L3 "
                   "storage backend is untouched unless --include-storage "
                   "is passed",
+    "clear_storage": "clear only the attached L3 storage backend, leaving the "
+                     "device and host tiers of the prefix cache in place "
+                     "(what a deployment without L3 must look like mid-run)",
     "pause": "stop admitting new work; in-flight requests hold until resume",
     "resume": "resume scheduling after pause",
     "sleep": "put the engine to sleep and release GPU memory; vLLM must be "
@@ -42,12 +46,21 @@ def run_control(endpoint: str, action: str, api_key: str = "",
 
     detection = detect(endpoint, api_key=api_key, insecure=insecure)
     adaptor = adaptor_for(detection.engine)
-    route = adaptor.control_routes().get(action)
-    if route is None:
-        raise SystemExit(
-            "%s does not support %r; it supports: %s"
-            % (detection.engine, action,
-               ", ".join(sorted(adaptor.control_routes())) or "none"))
+    if action == "clear_storage":
+        # the storage backend IS the target here, not an extra tier to sweep
+        # along with a device flush, so the storage phase stays off
+        route = adaptor.storage_clear_route()
+        if route is None:
+            raise SystemExit("%s has no storage-backend clear route; "
+                             "clear_storage is not available"
+                             % detection.engine)
+    else:
+        route = adaptor.control_routes().get(action)
+        if route is None:
+            raise SystemExit(
+                "%s does not support %r; it supports: %s"
+                % (detection.engine, action,
+                   ", ".join(sorted(adaptor.control_routes())) or "none"))
     storage_route = adaptor.storage_clear_route() if include_storage else None
     if include_storage and storage_route is None:
         raise SystemExit("%s has no storage-backend clear route; "

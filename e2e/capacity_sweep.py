@@ -435,7 +435,8 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                     cell_name(wl, profile, conc))
 
         def _purge(cid: str, suffix: str = "") -> Dict[str, Any]:
-            return {"kind": "control", "cell": rep_cell, "chain": cid,
+            return {"kind": "control", "action": "drop_cache",
+                    "cell": rep_cell, "chain": cid,
                     "label": "%s-%s-purge%s" % (tag, cid, suffix),
                     "settle": args.settle, "grace": args.grace,
                     "rounds": 0}
@@ -453,7 +454,14 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
 
         def _wave(cid: str, k: int, conc: int, cells: List[str],
                   suffix: str = "") -> Dict[str, Any]:
+            # A wave is shared by the cells that coincide on (K, C), so L3 may
+            # only be emptied in front of it when NO cell in it belongs to a
+            # deployment that has an L3 -- the user's device+host line must not
+            # be rescued by storage, and the full-open line must keep its L3.
+            no_l3 = all("storage" not in PROFILES[parse_cell(c)[1]]["tiers"]
+                        for c in cells)
             return {"kind": "measure", "cell": cells[0], "cells": list(cells),
+                    "clear_l3": no_l3,
                     "chain": cid, "k": k, "c": conc, "warm": k,
                     "workload": wid, "rep": 0, "rounds": 1,
                     # K in the label: one chain can hold two waves at the
@@ -515,6 +523,11 @@ def _flatten(chains: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         steps.append(ch["purge"])
         steps.extend(ch["warms"])
         for w in ch["waves"]:
+            if w["step"].get("clear_l3"):
+                steps.append({"kind": "control", "action": "clear_storage",
+                              "cell": w["step"]["cell"], "chain": ch["id"],
+                              "label": "%s-clearl3" % w["step"]["label"],
+                              "settle": 0, "grace": 0, "rounds": 0})
             steps.append(w["step"])
     for ch in chains:
         for w in ch["waves"]:
@@ -554,9 +567,15 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
         return {}
 
     if kind == "control":
-        argv = [str(KVPRESS), "control", "drop_cache",
-                "--endpoint", args.endpoint, "--include-storage"]
-        log("$ ./kvpress control drop_cache --include-storage")
+        # `drop_cache --include-storage` is the cold reset (device + host + L3);
+        # `clear_storage` is the L3-only emptying a deployment without storage
+        # needs in front of its waves, device and host copies left alone.
+        action = step.get("action") or "drop_cache"
+        argv = [str(KVPRESS), "control", action, "--endpoint", args.endpoint]
+        if action == "drop_cache":
+            argv += ["--include-storage"]
+        log("$ ./kvpress control %s%s"
+            % (action, " --include-storage" if action == "drop_cache" else ""))
         started = time.time() - 0.001
         proc = subprocess.run(argv, capture_output=True, text=True)
         for attempt in (1, 2):
@@ -568,9 +587,17 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
             log("flush refused; retry %d/2" % attempt)
             proc = subprocess.run(argv, capture_output=True, text=True)
         if proc.returncode != 0:
+            if action != "drop_cache":
+                # an engine without the route, or a busy backend: the wave is
+                # still a measurement of this engine, and §5/§6 count how much
+                # of it came from a tier the deployment should not have
+                log("  WARN %s failed (rc=%d) —— 本波可能仍有 storage 兜底"
+                    % (action, proc.returncode))
+                return {"cleared": False, "elapsed": time.time() - started}
             _die("drop_cache failed (rc=%d)\n%s\n%s"
                  % (proc.returncode, proc.stdout[-600:], proc.stderr[-600:]))
-        return {"dropped_at": time.time(), "elapsed": time.time() - started}
+        return {"dropped_at": time.time(), "elapsed": time.time() - started,
+                "cleared": True}
 
     _scenario, _profile, length, _conc, decode = parse_cell(step["cell"])
     # warm rounds are prefill-only: the prefix KV is what a later hit reads,
@@ -1203,6 +1230,14 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "无法在跑动中摘除。本场共 **%d 行**由本部署不该有的层代劳，逐格见 "
               "§6 的「越界」列与注记——这些行的时延比该档部署的真实值**偏乐观**。"
               % spilled)
+        clears = int(getattr(args, "l3_clears", 0) or 0)
+        fails = int(getattr(args, "l3_clear_failures", 0) or 0)
+        if clears:
+            A(lines, "  - 不含 L3 的部署线，**每次测量波前把 L3 清空**（"
+                  "`kvpress control clear_storage` → `/hicache/storage-backend"
+                  "/clear`，只清 storage，device/host 副本不动）：本场执行 "
+                  "%d 次%s。" % (clears, "、失败 %d 次（该波可能仍有 storage 兜底）"
+                              % fails if fails else "、全部成功"))
         A(lines, "- `device+storage`（HBM+L3，无 L2）需要上述能力，因此本脚本"
               "**暂不提供**：`--tiers device+storage` 会直接报错说明原因。要测这"
               "条线请重启引擎时关掉 host 层，跑默认直跑模式，再用 `--compare` "
@@ -1920,6 +1955,8 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "capacity_override": args.capacity,
         "cost": dict(getattr(args, "cost", None) or {}),
         "flat": bool(getattr(args, "flat", False)),
+        "l3_clears": int(getattr(args, "l3_clears", 0) or 0),
+        "l3_clear_failures": int(getattr(args, "l3_clear_failures", 0) or 0),
         "label": (getattr(args, "run_label", None) or ""),
         "chains": list(getattr(args, "chain_plan", None) or []),
         "unmatchable": dict(getattr(args, "unmatchable", None) or {}),
@@ -2007,6 +2044,8 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     a.cost = doc.get("cost") or {}
     a.flat = bool(doc.get("flat"))
     a.run_label = doc.get("label") or ""
+    a.l3_clears = int(doc.get("l3_clears") or 0)
+    a.l3_clear_failures = int(doc.get("l3_clear_failures") or 0)
     a.chain_plan = doc.get("chains") or []
     a.unmatchable = doc.get("unmatchable")
     if a.unmatchable is None:
@@ -2049,6 +2088,15 @@ def load_resume(args) -> None:
         _die("%s 不是 capacity-sweep 的运行 JSON" % path.name)
     if doc.get("kind") == "compare":
         _die("%s 是对比报表，不能被补跑" % path.name)
+    # carried rows are keyed by (workload, profile, conc); a run written under
+    # the old vocabulary would otherwise never match the plan and every cell
+    # would be re-measured while the stale-named one is merged in as a duplicate
+    before = {c.get("profile") for c in (doc.get("cells") or {}).values()}
+    normalise_doc_profiles(doc)
+    after = {c.get("profile") for c in (doc.get("cells") or {}).values()}
+    if before != after:
+        log("NOTE: 沿用格的档位名已按当前词表归一：%s → %s"
+            % ("、".join(sorted(before)), "、".join(sorted(after))))
     old_rows = [r for r in (doc.get("cells") or {}).values()
                 if (r.get("measure") or {}).get("requests")]
     if not old_rows:
@@ -2332,6 +2380,7 @@ def plan_cost(args, cells: Sequence[Dict[str, Any]],
              for wid, wl in args.workloads.items()}
     reps = max(1, int(args.repeats))
     out = {"cold_rows": 0, "hit_rows": 0, "waves": 0, "purges": 0,
+           "l3_clears": 0,
            "naive_cold_rows": 0, "naive_hit_rows": 0, "naive_waves": 0,
            "naive_purges": 0}
     for ch in chains:
@@ -2340,6 +2389,10 @@ def plan_cost(args, cells: Sequence[Dict[str, Any]],
         out["purges"] += 1
         for w in ch["waves"]:
             out["waves"] += 1
+            if w["step"].get("clear_l3"):
+                # the cost is one detect + one POST, but it is a real engine
+                # call in front of the wave, so it is counted and priced
+                out["l3_clears"] += 1
             out["cold_rows"] += max(0, w["c"] - w["k"])
             out["hit_rows"] += min(w["k"], w["c"])
             if w["in_place"]:
@@ -2392,7 +2445,7 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
             % (wl["label"], wl["prompt"], wl["decode"], pr, " · ".join(ks)))
     log("# 形态：%s" % (
         "直跑（默认）：不折算 K、不预热，一条「当前部署」曲线；分层实验请加 "
-        "--tiers device,host,storage" if args.flat else
+        "--tiers device,device+host,device+host+storage" if args.flat else
         "分层 --tiers %s" % ",".join(args.profiles)))
     log("# 执行策略：链式复用（并发升序、同并发按 warm 升序；warm ≥ 链内"
         "已触碰行上限则继承状态并只增量预热，否则另起一链冷重置）")
@@ -2403,23 +2456,25 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         for w in ch["waves"]:
             who = "、".join(PROFILES[parse_cell(c)[1]]["label"]
                             for c in w["cells"])
-            log("#      c%-3d warm=%-4s 共享 %d 档部署(%s)%s"
+            log("#      c%-3d warm=%-4s 共享 %d 档部署(%s)%s%s"
                 % (w["c"], w["k"], len(w["cells"]), who,
                    "" if w["k"] >= w["c"] else
-                   "  ← 冷尾 %d 行" % (w["c"] - w["k"])))
+                   "  ← 冷尾 %d 行" % (w["c"] - w["k"]),
+                   " · 波前清 L3" if w["step"].get("clear_l3") else ""))
     cost = plan_cost(args, cells, chains)
     pr_mean = (sum(w["prompt"] + w["decode"]
                    for w in args.workloads.values())
                / max(1, len(args.workloads)))
     tokens = cost["cold_rows"] * pr_mean
     est = (tokens / 5170.0 + cost["hit_rows"] * pr_mean / 20000.0
-           + cost["purges"] * 35.0)
+           + cost["purges"] * 35.0 + cost.get("l3_clears", 0) * 4.0)
     naive = (cost["naive_cold_rows"] * pr_mean / 5170.0
-             + cost["naive_purges"] * 35.0)
+             + cost["naive_purges"] * 35.0 + cost.get("l3_clears", 0) * 4.0)
     log("# 复用后：冷重置 %d 次（逐格 %d）· 预热+冷尾 %d 行（逐格 %d）· "
-        "波 %d 次（逐格 %d）"
+        "波 %d 次（逐格 %d）· 波前清空 L3 %d 次"
         % (cost["purges"], cost["naive_purges"], cost["cold_rows"],
-           cost["naive_cold_rows"], cost["waves"], cost["naive_waves"]))
+           cost["naive_cold_rows"], cost["waves"], cost["naive_waves"],
+           cost.get("l3_clears", 0)))
     log("# 预计：≈ %s（逐格冷重置 ≈ %s，约 %.1fx）"
         % (cb._fmt_dur(est), cb._fmt_dur(naive),
            naive / est if est else 0))
@@ -2698,7 +2753,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     prog = cb.Progress(len(steps),
                        sum(1 for x in steps if x["kind"] in ("warm",
                                                              "measure")))
-    state = {"waves": 0,
+    state = {"waves": 0, "l3_clears": 0, "l3_clear_failures": 0,
              "waves_total": sum(1 for x in steps if x["kind"] == "measure")}
 
     def _pline() -> str:
@@ -2774,6 +2829,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         if suffix:
             step["label"] += suffix
             step["rep"] = int(suffix[2:])
+        if step.get("clear_l3"):
+            # every cell in this wave belongs to a deployment without an L3,
+            # so nothing here may be rescued by storage
+            res = run_step(args, {"kind": "control", "action": "clear_storage",
+                                  "cell": step["cell"],
+                                  "chain": step.get("chain"),
+                                  "label": step["label"] + "-clearl3",
+                                  "settle": 0, "grace": 0, "rounds": 0})
+            # the clear is a declared step of the wave, so it advances the
+            # ledger too (a round, unlike the purge: no prefill rounds in it)
+            prog.done(False)
+            state["l3_clears"] = int(state.get("l3_clears", 0)) + 1
+            if res.get("cleared") is False:
+                state["l3_clear_failures"] = int(
+                    state.get("l3_clear_failures", 0)) + 1
         meas = run_step(args, step)
         prog.done(True)
         state["waves"] += 1
@@ -2798,7 +2868,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 per_cell.pop(cell, None)     # log, never in the aggregates
             if attempt:
                 prog.total_steps += (1 + len(ch["repair_warms"])
-                                     + len(ch["waves"]))
+                                     + len(ch["waves"])
+                                     + sum(1 for w in ch["waves"]
+                                           if w["step"].get("clear_l3")))
                 prog.total_rounds += len(ch["repair_warms"]) + len(ch["waves"])
                 state["waves_total"] += len(ch["waves"])
             _purge(ch["purge"], retry=bool(attempt))
@@ -2843,7 +2915,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not w["in_place"]:
                 continue
             for rep in range(1, reps):
-                prog.total_steps += 1
+                # the repeat re-runs the wave, so it also re-clears L3 when the
+                # wave belongs to a deployment without storage
+                prog.total_steps += 1 + (1 if w["step"].get("clear_l3") else 0)
                 prog.total_rounds += 1
                 state["waves_total"] += 1
                 _run_wave(w, suffix="-r%d" % rep, kind="wave")
@@ -2851,7 +2925,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             for unit in w["redos"]:
                 for attempt in range(MAX_ATTEMPTS):
                     if attempt:
-                        prog.total_steps += 1 + len(unit["warms"]) + 1
+                        prog.total_steps += (2 if unit["wave"].get("clear_l3")
+                                             else 1) + len(unit["warms"]) + 1
                         prog.total_rounds += len(unit["warms"]) + 1
                         state["waves_total"] += 1
                     _purge(unit["purge"], retry=bool(attempt))
@@ -2867,6 +2942,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         continue
                     break
 
+    args.l3_clears = int(state.get("l3_clears", 0))
+    args.l3_clear_failures = int(state.get("l3_clear_failures", 0))
     args.cost = plan_cost(args, cells, chains)
     args.chain_plan = [{"id": ch["id"], "workload": ch["workload"],
                         "warm_rows": ch["warm_rows"],

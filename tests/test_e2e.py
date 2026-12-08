@@ -279,3 +279,30 @@ def test_prompt_tokens_must_be_positive(workdir, dataset, sglang_server):
                        "--prompt-tokens", "0")
     assert proc.returncode != 0
     assert "prompt_tokens must be an integer >= 1" in (proc.stdout + proc.stderr)
+
+
+def test_control_clear_storage_only_touches_l3(workdir, sglang_server,
+                                               vllm_server):
+    """The tier experiment's device / device+host lines need L3 emptied in
+    front of their waves WITHOUT losing the device and host copies, so
+    `clear_storage` posts only the storage-backend route -- unlike
+    `drop_cache --include-storage`, which flushes the tree first."""
+    proc = run_kvpress(workdir, "control", "clear_storage",
+                       "--endpoint", sglang_server.endpoint, "--dry-run")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "route:    /hicache/storage-backend/clear" in proc.stdout
+
+    proc = run_kvpress(workdir, "control", "clear_storage",
+                       "--endpoint", sglang_server.endpoint)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    audits = sorted(workdir.glob("runs/control-clear_storage-*.json"))
+    audit = json.loads(audits[-1].read_text())
+    assert audit["route"] == "/hicache/storage-backend/clear"
+    assert audit["ok"] is True
+    # no separate storage phase: the storage backend WAS the target
+    assert "storage" not in audit
+
+    proc = run_kvpress(workdir, "control", "clear_storage",
+                       "--endpoint", vllm_server.endpoint, "--dry-run")
+    assert proc.returncode != 0
+    assert "no storage-backend clear route" in (proc.stdout + proc.stderr)

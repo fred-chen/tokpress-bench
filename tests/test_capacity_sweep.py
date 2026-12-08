@@ -139,7 +139,17 @@ def test_plan_chains_splits_at_the_capacity_crossing():
     assert [w["warm"] for w in ch2["warms"]] == [0, 0, 0, 0]
     assert all(w["warm"] == 0 for ch in chains for w in ch["warms"])
     steps = cs._flatten(chains)
-    assert [x["kind"] for x in steps].count("control") == 3
+    controls = [x for x in steps if x["kind"] == "control"]
+    assert [x for x in controls
+            if x.get("action", "drop_cache") == "drop_cache"].__len__() == 3
+    clears = [x for x in controls if x.get("action") == "clear_storage"]
+    # waves shared with the full-open line keep their L3; a wave belonging
+    # only to deployments without L3 gets storage emptied in front of it
+    assert clears and len(clears) == sum(
+        1 for ch in chains for w in ch["waves"] if w["step"].get("clear_l3"))
+    assert all(any("storage" in cs.PROFILES[cs.parse_cell(c)[1]]["tiers"]
+                   for c in w["cells"]) != bool(w["step"].get("clear_l3"))
+               for ch in chains for w in ch["waves"])
     # a wave's cold tail is charged as cold, its warm head as a hit
     cost = cs.plan_cost(args, [{"cell": c, "conc": w["c"], "warm_target":
                                 w["k"], "per_request": PER_REQ}
@@ -147,6 +157,7 @@ def test_plan_chains_splits_at_the_capacity_crossing():
                                for c in w["cells"]], chains)
     assert cost["cold_rows"] == 10 + 6 + 0 + 10 + 54 + 31 + 33
     assert cost["purges"] == 3 < cost["naive_purges"] == 4
+    assert cost["l3_clears"] == len(clears)
 
 
 def test_plan_repeats_follow_the_wave_type():
@@ -157,7 +168,8 @@ def test_plan_repeats_follow_the_wave_type():
                                    repeats=2), "s")
     assert fs[0]["waves"][0]["in_place"] is True
     assert fs[0]["waves"][0]["redos"] == []
-    assert len(cs._flatten(fs)) == 3        # reset + one warm chunk + wave
+    # reset + one warm chunk + L3 clear (device has no storage) + wave
+    assert len(cs._flatten(fs)) == 4
 
     bt = cs.plan_chains(_plan_args(concurrency=[64], profiles=["device"],
                                    repeats=2), "s")
@@ -363,11 +375,9 @@ def test_main_clean_run_offline(tmp_path, monkeypatch):
     calls = []
 
     def fake_run(args, step):
-        calls.append(step["kind"])
+        calls.append(step.get("action") or step["kind"])
         if step["kind"] == "control":
-            return {}
-        if step["kind"] == "warm":
-            return _mk_meas(step["n"])
+            return {"cleared": True}
         return _mk_meas(step["n"])
 
     monkeypatch.setattr(cs, "run_step", fake_run)
@@ -380,19 +390,19 @@ def test_main_clean_run_offline(tmp_path, monkeypatch):
     assert cell["hits"] == 0 and cell["false_hits"] == []
     assert cell["measure"]["requests"] == 8
     # control -> warm -> warm -> measure (K=8 at C=8, chunk 8 => one warm)
-    assert calls == ["control", "warm", "measure"]
+    assert calls == ["drop_cache", "warm", "clear_storage", "measure"]
 
 
 def test_executor_retries_contaminated_measure(tmp_path, monkeypatch):
     """A hit on a cold row triggers re-purge + whole-unit re-run; the clean
     second wave is what lands in the report, with the retry recorded."""
     _fake_main_args(tmp_path, monkeypatch)
-    seen = {"measure": 0, "control": 0}
+    seen = {"measure": 0, "drop_cache": 0, "clear_storage": 0}
 
     def fake_run(args, step):
         if step["kind"] == "control":
-            seen["control"] += 1
-            return {}
+            seen[step.get("action") or "drop_cache"] += 1
+            return {"cleared": True}
         if step["kind"] == "warm":
             return _mk_meas(step["n"])
         seen["measure"] += 1
@@ -408,7 +418,9 @@ def test_executor_retries_contaminated_measure(tmp_path, monkeypatch):
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
                      .read_text(encoding="utf-8"))
     cell = next(iter(doc["cells"].values()))
-    assert seen["control"] == 2 and seen["measure"] == 2
+    # one reset + one L3 clear per attempt (device+host has no L3 to keep)
+    assert seen["drop_cache"] == 2 and seen["clear_storage"] == 2
+    assert seen["measure"] == 2
     assert cell["false_hits"] == []          # the clean wave is kept
     assert cell["hits"] == 0
 
@@ -1804,6 +1816,7 @@ def test_section5_says_how_each_line_is_isolated_and_what_leaks(
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     args = _render_args()
+    args.l3_clears, args.l3_clear_failures = 5, 1
     cells = _cells()
     for c in cells:
         if c["profile"] == "device":
@@ -1816,3 +1829,37 @@ def test_section5_says_how_each_line_is_isolated_and_what_leaks(
     assert "本场共 **9 行**由本部署不该有的层代劳" in md   # 3 × 3 cells
     # §6 names the leaking rows per cell rather than hiding them
     assert "3 行由本部署没有的层代劳" in md
+    # and it says what was done about L3 for the lines that must not see it
+    assert "每次测量波前把 L3 清空" in md
+    assert "clear_storage" in md and "执行 5 次" in md
+    assert "失败 1 次" in md
+
+
+def test_resume_matches_a_run_written_in_the_old_vocabulary(tmp_path,
+                                                           monkeypatch,
+                                                           capsys):
+    """`--resume` keys carried cells on (workload, profile, conc).  A run
+    written before the deployment rename would otherwise match nothing: every
+    cell gets re-measured *and* the stale-named one merges in beside it, so the
+    report shows two curves for one deployment.  Normalize on the way in."""
+    _resume_args(monkeypatch, tmp_path)
+    old = _write_run(tmp_path, "OLDVOCAB", [1, 2, 4], 16385, 100.0, flat=False)
+    doc = json.loads(old.read_text(encoding="utf-8"))
+    legacy = {}
+    for key, row in doc["cells"].items():
+        key = key.replace("-device-", "-l3-")       # the old cumulative token
+        row["cell"], row["profile"] = key, "l3"
+        legacy[key] = row
+    doc["cells"], doc["profiles"] = legacy, ["l3"]
+    old.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    capsys.readouterr()
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                  "--resume", str(old), "--tiers", "device+host+storage",
+                  "--prompt-tokens", "16385", "--decode-tokens", "1",
+                  "--concurrency", "1,2,4,8"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "沿用格的档位名已按当前词表归一" in out
+    assert "storage → device+host+storage" in out or \
+        "l3 → device+host+storage" in out
+    assert "沿用已有 3 格（不重跑），本次待跑 1 格" in out

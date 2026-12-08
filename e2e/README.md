@@ -181,6 +181,13 @@ token，decode = 平均输出 token。
 `C−K` 行用**从未执行过的新请求**补齐；脚本不要求并发全被容纳，排队就排队，
 测的就是这台引擎在该配置下的真实表现。
 
+**波前清 L3**：一条测量波如果被"没有 L3"的部署独占（该波所有格都属于 `device`
+或 `device+host`），执行前会先 `kvpress control clear_storage`（→
+`POST /hicache/storage-backend/clear`，**只清 storage**，device/host 副本不动）
+——这是 `drop_cache --include-storage` 做不到的（那个先 flush 整棵树，预热就白做了）。
+与全开线共享的波**不清**（它需要 L3 副本）。清了几次、失败几次都写进 payload 与
+§5；清空失败不中断整场，只提示该波可能仍有 storage 兜底。
+
 **`device+storage` 为什么暂时不给**：它要求"把 KV 挤进 L3 之后单独丢掉 host 层
 缓存"，而这台引擎运行时只有 device+host 一起清的 `/flush_cache`，没有只清 host
 的路由（`tree_cache.evict_host()` 存在但没暴露成接口）。预热行一旦被挤进 host
@@ -228,6 +235,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 1. **选行保证本格内不命中**：第 ≥K 行在本格 purge 之后从未被任何轮发送，
    本格不可能给它制造副本；
 2. **冷重置保证跨格/跨运行不命中**：每格起步 `drop_cache --include-storage`
+   （不含 L3 的部署线另在每次测量波前 `clear_storage` 只清 L3，见 §#2）
    把 device + host + Mooncake 全部 KV 键清空（同一数据集跨运行可复现，
    所以历史运行留下的持久化 KV 也在清理范围内）；
    另有**归因失明门禁**：预热门若整轮全部 `unavailable`（引擎没回传缓存
