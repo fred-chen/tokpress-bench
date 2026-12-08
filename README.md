@@ -17,7 +17,7 @@ Deterministic token-id benchmarking and KV-cache control for SGLang / vLLM.
 ```bash
 ./kvpress detect --endpoint http://host:8000
 ./kvpress run --config experiments/sglang-router.toml --cache-layer host --cache-verify
-python3 -m pytest tests -q
+./run-tests.sh          # 240 tests, ~9s (falls back to serial without xdist)
 ```
 
 ## Layout

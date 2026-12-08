@@ -31,3 +31,9 @@ mooncake-transfer-engine-non-cuda>=0.3.14; sys_platform == "linux" and python_ve
 
 # Tests (mock engine + kvpress end-to-end)
 pytest>=7.0
+# Parallel test runs.  ./run-tests.sh adds `-n auto` only when this imports
+# (240 tests: ~9s instead of ~28s).  Deliberately NOT in pytest.ini's addopts,
+# because `addopts = -n auto` makes a bare `pytest` die with "unrecognized
+# arguments: -n auto" on any machine that has not installed it -- there the
+# plain `python3 -m pytest tests -q` still works, just serially.
+pytest-xdist>=3
