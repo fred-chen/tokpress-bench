@@ -542,9 +542,11 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     A(lines, "# 容量阶梯：缓存层级组合 × 并发 —— 每请求指标怎么塌")
     A(lines, "")
     A(lines, "- 目标：同一份工作集（每请求一个**不同**前缀）在并发 "
-      "%s 下，**只有 HBM**、**HBM+L2**、**HBM+L2+L3** 三种部署能撑住的并发"
-      "分别是多少；越界之后每请求平均 TTFT / decode 速度 / 端到端时间怎么变。"
-      % "/".join(str(c) for c in args.concurrency))
+      "%s 下，%s（共 %d 种部署）各能撑住多少并发；越界之后每请求平均 "
+      "TTFT / decode 速度 / 端到端时间怎么变。"
+      % ("/".join(str(c) for c in args.concurrency),
+         "、".join("**%s**" % PROFILES[p]["label"] for p in args.profiles),
+         len(args.profiles)))
     A(lines, "- 场景：%s（前缀 %d tok · decode %d tok ⇒ 每请求 KV ≈ %d tok）"
       % (scen_label, args.scenario_prompt, args.scenario_decode, per_req))
     A(lines, "- 端点：%s · 引擎：%s %s · 配置：`%s`"
