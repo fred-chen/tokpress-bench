@@ -649,6 +649,11 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
     unproven = sum(1 for t in tiers if t not in LAYER_ORDER + ("miss",))
     hit_tokens = {tier: sum(int(a.get(tier) or 0) for a in attribs)
                   for tier in LAYER_ORDER}
+    # a "mixed" row gets its pages from several tiers, so the single `tier`
+    # label cannot answer "is this row served by THIS deployment" -- keep the
+    # per-row split and let the accounting ask exactly that
+    row_components = [{t: int(a.get(t) or 0) for t in LAYER_ORDER}
+                      for a in attribs]
     ttft = summary.get("ttft_ms") or {}
     lat = summary.get("latency_ms") or {}
     tpot = summary.get("tpot_ms") or {}
@@ -696,6 +701,7 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
         "false_hits": false_hits,
         "unproven": unproven,
         "tier_counts": _count(tiers),
+        "row_components": row_components,
         "tier_tokens": hit_tokens,
         "samples": len(samples),
         "warnings": doc.get("warnings") or [],
@@ -732,24 +738,63 @@ def plabel_doc(doc: Dict[str, Any], profile: str) -> str:
         (doc or {}).get("l3_modelled"))))
 
 
-def _hits(measure: Dict[str, Any], profile: str) -> int:
+def _served_sets(measure: Dict[str, Any], profile: str
+                 ) -> Tuple[List[Dict[str, int]], set]:
+    allowed = set(PROFILES[profile]["tiers"])
     # a modelled tier is still a resident copy: under "no L2" those rows would
     # have landed in L3, so they count as hits -- only their latency changes
-    allowed = tuple(PROFILES[profile]["tiers"]) + tuple(
-        PROFILES[profile].get("modelled") or ())
-    return sum(int(measure.get("tier_counts", {}).get(t, 0))
-               for t in allowed)
+    allowed |= set(PROFILES[profile].get("modelled") or ())
+    return list(measure.get("row_components") or []), allowed
+
+
+def _hits(measure: Dict[str, Any], profile: str) -> int:
+    """Requests this deployment can actually serve from cache.
+
+    Per row, exact when the split is known: the row counts iff every cached
+    page came from a tier the deployment has.  `mixed` used to be counted as
+    a miss, which understated the L2/L3 lines -- a mixed row in the c16 cell
+    had 55936/56000 tokens cached (99.9%), i.e. a full hit spread over two
+    tiers.
+    """
+    comps, allowed = _served_sets(measure, profile)
+    if comps:
+        n = 0
+        for c in comps:
+            cached = sum(c.values())
+            if cached <= 0:
+                continue
+            if all(v == 0 for t, v in c.items() if t not in allowed):
+                n += 1
+        return n
+    counts = measure.get("tier_counts", {})
+    n = sum(int(counts.get(t, 0)) for t in allowed)
+    # legacy payload without the per-row split: mixed means pages from more
+    # than one tier, so it can only be a hit if this deployment has several
+    if len(allowed) > 1:
+        n += int(counts.get("mixed", 0))
+    return n
 
 
 def _beyond(measure: Dict[str, Any], profile: str) -> int:
-    """Requests served from a tier deeper than the profile allows (a false
-    hit: the warm count overshot what this tier set can really hold)."""
+    """Requests served partly from a tier the deployment does not have (the
+    warm count overshot what this tier set can really hold)."""
+    comps, allowed = _served_sets(measure, profile)
+    if comps:
+        return sum(1 for c in comps
+                   if any(v > 0 for t, v in c.items() if t not in allowed))
     ceiling = max(LAYER_ORDER.index(t) for t in PROFILES[profile]["tiers"])
     n = 0
     for tier in measure.get("tier_counts", {}):
         if tier in LAYER_ORDER and LAYER_ORDER.index(tier) > ceiling:
             n += int(measure["tier_counts"][tier])
     return n
+
+
+def _multi_tier_rows(measure: Dict[str, Any]) -> int:
+    """Rows whose cached pages came from more than one tier (reported so a
+    reader can see how much of a 'hit' was stitched across levels)."""
+    return sum(1 for c in (measure.get("row_components") or [])
+               if sum(1 for v in c.values() if v > 0) > 1)
 
 
 # ------------------------------------------------------------- aggregation --
@@ -1327,8 +1372,9 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
              _f1(cell["measure"].get("wall_mean_ms")),
              (",".join("%s×%d" % (k, v) for k, v in
                        _sorted_tiers(cell["measure"].get("tier_counts") or {}))
-              or "-") + (" ⟵ " + cell["l3_note"]
-                         if cell.get("l3_note") else ""),
+              or "-") + (" ⟵ %d 行跨层拼页" % _multi_tier_rows(cell["measure"])
+                         if _multi_tier_rows(cell["measure"]) else "")
+             + (" ⟵ " + cell["l3_note"] if cell.get("l3_note") else ""),
              Path(cell["measure"]["analysis_path"]).name))
     A(lines, "")
     unknown = [c for c in cells if c.get("unproven")]
@@ -2195,6 +2241,64 @@ def normalise_doc_profiles(doc: Dict[str, Any]) -> Dict[str, Any]:
     return doc
 
 
+def backfill_evidence(doc: Dict[str, Any]) -> int:
+    """Recover per-row evidence for payloads written before it was stored, and
+    re-derive the counts from it.  Offline reads of the analysis/result files
+    this run already wrote -- no engine traffic.
+
+    Returns how many cells' counts changed.  `mixed` rows are why this
+    matters: they used to count as misses, which understated the L2/L3 lines.
+    """
+    # payloads recorded before the per-row evidence was stored: recover the
+    # tier split (so hit accounting is exact for `mixed` rows) and the
+    # per-request latencies (so the HBM+L3 line can be modelled at all).
+    # Offline reads of the files this run already wrote -- no engine traffic.
+    for c in (doc.get("cells") or {}).values():
+        m = c.get("measure") or {}
+        ap = m.get("analysis_path") or ""
+        f = next((x for x in ([Path(ap), ROOT / ap, RUNS / Path(ap).name]
+                              if ap else []) if x.is_file()), None)
+        if f is not None and not m.get("row_components"):
+            try:
+                attribs = (json.loads(f.read_text(encoding="utf-8"))
+                           .get("attributions") or [])
+            except Exception:                        # noqa: BLE001
+                attribs = []
+            if attribs:
+                m["row_components"] = [
+                    {t: int(at.get(t) or 0) for t in LAYER_ORDER}
+                    for at in attribs]
+        if not m.get("row_ttft"):
+            rp = m.get("result_path")
+            rpath = (Path(rp) if rp and Path(rp).is_absolute()
+                     else (ROOT / rp if rp else None))
+            if rpath is not None and rpath.is_file():
+                try:
+                    m["row_ttft"] = [
+                        x.get("ttft_ms") for x in
+                        (json.loads(rpath.read_text(encoding="utf-8"))
+                         .get("samples") or [])]
+                except Exception:                    # noqa: BLE001
+                    pass
+    # re-derive the counts the payload stored whenever better evidence is now
+    # available: the stored number was produced by the accounting of the run's
+    # own day (e.g. `mixed` rows once counted as misses)
+    changed = 0
+    for c in (doc.get("cells") or {}).values():
+        m = c.get("measure") or {}
+        if not m.get("row_components"):
+            continue
+        hits = _hits(m, c["profile"])
+        beyond = _beyond(m, c["profile"])
+        req = int(m.get("requests") or 0)
+        if hits != c.get("hits") or beyond != c.get("beyond"):
+            c["hits"], c["beyond"] = hits, beyond
+            c["nohit"] = max(0, req - hits)
+            c["all_served"] = hits >= req > 0
+            changed += 1
+    return changed
+
+
 def render_only(json_path: Path) -> int:
     if not json_path.is_file():
         _die("render-only: file not found: %s" % json_path)
@@ -2205,6 +2309,14 @@ def render_only(json_path: Path) -> int:
     stamp = doc.get("stamp") or json_path.stem.replace("e2e-capacity-", "")
     normalise_doc_profiles(doc)
     args = _args_from_doc(doc)
+    recounted = backfill_evidence(doc)
+    if recounted:
+        # the payload stored the counts of its own day; keep JSON and report
+        # consistent rather than silently disagreeing with each other
+        json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2)
+                             + "\n", encoding="utf-8")
+        log("[capacity] 按逐请求证据重算命中数：%d 格（mixed 行此前被算作未命中）"
+            % recounted)
     cells = list((doc.get("cells") or {}).values())
     if not cells:
         _die("render-only: JSON has no cells")

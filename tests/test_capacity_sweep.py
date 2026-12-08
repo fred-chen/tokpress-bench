@@ -1740,3 +1740,100 @@ def test_every_deployment_line_has_its_own_colour():
         assert cs.cb.CHART_COLORS.get(spec["label"]) == spec["color"], prof
     assert cs.cb.CHART_COLORS.get(cs.PROFILES["storage"]["label"]
                                   + "（折算）") == cs.PROFILES["storage"]["color"]
+
+
+# --------------------------- exact per-row hit accounting (mixed rows) --
+def _comps(*specs):
+    """row_components from (device, host, storage) token triples."""
+    return [{"device": d, "host": h, "storage": s} for d, h, s in specs]
+
+
+def test_mixed_rows_count_as_hits_only_for_deployments_that_have_both_tiers():
+    m = {"requests": 3, "tier_counts": {"device": 1, "mixed": 2},
+         "row_components": _comps((500, 0, 0), (250, 250, 0), (0, 500, 0))}
+    assert cs._hits(m, "device") == 1          # page from host is not servable
+    assert cs._hits(m, "host") == 3            # device+host both available
+    assert cs._hits(m, "storage") == 3         # ...and so is everything deeper
+    assert cs._beyond(m, "device") == 2        # the two stitched rows spill
+    assert cs._beyond(m, "host") == 0
+    assert cs._multi_tier_rows(m) == 1
+
+
+def test_mixed_without_the_split_falls_back_to_a_documented_approximation():
+    legacy = {"requests": 2, "tier_counts": {"device": 1, "mixed": 1}}
+    assert cs._hits(legacy, "device") == 1     # cannot claim the mixed row
+    assert cs._hits(legacy, "host") == 2       # multi-tier deployment: likely ok
+
+
+def test_backfill_evidence_recovers_the_split_and_recounts(tmp_path,
+                                                           monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs, "ROOT", tmp_path)
+    analysis = tmp_path / "a.analysis.json"
+    analysis.write_text(json.dumps({"attributions": [
+        {"tier": "device", "device": 512, "host": 0, "storage": 0},
+        {"tier": "mixed", "device": 256, "host": 256, "storage": 0},
+    ]}), encoding="utf-8")
+    result = tmp_path / "a.result.json"
+    result.write_text(json.dumps({"samples": [{"ttft_ms": 100.0},
+                                              {"ttft_ms": 200.0}]}),
+                      encoding="utf-8")
+    doc = {"cells": {"dev-len512xc2xd1": {
+        "cell": "dev-len512xc2xd1", "profile": "device", "conc": 2, "hits": 1,
+        "beyond": 0, "nohit": 1, "all_served": False,
+        "measure": {"requests": 2, "tiers": ["device", "mixed"],
+                    "tier_counts": {"device": 1, "mixed": 1},
+                    "analysis_path": str(analysis),
+                    "result_path": str(result)}}}}
+    assert cs.backfill_evidence(doc) == 1          # beyond 0 -> 1 (host spill)
+    assert doc["cells"]["dev-len512xc2xd1"]["hits"] == 1
+    doc["cells"]["dev-len512xc2xd1"]["profile"] = "host"
+    assert cs.backfill_evidence(doc) == 1          # host: now 2/2
+    row = doc["cells"]["dev-len512xc2xd1"]
+    assert row["hits"] == 2 and row["all_served"] is True
+    assert row["measure"]["row_ttft"] == [100.0, 200.0]
+
+
+def test_render_only_writes_the_recounted_payload_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    cell = "coding-host-len56000xc2xd700"
+    doc = {"schema": cs.SCHEMA, "stamp": "RECOUNT", "endpoint": "http://e:1",
+           "engine": "sglang", "version": "0.5.20",
+           "profiles": ["host"], "capacities": dict(CAPS),
+           "capacity_source": "saved", "per_request_tokens": PER_REQ,
+           "safety": 0.9, "settle": 5, "grace": 30, "warm_chunk": 8,
+           "warm_cap": None, "capacity_override": None, "concurrency": [2],
+           "mode": "scenario",
+           "scenarios": {"coding": {"label": "编程", "prompt_tokens": 56000,
+                                    "decode_tokens": 700}},
+           "cells": {cell: {
+               "cell": cell, "scenario": "coding", "workload": "coding",
+               "profile": "host", "conc": 2, "warm_target": 2, "hits": 1,
+               "beyond": 0, "false_hits": [], "warm_runs": [],
+               "measure": {"requests": 2, "prompt_tokens": 56000,
+                           "decode_tokens": 700, "ttft_mean_ms": 500.0,
+                           "wall_mean_ms": 9000.0, "decode_tps_mean": 80.0,
+                           "tiers": ["device", "mixed"],
+                           "tier_counts": {"device": 1, "mixed": 1},
+                           "analysis_path": "nope.analysis.json",
+                           "result_path": None}}}}
+    jp = tmp_path / "e2e-capacity-RECOUNT.json"
+    jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    assert cs.render_only(jp) == 0
+    stored = json.loads(jp.read_text(encoding="utf-8"))
+    # no analysis file on disk -> nothing to re-derive from, counts untouched
+    assert stored["cells"][cell]["hits"] == 1
+    # with the evidence present, the payload is rewritten with the new count
+    (tmp_path / "real.analysis.json").write_text(json.dumps(
+        {"attributions": [{"tier": "device", "device": 500, "host": 0,
+                           "storage": 0},
+                          {"tier": "mixed", "device": 250, "host": 250,
+                           "storage": 0}]}), encoding="utf-8")
+    stored["cells"][cell]["measure"]["analysis_path"] = str(
+        tmp_path / "real.analysis.json")
+    jp.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
+    assert cs.render_only(jp) == 0
+    again = json.loads(jp.read_text(encoding="utf-8"))
+    assert again["cells"][cell]["hits"] == 2
+    assert again["cells"][cell]["all_served"] is True
