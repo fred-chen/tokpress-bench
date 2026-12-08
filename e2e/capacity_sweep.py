@@ -295,43 +295,145 @@ def cell_name(wl: Dict[str, Any], profile: str, conc: int) -> str:
     return (f"{profile}-len{wl['prompt']}xc{conc}xd{wl['decode']}")
 
 
-def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
-    """Flat step list grouped into execution units.  One unit = one repeat
-    of one cell: cold reset (control) -> warm chunks -> measured wave.  The
-    executor re-runs the whole unit when either phase proves the purge was
-    incomplete, and a repeat re-issues the cold reset as well (re-measuring
-    a still-warm cell would silently turn cold rows into hits)."""
-    steps: List[Dict[str, Any]] = []
+MAX_ATTEMPTS = 3                # 1 planned try + 2 purge-repair retries,
+                                # per chain (module scope: the report quotes it)
+
+
+def _chunks(low: int, high: int, chunk: int) -> List[Tuple[int, int]]:
+    return [(off, min(chunk, high - off)) for off in
+            range(low, high, max(1, int(chunk)))]
+
+
+def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
+    """The execution strategy: chain the cells so already-computed KV is
+    reused wherever that is provably clean, instead of purging and
+    re-prefilling it once per cell.
+
+    Rows are dataset positions.  Cell (profile, C) needs rows [0, K) resident
+    and rows [K, C) never computed, with K = min(capacity rows, C).  A wave at
+    concurrency C touches exactly rows [0, C).  Let M = the highest row ever
+    touched inside the current chain (since its cold reset).  Then the next
+    cell may INHERIT that state iff
+
+        K >= M          -- its cold range [K, C) lies beyond everything ever
+                           computed, and its warm range only needs the delta
+                           rows [M, K), which are first touches since the
+                           purge, so both impossible-hit probes stay valid.
+
+    Otherwise the previous wave polluted exactly the rows this cell needs
+    cold, and only a real reset will do.  That is physics, not conservatism:
+    it is why cells are visited by ascending concurrency and, within one
+    concurrency, by ascending K -- the cell with cold rows must run before a
+    sibling that would warm them.
+
+    Cells with an identical (K, C) are the SAME experiment -- the engine has
+    no notion of "deployment"; a profile only decides which tiers count as a
+    hit and which as beyond -- so one wave measures all of them and the tier
+    evidence is attributed per profile afterwards.  Repeats follow the same
+    logic: a fully served wave can be re-issued on the spot (same state, so
+    it samples wave-to-wave noise), while a wave with cold rows must redo its
+    purge + warm first, because its own first run made those rows warm.
+    """
+    chunk = max(1, int(args.warm_chunk))
+    reps = max(1, int(args.repeats))
+    chains: List[Dict[str, Any]] = []
+
     for wid, wl in args.workloads.items():
-        prompt, decode = int(wl["prompt"]), int(wl["decode"])
-        per_request = prompt + decode
+        per_request = int(wl["prompt"]) + int(wl["decode"])
+        rep_cell = cell_name(wl, args.profiles[0], max(args.concurrency))
+        tag = "cap-%s-%s" % (stamp, wid)
+        jobs: Dict[Tuple[int, int], List[str]] = {}
         for profile in args.profiles:
             for conc in args.concurrency:
-                cell = cell_name(wl, profile, conc)
                 k = resolve_warm(args, profile, conc, per_request)
-                tag = "cap-%s-%s-%s" % (stamp, profile, wid)
-                for rep in range(max(1, int(args.repeats))):
-                    sfx = "" if rep == 0 else "-r%d" % rep
-                    steps.append({"kind": "control", "cell": cell,
-                                  "label": "%s-c%d%s" % (tag, conc, sfx),
-                                  "settle": args.settle, "grace": args.grace,
-                                  "rounds": 0})
-                    off = 0
-                    chunk = max(1, int(args.warm_chunk))
-                    while off < k:
-                        n = min(chunk, k - off)
-                        steps.append({"kind": "warm", "cell": cell,
-                                      "label": "%s-c%d-w%d%s"
-                                               % (tag, conc, off, sfx),
-                                      "offset": off, "n": n, "warm": off,
-                                      "rounds": 0})
-                        off += n
-                    steps.append({"kind": "measure", "cell": cell,
-                                  "rep": rep, "workload": wid,
-                                  "label": "%s-c%d-meas%s"
-                                           % (tag, conc, sfx),
-                                  "n": conc, "warm": k, "rounds": 1})
+                jobs.setdefault((k, conc), []).append(
+                    cell_name(wl, profile, conc))
+
+        def _purge(cid: str, suffix: str = "") -> Dict[str, Any]:
+            return {"kind": "control", "cell": rep_cell, "chain": cid,
+                    "label": "%s-%s-purge%s" % (tag, cid, suffix),
+                    "settle": args.settle, "grace": args.grace,
+                    "rounds": 0}
+
+        def _warm(cid: str, off: int, n: int, k: int,
+                  suffix: str = "") -> Dict[str, Any]:
+            # "warm": 0 -- EVERY warm row is a first touch since the purge
+            # (chain deltas only cover untouched rows), so any hit in a warm
+            # round proves the state was not cold.  The old per-cell planner
+            # used the chunk offset as the floor, which let a stale replica on
+            # a low row slip through chunk 2 and beyond.
+            return {"kind": "warm", "cell": rep_cell, "chain": cid,
+                    "label": "%s-%s-w%d%s" % (tag, cid, off, suffix),
+                    "offset": off, "n": n, "warm": 0, "rounds": 0}
+
+        def _wave(cid: str, k: int, conc: int, cells: List[str],
+                  suffix: str = "") -> Dict[str, Any]:
+            return {"kind": "measure", "cell": cells[0], "cells": list(cells),
+                    "chain": cid, "k": k, "c": conc, "warm": k,
+                    "workload": wid, "rep": 0, "rounds": 1,
+                    "label": "%s-%s-c%d%s" % (tag, cid, conc, suffix),
+                    "n": conc, "offset": 0}
+
+        cur: Optional[Dict[str, Any]] = None
+        m = 0
+        for (k, conc), shared in sorted(jobs.items(),
+                                        key=lambda kv: (kv[0][1], kv[0][0])):
+            cid = "ch%d" % len(chains)
+            if cur is None or k < m:
+                cur = {"id": cid, "workload": wid, "purge": _purge(cid),
+                       "warms": [], "waves": [], "warm_rows": 0, "max_k": 0}
+                chains.append(cur)
+                m = low = 0
+            else:
+                low = m
+            for off, n in _chunks(low, k, chunk):
+                cur["warms"].append(_warm(cid, off, n, k))
+            cur["warm_rows"] += max(0, k - low)
+            cur["max_k"] = max(cur["max_k"], k)
+            m = max(m, k)
+            wave = {"step": _wave(cid, k, conc, shared), "k": k, "c": conc,
+                    "cells": list(shared), "in_place": k >= conc,
+                    "redos": []}
+            if not wave["in_place"]:
+                for rep in range(1, reps):
+                    sfx = "-r%d" % rep
+                    wave["redos"].append({
+                        "purge": _purge(cid, sfx), "cell": shared[0],
+                        "warms": [_warm(cid, off, n, k, sfx)
+                                  for off, n in _chunks(0, k, chunk)],
+                        "wave": _wave(cid, k, conc, shared, sfx)})
+            wave["inherited"] = bool(cur["waves"])
+            cur["waves"].append(wave)
+            m = max(m, conc)
+        for ch in chains:
+            if ch["workload"] == wid:
+                ch["repair_warms"] = [_warm(ch["id"], off, n, ch["max_k"])
+                                      for off, n in
+                                      _chunks(0, ch["max_k"], chunk)]
+    return chains
+
+
+def _flatten(chains: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Flat step ledger in execution order (dry-plan, progress totals)."""
+    steps: List[Dict[str, Any]] = []
+    for ch in chains:
+        steps.append(ch["purge"])
+        steps.extend(ch["warms"])
+        for w in ch["waves"]:
+            steps.append(w["step"])
+    for ch in chains:
+        for w in ch["waves"]:
+            for unit in w["redos"]:
+                steps.append(unit["purge"])
+                steps.extend(unit["warms"])
+                steps.append(unit["wave"])
     return steps
+
+
+def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
+    """Back-compatible flat view of the plan (kept for --dry-plan callers and
+    the progress ledger); the executor walks plan_chains directly."""
+    return _flatten(plan_chains(args, stamp))
 
 
 # ------------------------------------------------------------------ runner --
@@ -557,7 +659,9 @@ def _beyond(measure: Dict[str, Any], profile: str) -> int:
 def summarise_cell(cell: str, profile: str, scenario: Optional[str],
                    conc: int, warm: Optional[int],
                    runs: List[Dict[str, Any]], measure: Dict[str, Any],
-                   workload: Optional[str] = None) -> Dict[str, Any]:
+                   workload: Optional[str] = None,
+                   chain: Optional[str] = None, shared_by: int = 1,
+                   inherited: bool = False) -> Dict[str, Any]:
     hits = _hits(measure, profile)
     beyond = _beyond(measure, profile)
     contam = sum(1 for m in runs if m.get("false_hits")) \
@@ -582,7 +686,24 @@ def summarise_cell(cell: str, profile: str, scenario: Optional[str],
         "contaminated": contam,
         "unproven": unproven,
         "all_served": hits >= int(measure.get("requests") or 0) > 0,
+        "chain": chain,
+        "shared_by": int(shared_by or 1),
+        "inherited": bool(inherited),
     }
+
+
+def _reuse_tag(cell: Dict[str, Any]) -> str:
+    """Where the measured wave's KV came from: a fresh cold reset, an
+    inherited chain state, and whether one wave served several deployments."""
+    bits = []
+    if cell.get("chain"):
+        bits.append(cell["chain"])
+    bits.append("继承" if cell.get("inherited") else "冷重置")
+    if int(cell.get("shared_by") or 1) > 1:
+        bits.append("共享×%d" % int(cell["shared_by"]))
+    if "wave" in (cell.get("rep_kinds") or []):
+        bits.append("重复波")
+    return "·".join(bits)
 
 
 def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
@@ -761,10 +882,44 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "互斥，长度自带，K 按各自长度分别折算）",
          "场景自带上下文与 decode 长度。" if args.mode == "scenario"
          else "每个长度组合是独立的工作负载，各自一份 K 与一组曲线。"))
-    A(lines, "- 每格流程：`drop_cache --include-storage` 清空三层 → grace "
-      "%ss → 预热前 K 个前缀（每块 ≤%d 行，**prefill-only**："
-      "`--decode-tokens 1`，命中只依赖前缀 KV）→ 并发 C 测量轮。"
-      % (args.grace, args.warm_chunk))
+    A(lines, "- 每格流程：并发 C 的测量轮请求数据集行 `[0,C)`；该格要求行 "
+      "`[0,K)` 常驻、行 `[K,C)` **从未算过**（K = 容量折算的预热行数）。"
+      "预热带 **prefill-only**（`--decode-tokens 1`，命中只依赖前缀 KV），"
+      "每块 ≤%d 行。" % args.warm_chunk)
+    cost = getattr(args, "cost", None) or {}
+    chained = bool(getattr(args, "chain_plan", None))
+    A(lines, "- 执行策略：**%s**（%s）。行是数据集位置，一"
+      "个并发 C 的波只触碰行 `[0,C)`；记 M = 本链内已触碰过的最高行号，则下"
+      "一格当 **K ≥ M** 时可直接继承链内状态（它需要的冷行 `[K,C)` 落在所有"
+      "算过的行之外，需要热行只需补增量 `[M,K)`，增量行仍是重置后的首次触碰），"
+      "否则说明上一波污染了它必须冷的行 ⇒ 另起一链做真正的冷重置。格子按并发"
+      "升序、同并发按 K 升序访问：先测带冷尾的格子，它的冷尾顺带把同并发"
+      "「全服务」格子的预热行算好（免费）。降序不可行：c64 之后行 10..63 已"
+      "热，c16(K=10) 就测不到自己的冷尾了。"
+      % ("链式复用" if chained else "逐格冷重置",
+         "复用可证明干净的 KV，而不是每格各自重置、各自预热" if chained else
+         "本运行由更早的逐格协议产出：每格各自 drop_cache、各自预热、各自"
+         "测量，没有复用"))
+    if not chained:
+        A(lines, "- 本运行无复用账：`chains`/`cost` 字段缺失说明它产自逐格"
+          "协议；同一 `(K,C)` 的格子在链式版本里会由一次共享波测量。")
+    if cost:
+        A(lines, "- 本场复用账：冷重置 **%d 次**（逐格需 %d）、冷 prefill "
+          "**%d 行**（逐格 %d）、命中恢复 %d 行、测量波 %d 次（逐格 %d）。"
+          "两条不可能命中探针在链式下**一字不改**：预热增量行仍是重置后首碰，"
+          "测量的冷行仍在未触碰区间内；任一探针报警即整链重跑（上限 %d 次）。"
+          % (cost.get("purges", 0), cost.get("naive_purges", 0),
+             cost.get("cold_rows", 0), cost.get("naive_cold_rows", 0),
+             cost.get("hit_rows", 0), cost.get("waves", 0),
+             cost.get("naive_waves", 0), MAX_ATTEMPTS))
+    if chained:
+        A(lines, "- 同一 `(K,C)` 的格子是**同一个实验**：引擎不认识「部署」，"
+          "部署只决定哪些层算命中、哪些算越界。因此一次共享波同时测量它们，"
+          "§6 的「波次来源」列标 `共享×n`，各档的命中/越界仍从同一份 tier "
+          "证据分别归属。")
+    A(lines, "- grace **%ss 不缩短**：12-04 实测 purge 返回 200 后 2s 与 20s "
+      "的探测轮仍报 storage 命中（20s 是假冷点），≥30s 才真冷。省时间的办法是"
+      "**少重置**，不是缩短安全等待。" % args.grace)
     A(lines, "- 冷重置自愈：L3 清空是异步的且有竞态（实测 purge 返回 200 后 "
       "仍可能 <30s 复活键）。协议内置两处**不可能命中**的信号：预热轮的每一行"
       "都是 purge 后首碰（理应全 miss）、测量轮的第 K 行之后从未被发送过"
@@ -800,20 +955,21 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     # ---- 6. evidence ------------------------------------------------------
     A(lines, "## 6. 六、证据链（每格测量轮）")
     A(lines, "")
-    A(lines, "| %s部署 | 并发 | K(预热) | 命中/请求 | TTFT ms | TTFT p95 | "
-      "decode tok/s | 端到端 ms | tier 归属 | 文件 |"
+    A(lines, "| %s部署 | 并发 | K(预热) | 波次来源 | 命中/请求 | TTFT ms | "
+      "TTFT p95 | decode tok/s | 端到端 ms | tier 归属 | 文件 |"
       % ("工作负载 | " if multi else ""))
-    A(lines, "|---" * (11 if multi else 10) + "|")
+    A(lines, "|" + "---|" * (12 if multi else 11))
     for cell in sorted(cells, key=lambda c: (c.get("workload") or "",
                                              c["profile"], c["conc"])):
-        A(lines, "| %s%s%s | %d | %s | %d/%d | %s | %s | %s | %s | %s "
-              "| `%s` |"
+        A(lines, "| %s%s%s | %d | %s | %s | %d/%d | %s | %s | %s | %s "
+              "| %s | `%s` |"
           % ("%s | " % args.workloads[cell["workload"]]["label"] if multi
              else "",
              PROFILES[cell["profile"]]["label"],
              " ⚠" if cell["beyond"] or cell.get("false_hits") else "",
              cell["conc"],
              "—" if cell["warm_target"] is None else cell["warm_target"],
+             _reuse_tag(cell),
              cell["hits"], cell["measure"].get("requests") or 0,
              _f1(cell["measure"].get("ttft_mean_ms")),
              _f1(cell["measure"].get("ttft_p95_ms")),
@@ -1136,6 +1292,8 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "warm_chunk": args.warm_chunk,
         "warm_cap": args.warm_cap,
         "capacity_override": args.capacity,
+        "cost": dict(getattr(args, "cost", None) or {}),
+        "chains": list(getattr(args, "chain_plan", None) or []),
         "unmatchable": dict(getattr(args, "unmatchable", None) or {}),
         "charts": list(charts),
         "cells": {c["cell"]: c for c in cells},
@@ -1214,6 +1372,8 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
                     a.caps[key] = _num(si.get(key))
             if a.caps.get("chunked_prefill_size"):
                 break
+    a.cost = doc.get("cost") or {}
+    a.chain_plan = doc.get("chains") or []
     a.unmatchable = doc.get("unmatchable")
     if a.unmatchable is None:
         # runs recorded before the annotation existed: the condition is
@@ -1349,21 +1509,48 @@ def _parse_capacity(raw: Optional[str]) -> Optional[Dict[str, int]]:
     return out or None
 
 
-def plan_cost(args, cells: Sequence[Dict[str, Any]]) -> Tuple[int, int]:
-    """(预填 token 估算, 测量轮格数) — warm prefills plus the cold tail each
-    measured wave has to recompute."""
-    tokens = 0
+def plan_cost(args, cells: Sequence[Dict[str, Any]],
+              chains: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    """Plan totals under the chain strategy and under the naive one (reset +
+    re-warm per cell), so --dry-plan can show what chaining buys.
+
+    Cold rows are re-prefilled at the engine's measured serial prefill rate
+    (5.17k tok/s on ai4090, 2026-12-08: concurrency does NOT speed prefill up
+    -- chunked prefill is serial); hit rows only restore KV (~20k tok/s from
+    host).  Waves are charged their own rows; the 35s per reset is the
+    documented settle+purge+grace floor, never shortened to save time.
+    """
+    pr_of = {wid: int(wl["prompt"]) + int(wl["decode"])
+             for wid, wl in args.workloads.items()}
+    reps = max(1, int(args.repeats))
+    out = {"cold_rows": 0, "hit_rows": 0, "waves": 0, "purges": 0,
+           "naive_cold_rows": 0, "naive_hit_rows": 0, "naive_waves": 0,
+           "naive_purges": 0}
+    for ch in chains:
+        pr = pr_of[ch["workload"]]        # noqa: F841 (per-workload pr)
+        out["cold_rows"] += ch["warm_rows"]
+        out["purges"] += 1
+        for w in ch["waves"]:
+            out["waves"] += 1
+            out["cold_rows"] += max(0, w["c"] - w["k"])
+            out["hit_rows"] += min(w["k"], w["c"])
+            if w["in_place"]:
+                out["waves"] += reps - 1
+                out["hit_rows"] += (reps - 1) * w["c"]
+            out["purges"] += len(w["redos"])
+            out["waves"] += len(w["redos"])
     for cell in cells:
-        pr = cell.get("per_request") or args.per_request_tokens
-        k = cell["warm_target"]
-        warmed = cell["conc"] if k is None else min(k, cell["conc"])
-        tokens += warmed * pr
-        tokens += max(0, cell["conc"] - warmed) * pr
-    return tokens, len(cells)
+        k = cell["warm_target"] or 0
+        out["naive_purges"] += 1
+        out["naive_waves"] += 1
+        out["naive_cold_rows"] += cell["conc"]          # warm + cold tail
+        out["naive_hit_rows"] += 0
+    return out
 
 
 def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
-                    steps: Sequence[Dict[str, Any]]) -> None:
+                    steps: Sequence[Dict[str, Any]],
+                    chains: Sequence[Dict[str, Any]]) -> None:
     log("# dry-plan: %d cells · %d steps · %d measured waves"
         % (len(cells), len(steps), sum(1 for s in steps
                                        if s["kind"] == "measure")))
@@ -1395,14 +1582,39 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
                                    "unbounded" if k is None else k))
         log("#   %-22s prompt %-6d decode %-5d KV %-6d | %s"
             % (wl["label"], wl["prompt"], wl["decode"], pr, " · ".join(ks)))
-    for cell in cells:
-        log("#   %-40s warm=%-3s conc=%d"
-            % (cell["cell"], cell["warm_target"], cell["conc"]))
-    tokens, waves = plan_cost(args, cells)
-    est = tokens / 6000.0 + waves * 20.0
-    log("# rough cost: ≈ %s prefill tokens + %d measured waves "
-        "≈ %.0f min at 6k tok/s (scales with --concurrency / --warm-cap)"
-        % (_thousands(tokens), waves, est / 60.0))
+    log("# 执行策略：链式复用（并发升序、同并发按 warm 升序；warm ≥ 链内"
+        "已触碰行上限则继承状态并只增量预热，否则另起一链冷重置）")
+    for ch in chains:
+        wl = args.workloads[ch["workload"]]
+        log("#   %s [%s] 冷重置1 · 增量预热 %d 行 · 波 %d"
+            % (ch["id"], wl["label"], ch["warm_rows"], len(ch["waves"])))
+        for w in ch["waves"]:
+            who = "、".join(parse_cell(c)[1] for c in w["cells"])
+            log("#      c%-3d warm=%-4s 共享 %d 档部署(%s)%s"
+                % (w["c"], w["k"], len(w["cells"]), who,
+                   "" if w["k"] >= w["c"] else
+                   "  ← 冷尾 %d 行" % (w["c"] - w["k"])))
+    cost = plan_cost(args, cells, chains)
+    pr_mean = (sum(w["prompt"] + w["decode"]
+                   for w in args.workloads.values())
+               / max(1, len(args.workloads)))
+    tokens = cost["cold_rows"] * pr_mean
+    est = (tokens / 5170.0 + cost["hit_rows"] * pr_mean / 20000.0
+           + cost["purges"] * 35.0)
+    naive = (cost["naive_cold_rows"] * pr_mean / 5170.0
+             + cost["naive_purges"] * 35.0)
+    log("# 复用后：冷重置 %d 次（逐格 %d）· 预热+冷尾 %d 行（逐格 %d）· "
+        "波 %d 次（逐格 %d）"
+        % (cost["purges"], cost["naive_purges"], cost["cold_rows"],
+           cost["naive_cold_rows"], cost["waves"], cost["naive_waves"]))
+    log("# 预计：≈ %s（逐格冷重置 ≈ %s，约 %.1fx）"
+        % (cb._fmt_dur(est), cb._fmt_dur(naive),
+           naive / est if est else 0))
+    log("#           冷 prefill %s tok @5.17k tok/s + 命中恢复 %d 行 "
+        "@20k tok/s + %d 次冷重置 ×35s · 共 %d 波（并发不加速 prefill，"
+        "已实测 5.17k tok/s）"
+        % (_thousands(tokens), cost["hit_rows"], cost["purges"],
+           cost["waves"]))
 
 
 def serve_report(stamp: str, args) -> Optional[int]:
@@ -1531,16 +1743,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             % (2 * chunk))
 
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
-    steps = build_steps(args, stamp)
-    # one probe cell per (workload, profile, concurrency)
-    cells = [{"cell": s["cell"],
-              "workload": s.get("workload"),
-              "scenario": parse_cell(s["cell"])[0],
-              "profile": parse_cell(s["cell"])[1],
-              "conc": parse_cell(s["cell"])[3],
-              "per_request": _wl_pr(args, s.get("workload")),
-              "warm_target": s.get("warm")}
-             for s in steps if s["kind"] == "measure"]
+    chains = plan_chains(args, stamp)
+    steps = _flatten(chains)
+    reps = max(1, int(args.repeats))
+    # one probe cell per (workload, profile, concurrency); a shared wave
+    # contributes every sibling it measured
+    cells = [{"cell": cell, "workload": w["step"]["workload"],
+              "scenario": parse_cell(cell)[0], "profile": parse_cell(cell)[1],
+              "conc": parse_cell(cell)[3],
+              "per_request": _wl_pr(args, w["step"]["workload"]),
+              "warm_target": w["k"], "chain": ch["id"],
+              "shared_by": len(w["cells"])}
+             for ch in chains for w in ch["waves"] for cell in w["cells"]]
 
     if args.dry_plan:
         if args.caps.get("device_tokens") is None and args.capacity is None:
@@ -1548,18 +1762,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "warm counts below assume every profile can hold all "
                 "concurrency.  Pass --capacity hbm=N,l2=N,l3=N (or run a "
                 "real sweep once) for exact numbers.")
-        _print_dry_plan(args, cells, steps)
+        _print_dry_plan(args, cells, steps, chains)
         return 0
 
-    log("plan: %d cells · %d steps · %d measured waves across %d profile(s) "
-        "-- every measured wave prints a progress line"
-        % (len(cells), len(steps),
-           sum(1 for s in steps if s["kind"] == "measure"),
-           len(args.profiles)))
+    naive_purges = len(cells)
+    naive_rows = sum(c["warm_target"] or 0 for c in cells)
+    log("plan: %d cells · %d 链 · 冷重置 %d 次 · 预热 %d 行 · 波 %d 次"
+        "（对比逐格冷重置：%d 次重置 / %d 预热行）"
+        % (len(cells), len(chains), len(chains),
+           sum(ch["warm_rows"] for ch in chains),
+           sum(len(ch["waves"]) for ch in chains),
+           naive_purges, naive_rows))
     # steps = every planned action (cold reset + warm chunks + waves);
-    # rounds = the subset that actually sends requests (warm chunks count:
-    # they are real prefills, not bookkeeping).  Measured waves are counted
-    # separately below -- conflating them made the line read "rounds 21/21"
+    # rounds = the subset that actually sends requests.  Measured waves are
+    # counted separately -- conflating them made the line read "rounds 21/21"
     # while only a third of the plan had run.
     prog = cb.Progress(len(steps),
                        sum(1 for x in steps if x["kind"] in ("warm",
@@ -1571,13 +1787,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         return "%s · 测量波 %d/%d" % (prog.line(), state["waves"],
                                      state["waves_total"])
 
-    def _account_retry(unit: Dict[str, Any]) -> None:
-        """A re-run unit executes steps the plan never counted: grow every
-        total so the ledger stays honest instead of showing 6/3 steps or
-        waves 22/21."""
-        prog.total_steps += 1 + len(unit["warms"]) + 1
-        prog.total_rounds += len(unit["warms"]) + 1
-        state["waves_total"] += 1
     per_cell: Dict[str, Dict[str, Any]] = {}
     cell_order: List[str] = []
 
@@ -1587,129 +1796,182 @@ def main(argv: Optional[List[str]] = None) -> int:
             per_cell[cell] = {"scenario": scen, "profile": profile,
                               "conc": conc, "warm": None,
                               "workload": None, "warm_runs": [],
-                              "measures": []}
+                              "chain": None, "shared_by": 1,
+                              "inherited": False,
+                              "rep_kinds": [], "measures": []}
             cell_order.append(cell)
         return per_cell[cell]
 
-    MAX_ATTEMPTS = 3            # 1 planned try + 2 purge-repair retries
 
-    def _repair_wait(unit: Dict[str, Any]) -> None:
-        """Self-heal a false-hit unit: the L3 purge is async and can lose
-        races (12-04 lesson: keys resurrect <30s after a purge 200, or when
-        a previous wave's backup lands after remove_all).  Let in-flight
-        backups settle, purge again, wait the grace out, re-run the unit."""
-        log("  false hits: waiting 30s for in-flight backups to settle")
-        time.sleep(30)
-        run_step(args, unit["control"])
+    def _purge(step: Dict[str, Any], retry: bool = False) -> None:
+        """Cold reset.  The L3 purge is async and can lose races (12-04
+        lesson: keys resurrect <30s after a purge 200, and 20s was measured
+        to be a FALSE-COLD point), so the grace is a validated floor and is
+        never shortened -- the strategy saves by purging less often."""
+        if retry:
+            log("  false hits: waiting 30s for in-flight backups to settle")
+            time.sleep(30)
+        run_step(args, step)
         prog.done(False)
-        log("  grace %ss before retry" % unit["control"]["grace"])
-        time.sleep(float(unit["control"]["grace"]))
+        log("  grace %ss" % step["grace"])
+        time.sleep(float(step["grace"]))
 
-    def _execute_unit(unit: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Cold reset -> warm chunks -> measure.  A hit where a hit is
-        impossible (warm round, or measured row >= warm) means the cache
-        was not actually cold: redo the whole unit.  Returns the measure."""
-        bucket = _bucket(unit["cell"])
-        measure = None
-        for attempt in range(MAX_ATTEMPTS):
-            if attempt:
-                _account_retry(unit)
-                _repair_wait(unit)
-            else:
-                run_step(args, unit["control"])
-                log("  grace %ss" % unit["control"]["grace"])
-                time.sleep(float(unit["control"]["grace"]))
-                prog.done(False)          # the planned control step
-            warm_ok = True
-            measure = None
-            for ws in unit["warms"]:
-                meas = run_step(args, ws)
-                prog.done(True)
-                bucket["warm_runs"].append({
-                    "n": ws["n"], "offset": ws["offset"],
-                    "ttft_mean_ms": meas.get("ttft_mean_ms"),
-                    "requests": meas.get("requests"),
-                    "tier_counts": meas.get("tier_counts"),
-                    "false_hits": meas.get("false_hits"),
-                    "analysis_path": meas.get("analysis_path"),
-                })
-                log(_pline())
-                if (meas.get("requests") and not args.allow_unproven
-                        and int(meas.get("unproven") or 0)
-                        == int(meas["requests"])):
-                    _die(
-                        "预热门（冷重置后首碰）全部归属 unavailable —— 引擎"
-                        "没有回传缓存字段，整场测试的命中证据都会失明。\n"
-                        "检查：① 实验 TOML 的 [run] capture_raw 必须是 "
-                        "\"first\"（本脚本刻意不覆盖它，传 --capture-raw none "
-                        "是致命的）；② 引擎侧需暴露 cached_tokens_details。\n"
-                        "第 1 格就停，是为了不再白烧两小时。确认无误后重跑；"
-                        "确实要忽略此门禁则加 --allow-unproven。\n"
-                        "context: %s" % ws["label"], 4)
-                if meas.get("false_hits"):
-                    log("  warm chunk %s reported %d hit(s) after a cold "
-                        "reset (rows %s)" % (ws["label"],
-                                             len(meas["false_hits"]),
-                                             meas["false_hits"][:8]))
-                    warm_ok = False
-                    break
-            if not warm_ok:
-                if attempt + 1 < MAX_ATTEMPTS:
-                    continue
-                log("  warm phase still contaminated after %d tries; "
-                    "results for %s carry the false_hits evidence"
-                    % (MAX_ATTEMPTS, unit["cell"]))
-                return None
-            meas = run_step(args, unit["measure"])
+    def _warm_all(warms: Sequence[Dict[str, Any]],
+                  sink: List[Dict[str, Any]]) -> bool:
+        """Warm rows are first touches since the purge: any hit here proves
+        the state was not cold, and the whole chain has to be redone."""
+        for ws in warms:
+            meas = run_step(args, ws)
             prog.done(True)
-            state["waves"] += 1          # executed waves: a discarded retry
-            log(_pline())                # still consumed engine time
-            measure = meas
+            log(_pline())
+            if (meas.get("requests") and not args.allow_unproven
+                    and int(meas.get("unproven") or 0)
+                    == int(meas["requests"])):
+                _die(
+                    "预热门（冷重置后首碰）全部归属 unavailable —— 引擎"
+                    "没有回传缓存字段，整场测试的命中证据都会失明。\n"
+                    "检查：① 实验 TOML 的 [run] capture_raw 必须是 "
+                    "\"first\"（本脚本刻意不覆盖它，传 --capture-raw none "
+                    "是致命的）；② 引擎侧需暴露 cached_tokens_details。\n"
+                    "第 1 格就停，是为了不再白烧两小时。确认无误后重跑；"
+                    "确实要忽略此门禁则加 --allow-unproven。\n"
+                    "context: %s" % ws["label"], 4)
+            sink.append({"n": ws["n"], "offset": ws["offset"],
+                         "ttft_mean_ms": meas.get("ttft_mean_ms"),
+                         "requests": meas.get("requests"),
+                         "tier_counts": meas.get("tier_counts"),
+                         "false_hits": meas.get("false_hits"),
+                         "analysis_path": meas.get("analysis_path")})
             if meas.get("false_hits"):
-                log("  cold rows %s hit a cache tier in %s"
-                    % (meas["false_hits"][:8], unit["cell"]))
-                if attempt + 1 < MAX_ATTEMPTS:
-                    continue
-                log("  still contaminated after %d tries; %s is marked"
-                    % (MAX_ATTEMPTS, unit["cell"]))
-            bucket["contaminated_attempts"] = attempt
-            bucket["measures"].append(meas)
-            return measure
-        return measure
+                log("  warm chunk %s reported %d hit(s) after a cold reset "
+                    "(rows %s) -- the chain's reset was incomplete"
+                    % (ws["label"], len(meas["false_hits"]),
+                       meas["false_hits"][:8]))
+                return False
+        return True
 
-    i = 0
-    while i < len(steps):
-        step = steps[i]
-        if step["kind"] != "control":
-            prog.done(step["kind"] == "measure")
-            i += 1
-            continue
-        unit = {"cell": step["cell"], "control": step, "warms": [],
-                "measure": None}
-        j = i + 1
-        while j < len(steps) and steps[j]["kind"] != "control":
-            if steps[j]["kind"] == "warm":
-                unit["warms"].append(steps[j])
-            else:
-                unit["measure"] = steps[j]
-            j += 1
-        if unit["measure"] is not None:
-            bucket = _bucket(unit["cell"])
-            bucket["warm"] = unit["measure"].get("warm")
-            bucket["workload"] = unit["measure"].get("workload")
-            _execute_unit(unit)
-        i = j
+    def _run_wave(wave: Dict[str, Any], suffix: str = "",
+                  kind: str = "planned") -> Dict[str, Any]:
+        step = dict(wave["step"])
+        if suffix:
+            step["label"] += suffix
+            step["rep"] = int(suffix[2:])
+        meas = run_step(args, step)
+        prog.done(True)
+        state["waves"] += 1
+        log(_pline())
+        for cell in wave["cells"]:
+            b = _bucket(cell)
+            b["measures"].append(meas)
+            b["warm"] = wave["k"]
+            b["workload"] = step["workload"]
+            b["chain"] = step["chain"]
+            b["shared_by"] = len(wave["cells"])
+            b["inherited"] = bool(wave.get("inherited"))
+            b["rep_kinds"].append(kind)
+        return meas
 
+    for ch in chains:
+        chain_cells = [c for w in ch["waves"] for c in w["cells"]]
+        warm_log: List[Dict[str, Any]] = []
+        clean = False
+        for attempt in range(MAX_ATTEMPTS):
+            for cell in chain_cells:         # a discarded try stays in the
+                per_cell.pop(cell, None)     # log, never in the aggregates
+            if attempt:
+                prog.total_steps += (1 + len(ch["repair_warms"])
+                                     + len(ch["waves"]))
+                prog.total_rounds += len(ch["repair_warms"]) + len(ch["waves"])
+                state["waves_total"] += len(ch["waves"])
+            _purge(ch["purge"], retry=bool(attempt))
+            warm_log = []
+            warms = ch["warms"] if not attempt else ch["repair_warms"]
+            if not _warm_all(warms, warm_log):
+                continue
+            dirty = False
+            for w in ch["waves"]:
+                meas = _run_wave(w)
+                if meas.get("false_hits"):
+                    log("  cold rows %s hit a cache tier in chain %s wave "
+                        "c%d -- redoing the chain"
+                        % (meas["false_hits"][:8], ch["id"], w["c"]))
+                    dirty = True
+                    break
+            if not dirty:
+                clean = True
+                break
+        if not clean:
+            log("  chain %s still contaminated after %d tries; its cells "
+                "carry the false_hits evidence" % (ch["id"], MAX_ATTEMPTS))
+            for w in ch["waves"]:            # keep the evidence, marked
+                if not _bucket(w["cells"][0])["measures"]:
+                    for cell in w["cells"]:
+                        b = _bucket(cell)
+                        b["warm"] = w["k"]
+                        b["workload"] = w["step"]["workload"]
+                        b["chain"] = ch["id"]
+                        b["shared_by"] = len(w["cells"])
+                        b["inherited"] = bool(w.get("inherited"))
+        for w in ch["waves"]:
+            b_rows = [r for r in warm_log if int(r["offset"]) < w["k"]]
+            for cell in w["cells"]:
+                _bucket(cell)["warm_runs"] = list(b_rows)
+        # Repeats on an established state: a fully served wave can simply run
+        # again (same rows, same residency -> this samples wave-to-wave noise,
+        # which the earlier per-profile duplicates showed at +/-3-10%).  A
+        # wave with cold rows cannot: its own run made those rows warm, so its
+        # repeats redo reset + warm below.
+        for w in ch["waves"]:
+            if not w["in_place"]:
+                continue
+            for rep in range(1, reps):
+                prog.total_steps += 1
+                prog.total_rounds += 1
+                state["waves_total"] += 1
+                _run_wave(w, suffix="-r%d" % rep, kind="wave")
+        for w in ch["waves"]:
+            for unit in w["redos"]:
+                for attempt in range(MAX_ATTEMPTS):
+                    if attempt:
+                        prog.total_steps += 1 + len(unit["warms"]) + 1
+                        prog.total_rounds += len(unit["warms"]) + 1
+                        state["waves_total"] += 1
+                    _purge(unit["purge"], retry=bool(attempt))
+                    # the redo's own warm rounds are part of this cell's
+                    # evidence chain, not a throw-away
+                    sink = _bucket(unit["wave"]["cells"][0])["warm_runs"]
+                    if not _warm_all(unit["warms"], sink):
+                        continue
+                    meas = _run_wave({"step": unit["wave"], "k": w["k"],
+                                      "c": w["c"], "cells": w["cells"]},
+                                     kind="unit")
+                    if meas.get("false_hits") and attempt + 1 < MAX_ATTEMPTS:
+                        continue
+                    break
+
+    args.cost = plan_cost(args, cells, chains)
+    args.chain_plan = [{"id": ch["id"], "workload": ch["workload"],
+                        "warm_rows": ch["warm_rows"],
+                        "waves": [{"c": w["c"], "k": w["k"],
+                                   "cells": list(w["cells"]),
+                                   "inherited": bool(w["inherited"])}
+                                  for w in ch["waves"]]}
+                       for ch in chains]
     ordered = []
     for cell in cell_order:
         bucket = per_cell[cell]
         if not bucket["measures"]:
             continue
         merged = _merge_repeats(bucket["measures"])
-        ordered.append(summarise_cell(cell, bucket["profile"],
-                                      bucket["scenario"], bucket["conc"],
-                                      bucket["warm"], bucket["warm_runs"],
-                                      merged, workload=bucket["workload"]))
+        row = summarise_cell(cell, bucket["profile"],
+                             bucket["scenario"], bucket["conc"],
+                             bucket["warm"], bucket["warm_runs"],
+                             merged, workload=bucket["workload"],
+                             chain=bucket.get("chain"),
+                             shared_by=bucket.get("shared_by", 1),
+                             inherited=bucket.get("inherited"))
+        row["rep_kinds"] = list(bucket.get("rep_kinds") or [])
+        ordered.append(row)
     if not ordered:
         _die("没有任何测量波完成（0 格）：中止，不产出空报告。\n"
              "线索见上方日志（预热门归属/门禁/引擎拒绝）。数据文件仍在 "

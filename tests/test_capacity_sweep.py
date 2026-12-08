@@ -88,45 +88,100 @@ def _plan_args(**kw):
     return a
 
 
-def test_build_steps_shape_and_unique_labels():
+def test_plan_chains_shares_fully_served_waves():
+    """conc 1/2/4 all fit every deployment's budget, so the three deployments
+    describe the SAME experiment: one reset, one wave per concurrency, and
+    warm rows only where a new row is actually needed."""
     args = _plan_args()
-    steps = cs.build_steps(args, "20261208-000000")
-    measures = [s for s in steps if s["kind"] == "measure"]
-    assert len(measures) == 3 * 3          # profiles x concurrency
-    labels = [s["label"] for s in steps if s.get("label")]
+    chains = cs.plan_chains(args, "20261208-000000")
+    assert len(chains) == 1
+    ch = chains[0]
+    assert [w["c"] for w in ch["waves"]] == [1, 2, 4]
+    assert [len(w["cells"]) for w in ch["waves"]] == [3, 3, 3]
+    assert [w["inherited"] for w in ch["waves"]] == [False, True, True]
+    assert [w["k"] for w in ch["waves"]] == [1, 2, 4]
+    assert ch["warm_rows"] == 4                  # rows 0 | 1 | 2,3 -- deltas
+    steps = cs._flatten(chains)
+    kinds = [x["kind"] for x in steps]
+    assert kinds.count("control") == 1           # ONE reset for 9 cells
+    assert kinds.count("measure") == 3           # 3 waves measure all 9
+    labels = [x["label"] for x in steps if x.get("label")]
     assert len(labels) == len(set(labels)), "labels must be unique"
-    # each execution unit starts with its own cold reset (control carries
-    # the settle/grace the executor applies before the first warm step)
-    kinds = [s["kind"] for s in steps]
-    assert kinds.count("control") == kinds.count("measure") == 9
-    assert "wait" not in kinds
-    ctrl = [s for s in steps if s["kind"] == "control"][0]
-    assert ctrl["grace"] == 15 and ctrl["settle"] == 5
+    assert steps[0]["grace"] == 15 and steps[0]["settle"] == 5
+    cost = cs.plan_cost(args, [{"cell": c, "conc": w["c"], "warm_target":
+                                w["k"], "per_request": PER_REQ}
+                               for w in ch["waves"] for c in w["cells"]],
+                        chains)
+    assert (cost["purges"], cost["naive_purges"]) == (1, 9)
 
 
-def test_build_steps_chunks_the_warm_phase():
-    args = _plan_args(concurrency=[64], profiles=["l2"], warm_chunk=8)
-    steps = cs.build_steps(args, "s")
-    warms = [s for s in steps if s["kind"] == "warm"]
-    # K(l2)=31 at C=64 -> 8 + 8 + 8 + 7
-    assert [s["n"] for s in warms] == [8, 8, 8, 7]
-    assert [s["offset"] for s in warms] == [0, 8, 16, 24]
-    # each warm chunk knows its row floor: rows below it are warm by now,
-    # a hit at row >= floor inside the chunk is impossible after a purge
-    assert [s["warm"] for s in warms] == [0, 8, 16, 24]
-    assert steps[-1]["kind"] == "measure" and steps[-1]["n"] == 64
+def test_plan_chains_splits_at_the_capacity_crossing():
+    """A cell whose K sits between two concurrency levels cannot inherit: the
+    previous wave already computed rows it needs cold.  Ascending K inside one
+    concurrency makes the cold-tail cell run first, and its cold tail then
+    serves as the fully served sibling's warm rows for free."""
+    args = _plan_args(concurrency=[16, 64], profiles=["hbm", "l2"],
+                      warm_chunk=8)
+    chains = cs.plan_chains(args, "s")
+    assert [[(w["k"], w["c"]) for w in ch["waves"]] for ch in chains] == [
+        [(10, 16), (16, 16)],        # tail 10..15 of the hbm wave warms c16
+        [(10, 64)],                  # needs 10..63 cold -> fresh reset
+        [(31, 64)]]                  # needs 31..63 cold -> fresh reset
+    ch0, ch1, ch2 = chains
+    assert ch0["warm_rows"] == 10                    # rows 0..9 only
+    assert ch0["waves"][1]["inherited"] and not ch0["waves"][0]["inherited"]
+    assert [w["offset"] for w in ch2["warms"]] == [0, 8, 16, 24]
+    assert [w["n"] for w in ch2["warms"]] == [8, 8, 8, 7]
+    # every warm row is a first touch since the purge -> floor 0, so a stale
+    # replica on ANY row of the warm set is caught
+    assert [w["warm"] for w in ch2["warms"]] == [0, 0, 0, 0]
+    assert all(w["warm"] == 0 for ch in chains for w in ch["warms"])
+    steps = cs._flatten(chains)
+    assert [x["kind"] for x in steps].count("control") == 3
+    # a wave's cold tail is charged as cold, its warm head as a hit
+    cost = cs.plan_cost(args, [{"cell": c, "conc": w["c"], "warm_target":
+                                w["k"], "per_request": PER_REQ}
+                               for ch in chains for w in ch["waves"]
+                               for c in w["cells"]], chains)
+    assert cost["cold_rows"] == 10 + 6 + 0 + 10 + 54 + 31 + 33
+    assert cost["purges"] == 3 < cost["naive_purges"] == 4
 
 
-def test_build_steps_repeats_redo_the_whole_cell():
-    one = cs.build_steps(_plan_args(concurrency=[4], profiles=["hbm"]), "s")
-    two = cs.build_steps(_plan_args(concurrency=[4], profiles=["hbm"],
-                                    repeats=2), "s")
-    assert len(two) == 2 * len(one)
-    # repeat 2 re-issues its own cold reset + warm + measure, not a re-measure
-    # repeats re-run the cold reset too (no warm-state reuse)
-    assert [s["kind"] for s in two].count("control") == 2
-    labels = [s["label"] for s in two if s.get("label")]
+def test_plan_repeats_follow_the_wave_type():
+    """Fully served waves repeat in place (same state, so they sample
+    wave-to-wave noise); a wave with cold rows must redo reset + warm, since
+    its own first run made those rows warm."""
+    fs = cs.plan_chains(_plan_args(concurrency=[4], profiles=["hbm"],
+                                   repeats=2), "s")
+    assert fs[0]["waves"][0]["in_place"] is True
+    assert fs[0]["waves"][0]["redos"] == []
+    assert len(cs._flatten(fs)) == 3        # reset + one warm chunk + wave
+
+    bt = cs.plan_chains(_plan_args(concurrency=[64], profiles=["hbm"],
+                                   repeats=2), "s")
+    w = bt[0]["waves"][0]
+    assert w["in_place"] is False and len(w["redos"]) == 1
+    unit = w["redos"][0]
+    assert [x["kind"] for x in [unit["purge"]] + unit["warms"]
+           + [unit["wave"]]] == ["control", "warm", "warm", "measure"]
+    assert [x["n"] for x in unit["warms"]] == [8, 2]      # K(hbm)=10
+    labels = [x["label"] for ch in bt for w in ch["waves"]
+              for x in ([w["step"]] + [u["purge"] for u in w["redos"]]
+                        + [x2 for u in w["redos"]
+                           for x2 in u["warms"] + [u["wave"]]])]
     assert len(labels) == len(set(labels))
+    assert all(lbl.endswith("-r1") for lbl in labels if "-r1" in lbl)
+
+
+def test_plan_descending_order_is_never_planned():
+    """The one ordering that looks cheaper but is invalid: after a c64 wave,
+    rows 10..63 are warm, so a c16 cell with K=10 could not measure its cold
+    tail.  The planner must visit concurrency ascending."""
+    chains = cs.plan_chains(_plan_args(concurrency=[64, 16],
+                                       profiles=["hbm"]), "s")
+    for ch in chains:
+        assert [w["c"] for w in ch["waves"]] == sorted(w["c"]
+                                                       for w in ch["waves"])
 
 
 # ------------------------------------------------------------ measurement ---
@@ -634,6 +689,31 @@ def test_report_tables_are_faceted_per_workload(tmp_path, monkeypatch):
     assert "| 工作负载 | 部署 |" in md              # §0 grows the column
 
 
+def test_report_documents_the_chain_strategy(tmp_path, monkeypatch):
+    """A chained run must state what it reused: shared waves, the reuse
+    ledger, and where each wave's KV came from."""
+    _fake_main_args(tmp_path, monkeypatch)
+
+    def fake_run(args, step):
+        return {} if step["kind"] == "control" else _mk_meas(step["n"])
+
+    monkeypatch.setattr(cs, "run_step", fake_run)
+    cs.main(["--endpoint", "http://ai4090:30000",
+             "--profiles", "hbm,l2,l3", "--concurrency", "4"])
+    md = next(tmp_path.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
+    assert "链式复用" in md
+    assert "同一个实验" in md
+    assert "grace **30s 不缩短**" in md
+    assert "本场复用账" in md
+    assert "共享×3" in md                    # one wave served all deployments
+    assert "| 冷重置·共享×3 |" in md or "ch0·冷重置·共享×3" in md
+    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json")
+                          ).read_text(encoding="utf-8"))
+    assert doc["cost"]["purges"] == 1 and doc["cost"]["naive_purges"] == 3
+    assert doc["chains"][0]["waves"][0]["cells"] and len(
+        doc["chains"]) == 1
+
+
 def test_progress_line_counts_rounds_and_waves_honestly(tmp_path, monkeypatch,
                                                         capsys):
     """'rounds' is every step that sends requests (warm chunks included) and
@@ -965,3 +1045,25 @@ def test_dry_plan_runs_offline(monkeypatch, capsys, tmp_path):
     out = capsys.readouterr().out
     assert "dry-plan:" in out and "warm=" in out
     assert "仅 HBM" in out
+
+
+def test_legacy_runs_are_described_as_unchained(tmp_path, monkeypatch):
+    """Honesty about provenance: a payload without chain data must not claim
+    the reuse strategy, and must not print a reuse ledger it never paid."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    args.chain_plan = []
+    args.cost = {}
+    md = cs.render_markdown(args, "S", _cells(), {})
+    assert "执行策略：**逐格冷重置**" in md
+    assert "本运行无复用账" in md
+    assert "本场复用账" not in md
+    args.chain_plan = [{"id": "ch0", "workload": "coding", "warm_rows": 4,
+                        "waves": [{"c": 1, "k": 1, "cells": ["a"],
+                                   "inherited": False}]}]
+    args.cost = {"purges": 1, "naive_purges": 3, "cold_rows": 4,
+                 "naive_cold_rows": 3, "hit_rows": 1, "waves": 1,
+                 "naive_waves": 3}
+    md = cs.render_markdown(args, "S", _cells(), {})
+    assert "执行策略：**链式复用**" in md and "本场复用账" in md
