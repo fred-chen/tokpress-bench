@@ -333,8 +333,9 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
                  % (proc.returncode, proc.stdout[-600:], proc.stderr[-600:]))
         return {"dropped_at": time.time(), "elapsed": time.time() - started}
 
-    scenario, _profile, _length, _conc, decode = parse_cell(step["cell"])
+    scenario, _profile, length, _conc, decode = parse_cell(step["cell"])
     label, _p, _d = cb.SCENARIO_TABLE[scenario]
+    assert int(_p) == length
     # warm rounds are prefill-only: the prefix KV is what a later hit reads,
     # and 700 decode tokens per warm request would only add queue time.
     dec = 1 if kind == "warm" else decode
@@ -343,7 +344,11 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
     # override to "none" makes EVERY attribution "unavailable" and blinds
     # the whole protocol (learned the hard way on run 022223).  The
     # experiment TOML carries capture_raw = "first".
+    # --prompt-tokens MUST be passed: the experiment TOML carries its own
+    # (51201 on ai4090) and would silently override the scenario length,
+    # which would also skew the K = capacity / per-request-token maths.
     extra = ["--label", step["label"],
+             "--prompt-tokens", str(length),
              "--dataset-offset", str(step.get("offset", 0)),
              "--num-requests", str(step["n"]),
              "--decode-tokens", str(dec)]
@@ -359,7 +364,13 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
     path = cb.latest_analysis(step["label"], started)
     if path is None:
         _die("no analysis JSON for label %s" % step["label"])
-    return parse_measurement(path, step.get("warm"))
+    meas = parse_measurement(path, step.get("warm"))
+    got = meas.get("prompt_tokens")
+    if got is not None and int(got) != int(length):
+        _die("引擎实际用了 %s tok 前缀，场景 %s 要求 %d：本次的容量折算"
+             "（K = 容量 ÷ 每请求 KV）不成立，中止。检查 --config 与 "
+             "--prompt-tokens 传递链。" % (got, scenario, length), 6)
+    return meas
 
 
 def parse_cell(cell: str) -> Tuple[str, str, int, int, int]:
@@ -425,9 +436,11 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
     per_req_decode = [s.get("output_tokens_per_s") for s in ok_samples]
     per_req_wall = [s.get("latency_ms") for s in ok_samples]
     per_req_ttft = [s.get("ttft_ms") for s in ok_samples]
+    cfg = (run.get("config") or {})
     return {
         "analysis_path": str(path),
         "result_path": result_path,
+        "prompt_tokens": cfg.get("prompt_tokens"),
         "requests": len(tiers) or summary.get("requests"),
         "ok": summary.get("ok"),
         "warmed": warm,

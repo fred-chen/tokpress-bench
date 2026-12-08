@@ -436,6 +436,47 @@ def test_zero_measured_waves_refuses_to_write_a_report(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("e2e-capacity-*.json"))
 
 
+def test_run_step_sends_scenario_length_and_verifies_it(tmp_path, monkeypatch,
+                                                        capsys):
+    """The TOML's own prompt_tokens (51201 on ai4090) must not silently win:
+    the scenario length goes out on the command line, and the engine's
+    reported length is verified (K is derived from it)."""
+    seen = {}
+
+    class P:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(argv, capture_output, text):
+        seen["argv"] = list(argv)
+        return P()
+
+    monkeypatch.setattr(cs.subprocess, "run", fake_run)
+    monkeypatch.setattr(cs.cb, "latest_analysis",
+                        lambda label, since: tmp_path / "a.analysis.json")
+
+    def _analysis(prompt_tokens):
+        (tmp_path / "a.analysis.json").write_text(json.dumps(
+            {"run": {"summary": {}, "result_path": None,
+                     "config": {"prompt_tokens": prompt_tokens}},
+             "attributions": []}), encoding="utf-8")
+
+    monkeypatch.setattr(cs.time, "sleep", lambda *_: None)
+    step = {"kind": "measure", "cell": "coding-hbm-len56000xc1xd700",
+            "label": "x", "n": 1, "warm": 1}
+    _analysis(56000)
+    cs.run_step(_plan_args(), step)
+    i = seen["argv"].index("--prompt-tokens")
+    assert seen["argv"][i + 1] == "56000"
+    # a different length back from the engine => the capacity maths is void
+    _analysis(51201)
+    with pytest.raises(SystemExit) as exc:
+        cs.run_step(_plan_args(), step)
+    assert exc.value.code == 6
+    assert "容量折算" in capsys.readouterr().err
+
+
 # ----------------------------------------------------------------- report ---
 def _cells():
     cells = []
