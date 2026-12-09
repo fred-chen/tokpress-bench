@@ -841,6 +841,166 @@ def test_auto_ladder_is_the_union_over_workloads():
     assert got == sorted(set(got))
 
 
+# ------------------------------------------------- crash salvage / resume --
+def _wave_file(runs, stamp, wid, cid, conc, k, n, hits, *, rep=None,
+               endpoint="http://e"):
+    """A completed wave exactly as kvpress writes it: run.config/summary plus
+    one attribution per row (index == row)."""
+    tiers = ["device"] * hits + ["miss"] * (n - hits)
+    doc = {"run": {
+        "config": {"endpoint": endpoint, "prompt_tokens": 16513,
+                   "decode_tokens": 128, "num_requests": n},
+        "summary": {"requests": n, "ok": n,
+                    "ttft_ms": {"mean": 100.0 + conc},
+                    "latency_ms": {"mean": 900.0 + conc},
+                    "tpot_ms": {"mean": 10.0},
+                    "prefill_tokens_per_s": 5000.0,
+                    "completion_tokens_per_s": float(n)},
+        "result_path": None},
+        "attributions": [{"tier": "device" if x == "device" else "miss",
+                          "device": 16384 if x == "device" else 0,
+                          "host": 0, "storage": 0} for x in tiers]}
+    suffix = "-r%d" % rep if rep else ""
+    (runs / ("kvpress-cap-%s-%s-%s-c%dk%d%s-20261209-000000.analysis.json"
+             % (stamp, wid, cid, conc, k, suffix))).write_text(
+        json.dumps(doc), encoding="utf-8")
+
+
+def _warm_file(runs, stamp, wid, cid, off, turn=1, n=8, hits=0):
+    doc = {"run": {"config": {"endpoint": "http://e"},
+                   "summary": {"requests": n, "ok": n,
+                               "ttft_ms": {"mean": 80.0},
+                               "latency_ms": {"mean": 500.0}},
+                   "result_path": None},
+           "attributions": [{"tier": "miss", "device": 0, "host": 0,
+                             "storage": 0} for _ in range(n)]}
+    (runs / ("kvpress-cap-%s-%s-%s-w%dt%d-20261209-000000"
+             ".analysis.json" % (stamp, wid, cid, off, turn))).write_text(
+        json.dumps(doc), encoding="utf-8")
+
+
+def _salv_args(flat=True, profiles=("live",)):
+    class _S:
+        pass
+    a = _S()
+    a.endpoint = "http://e"
+    a.config = None
+    a.flat = flat
+    a.safety = 0.9
+    a.capacity = None
+    a.turns = 2
+    a.concurrency = [1, 42]
+    a.profiles = list(profiles)
+    a.mode = "manual"
+    a.capacity_source = "salvage"
+    # what build_payload / load_resume read beyond the salvage essentials
+    a.repeats = 1
+    a.run_label = ""
+    a.per_request_tokens = 16513
+    a.settle = 10.0
+    a.grace = 35.0
+    a.warm_chunk = 8
+    a.warm_cap = None
+    a.request_timeout = None
+    a.caps = {"device_tokens": 262144.0, "host_tokens": 524352.0,
+              "storage_tokens": None, "cache_layers": ["device", "host"],
+              "engine": "sglang", "version": "0.5.20"}
+    wid = "len16385xd128-t2"
+    a.workloads = {wid: {"id": wid, "scenario": None, "prompt": 16385,
+                         "decode": 128, "turns": 2}}
+    return a
+
+
+def test_salvage_rebuilds_cells_from_wave_files(tmp_path, monkeypatch):
+    """An engine crash kills the run, not the evidence: every completed wave
+    wrote its own analysis file.  Salvage reads those (offline) and rebuilds
+    exactly the rows a bundle would have carried -- including warm evidence
+    below K and the endpoint the waves really ran against."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    stamp = "20261209-000000"
+    wid = "len16385xd128-t2"
+    _wave_file(tmp_path, stamp, wid, "ch0", 1, 1, 1, 1)
+    _wave_file(tmp_path, stamp, wid, "ch1", 42, 42, 42, 15)
+    _warm_file(tmp_path, stamp, wid, "ch1", 0)
+    _warm_file(tmp_path, stamp, wid, "ch1", 32)
+    doc = cs.salvage_from_analysis(_salv_args(), stamp)
+    assert doc and doc["salvaged"] is True
+    rows = {r["cell"]: r for r in doc["cells"].values()}
+    r42 = rows["live-len16385xc42xd128t2"]
+    assert r42["hits"] == 15 and r42["conc"] == 42
+    assert r42["measure"]["endpoint"] == "http://e"
+    assert sorted(w["offset"] for w in r42["warm_runs"]) == [0, 32]
+    assert doc["endpoint"] == "http://e"          # real identity check
+    # a stamp with no wave files is NOT a salvage
+    assert cs.salvage_from_analysis(_salv_args(), "20200101-000000") is None
+
+
+def test_resume_falls_back_to_salvage_without_a_bundle(tmp_path, monkeypatch,
+                                                       capsys):
+    """--resume <stamp> on a crashed run: no e2e-capacity-*.json exists, but
+    the waves do -- resume proceeds with salvaged rows and keeps the crashed
+    run's stamp as the merged report's identity."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    stamp = "20261209-000000"
+    _wave_file(tmp_path, stamp, "len16385xd128-t2", "ch0", 1, 1, 1, 1)
+    a = _salv_args()
+    a.resume = stamp
+    cs.load_resume(a)
+    assert len(a.resume_rows) == 1
+    assert a.resume_stamp == stamp
+    assert a.out_stem == "e2e-capacity-%s" % stamp
+    assert {(r.get("workload"), r["profile"], r["conc"])
+            for r in a.resume_rows} == {("len16385xd128-t2", "live", 1)}
+    # a different endpoint IS refused: salvaging across engines would stitch
+    # two machines into one ladder
+    _wave_file(tmp_path, "20261209-111111", "len16385xd128-t2",
+               "ch0", 1, 1, 1, 1, endpoint="http://other")
+    b = _salv_args()
+    b.resume = "20261209-111111"
+    with pytest.raises(SystemExit):
+        cs.load_resume(b)
+    err = capsys.readouterr().err
+    assert "端点" in err and "口径已变" in err
+
+
+def test_resume_accepts_multi_round_prompt_lengths(tmp_path, monkeypatch):
+    """The recorded prompt is the RECORDED round (M+(K-1)N); comparing it
+    against the base M made every t2 resume look like a changed experiment."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    rows = {"c": {"cell": "c", "profile": "live", "workload":
+                  "len16385xd128-t2", "conc": 1, "rep_kinds": ["wave"],
+                  "measure": {"requests": 1, "prompt_tokens": 16513,
+                              "ttft_mean_ms": 1.0}}}
+    doc = {"schema": cs.SCHEMA, "stamp": "S", "endpoint": "http://e",
+           "flat": True, "safety": 0.9, "version": "0.5.20",
+           "capacities": {"device_tokens": 262144.0, "host_tokens": 524352.0,
+                          "storage_tokens": None},
+           "cells": rows}
+    path = tmp_path / "e2e-capacity-S.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    a = _salv_args()
+    a.resume = str(path)
+    cs.load_resume(a)                      # would _die on the old check
+    assert a.resume_stamp == "S"
+
+
+def test_checkpoint_run_writes_partial_json_per_chain(tmp_path, monkeypatch):
+    """Crash insurance: after a completed chain the JSON exists with
+    partial=true; a chain that measured nothing writes no file."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    a = _salv_args()
+    rows = [{"cell": "live-len16385xc1xd128t2", "profile": "live",
+             "conc": 1, "workload": "len16385xd128-t2", "warm_target": 1,
+             "warm_runs": [], "rep_kinds": ["wave"], "hits": 1,
+             "measure": {"requests": 1, "endpoint": "http://e",
+                         "prompt_tokens": 16513}}]
+    out = cs.checkpoint_run(a, "20261209-000001", rows)
+    assert out.is_file()
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["partial"] is True and len(payload["cells"]) == 1
+    assert not cs.checkpoint_run(a, "20261209-000002", []).exists()
+
+
 def test_dry_run_previews_ladder_and_bands_and_sends_nothing(tmp_path,
                                                              monkeypatch,
                                                              capsys):

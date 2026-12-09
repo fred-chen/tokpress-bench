@@ -1186,6 +1186,9 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
     return {
         "analysis_path": str(path),
         "result_path": result_path,
+        # which engine this wave actually ran against: a salvage needs it to
+        # prove the files belong to this run's endpoint
+        "endpoint": cfg.get("endpoint"),
         "prompt_tokens": cfg.get("prompt_tokens"),
         "requests": len(tiers) or summary.get("requests"),
         "ok": summary.get("ok"),
@@ -2733,9 +2736,12 @@ def write_index(stamp: str) -> Path:
     return centre
 
 
-def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
-    charts = write_charts(args, stamp, cells)
-    md = render_markdown(args, stamp, cells, charts)
+def build_payload(args, stamp: str, cells: List[Dict[str, Any]],
+                  charts: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """The run JSON -- the single source of truth every renderer, --resume
+    and --compare reads.  Factored out of write_bundle so the executor can
+    checkpoint it after every chain: an engine crash then loses at most the
+    wave it died inside, never the whole run."""
     payload = {
         "schema": SCHEMA,
         "version": "1.0",
@@ -2783,15 +2789,53 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "unmatchable": dict(getattr(args, "unmatchable", None) or {}),
         "resumed_runs": list(getattr(args, "resume_from", None) or []),
         "kept_cells": int(getattr(args, "kept_cells", 0) or 0),
-        "charts": list(charts),
+        "charts": list(charts or {}),
         "cells": {c["cell"]: c for c in cells},
     }
+    return payload
+
+
+def run_json_path(args, stamp: str) -> Path:
     stem = run_stem(stamp, getattr(args, "run_label", None),
                     getattr(args, "out_stem", None))
-    out_json = RUNS / (stem + ".json")
+    return RUNS / (stem + ".json")
+
+
+def checkpoint_run(args, stamp: str,
+                   cells: List[Dict[str, Any]]) -> Path:
+    """Crash insurance, called after every completed chain: rewrite ONLY the
+    JSON (no md/html/index -- a partial report must never look final).  It
+    carries `partial: true`; the final write_bundle clears it.  A chain that
+    produced no measurement writes nothing: a failed run stays a run with no
+    output, exactly like before."""
+    fresh = {c["cell"] for c in cells}
+    carried = []
+    for row in (getattr(args, "resume_rows", None) or []):
+        if row.get("cell") in fresh:
+            continue
+        row = dict(row)
+        row.setdefault("origin", getattr(args, "resume_stamp", ""))
+        carried.append(row)
+    rows = carried + list(cells)
+    if not rows:
+        return run_json_path(args, stamp)
+    payload = build_payload(args, stamp, rows)
+    payload["partial"] = True
+    out = run_json_path(args, stamp)
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2)
+                   + "\n", encoding="utf-8")
+    return out
+
+
+def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
+    charts = write_charts(args, stamp, cells)
+    md = render_markdown(args, stamp, cells, charts)
+    payload = build_payload(args, stamp, cells, charts)
+    payload.pop("partial", None)
+    out_json = run_json_path(args, stamp)
     out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2)
                         + "\n", encoding="utf-8")
-    out_md = RUNS / (stem + ".md")
+    out_md = out_json.with_suffix(".md")
     out_md.write_text(md, encoding="utf-8")
     emit_html(stamp, md, out_md, out_json)
     index = write_index(stamp)
@@ -2910,6 +2954,135 @@ def _payload_turns(path: str) -> int:
     return max(rounds) if rounds else 1
 
 
+_WAVE_RE = re.compile(
+    r"^kvpress-cap-(\d{8}-\d{6})-(.+)-(ch\d+)-c(\d+)k(-?\d+)"
+    r"(?:-r(\d+))?-(\d{8}-\d{6})\.analysis\.json$")
+_WARM_RE = re.compile(
+    r"^kvpress-cap-(\d{8}-\d{6})-(.+)-(ch\d+)-w(\d+)(?:t(\d+))?"
+    r"-\d{8}-\d{6}\.analysis\.json$")
+
+
+def salvage_from_analysis(args, stamp: str) -> Optional[Dict[str, Any]]:
+    """Rebuild the cells of a run that died before it wrote its JSON.
+
+    The evidence never lived in that JSON: every completed wave -- and every
+    warm round -- wrote its own `kvpress-cap-*.analysis.json` the moment it
+    finished.  The label re-states the plan coordinates (workload, chain,
+    conc, K), and parse_measurement + summarise_cell turn the files back into
+    exactly the cell rows a bundle would have carried.  Which deployments a
+    wave belongs to is re-derived from the SAME resolve_warm the planner used
+    (a wave is shared by precisely the profiles whose K it equals), so a
+    salvaged run skips exactly the cells -- and only the cells -- that really
+    completed.  Returns None when the stamp owns no wave files at all."""
+    waves: Dict[Tuple[str, str, int, int], List[Tuple[int, Path]]] = {}
+    warms: Dict[Tuple[str, str], List[Tuple[int, int, Path]]] = {}
+    endpoints: set = set()
+    for f in sorted(RUNS.glob("kvpress-cap-%s-*.analysis.json" % stamp)):
+        m = _WAVE_RE.match(f.name)
+        if m:
+            _st, wid, cid, conc, k, rep, _ts = m.groups()
+            waves.setdefault((wid, cid, int(conc), int(k)),
+                             []).append((int(rep or 0), f))
+            continue
+        m = _WARM_RE.match(f.name)
+        if m:
+            _st, wid, cid, off, turn, = m.groups()
+            warms.setdefault((wid, cid),
+                             []).append((int(off), int(turn or 1), f))
+    if not waves:
+        return None
+    cells: Dict[str, Any] = {}
+    skipped: List[str] = []
+    log("[capacity] salvage：在 runs/ 找到 stamp %s 的 %d 个波文件 / %d 个"
+        "预热文件" % (stamp, sum(len(v) for v in waves.values()),
+                    sum(len(v) for v in warms.values())))
+    for (wid, cid, conc, k), rep_files in sorted(waves.items()):
+        wl = (args.workloads or {}).get(wid)
+        if not wl:
+            skipped.append("%s/c%d（负载不在本次网格里）" % (wid, conc))
+            continue
+        if getattr(args, "flat", False):
+            profiles = ["live"]
+        else:
+            pr = row_footprint(wl)
+            prof_pool = getattr(args, "plan_profiles", None) or args.profiles
+            profiles = [pf for pf in prof_pool
+                        if resolve_warm(args, pf, conc, pr) == k]
+            if not profiles:            # e.g. a nocache wave (k is always 0)
+                profiles = [pf for pf in prof_pool
+                            if pf == "nocache" and k == 0]
+        if not profiles:
+            if getattr(args, "flat", False):
+                # flat direct-run: K is the concurrency itself (or 0 single
+                # shot) and there is exactly one deployment; trust the wave
+                profiles = ["live"]
+            else:
+                skipped.append("%s/%s/c%d（没有任何档位的 K=%d；若崩溃那次是"
+                               "直跑，请加 --flat）" % (wid, cid, conc, k))
+                continue
+        measures = [parse_measurement(f, k) for _r, f in
+                    sorted(rep_files, key=lambda x: x[0])]
+        measures = [m for m in measures if m.get("requests")]
+        if not measures:
+            skipped.append("%s/%s/c%d（分析文件不可读）" % (wid, cid, conc))
+            continue
+        endpoints.update(str((m.get("endpoint") or ""))
+                         for m in measures if m.get("endpoint"))
+        warm_runs = []
+        for off, turn, wf in sorted(warms.get((wid, cid), [])):
+            if off >= max(k, 0):
+                continue                 # this cell only reads rows < K
+            try:
+                wm = parse_measurement(wf, 0 if turn == 1 else k)
+            except Exception:            # noqa: BLE001
+                continue
+            warm_runs.append({"n": wm.get("requests"), "offset": off,
+                              "ttft_mean_ms": wm.get("ttft_mean_ms"),
+                              "requests": wm.get("requests"),
+                              "tier_counts": wm.get("tier_counts"),
+                              "false_hits": wm.get("false_hits"),
+                              "analysis_path": wm.get("analysis_path")})
+        merged = _merge_repeats(measures)
+        for pf in profiles:
+            cell = cell_name(wl, pf, conc)
+            row = summarise_cell(cell, pf, wl.get("scenario"), conc, k,
+                                 warm_runs, merged, workload=wid,
+                                 chain=cid, shared_by=len(profiles),
+                                 inherited=False)
+            row["rep_kinds"] = ["salvaged"] * len(measures)
+            cells[cell] = row
+    for why in skipped:
+        log("[capacity] salvage 跳过：%s" % why)
+    if not cells:
+        return None
+    ep = sorted(endpoints)
+    doc = {
+        "schema": SCHEMA, "version": "1.0", "stamp": stamp,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "config": str(args.config) if args.config else None,
+        # real identity check: the endpoint the waves actually ran against
+        "endpoint": ep[0] if len(ep) == 1 else (args.endpoint or ""),
+        "engine": args.caps.get("engine"),
+        "mode": args.mode,
+        "workloads": {w: dict(v) for w, v in (args.workloads or {}).items()},
+        "concurrency": list(args.concurrency or []),
+        "profiles": list(args.profiles or []),
+        "capacities": {t: args.caps.get(t) for t in
+                       ("device_tokens", "host_tokens", "storage_tokens")},
+        "capacity_source": args.capacity_source,
+        "safety": args.safety, "flat": bool(getattr(args, "flat", False)),
+        "capacity_override": args.capacity or None,
+        "turns": int(getattr(args, "turns", None) or 1),
+        "label": "", "salvaged": True,
+        "cells": cells,
+    }
+    log("[capacity] salvage：从崩溃运行 %s 的 %d 个完成波 + %d 个预热文件"
+        "重建了 %d 格（endpoint %s）；本次将跳过这些格，其余重测"
+        % (stamp, len(waves), sum(len(v) for v in warms.values()),
+           len(cells), doc["endpoint"]))
+    return doc
+
+
 def load_resume(args) -> None:
     """`--resume <run>`: continue an existing run instead of repeating it.
 
@@ -2924,16 +3097,33 @@ def load_resume(args) -> None:
     derivations, two endpoints or flat with tiered into one ladder would
     produce a curve that no single engine configuration ever produced.
     """
+    salvaged = False
     path = Path(str(args.resume))
     if not path.is_file() and "/" not in str(args.resume):
         path = RUNS / ("e2e-capacity-%s.json" % args.resume)
     if not path.is_file():
-        _die("--resume 找不到运行文件：%s（给 JSON 路径或 stamp）"
-             % args.resume)
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:                          # noqa: BLE001
-        _die("--resume 读不了 %s：%s" % (path, exc))
+        # no bundle JSON -- typical after a crash (or Ctrl-C) mid-run: the
+        # per-chain checkpoint covers NEW crashes, but a run killed before
+        # this feature, or between checkpoint and first chain, leaves only
+        # the wave files.  Rebuild the run from them instead of refusing.
+        m = re.search(r"\d{8}-\d{6}", str(args.resume))
+        doc = salvage_from_analysis(args, m.group(0)) if m else None
+        if doc is None:
+            if m and list(RUNS.glob("kvpress-cap-%s-*.analysis.json"
+                                    % m.group(0))):
+                _die("salvage 没能认下 stamp %s 的任何波文件：上方给出了每格"
+                     "的跳过理由。最常见的是负载口径不一致（--scenario/"
+                     "--turns/--dataset 必须与崩溃那次相同）"
+                     % m.group(0))
+            _die("--resume 找不到运行文件：%s（给 JSON 路径或 stamp，或"
+                 "崩溃运行的 stamp -- 有 kvpress-cap-<stamp>-* 分析文件即可"
+                 "salvage）" % args.resume)
+        salvaged = True
+    else:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:                      # noqa: BLE001
+            _die("--resume 读不了 %s：%s" % (path, exc))
     if not str(doc.get("schema", "")).startswith("kvpress.e2e.capacity-sweep/"):
         _die("%s 不是 capacity-sweep 的运行 JSON" % path.name)
     if doc.get("kind") == "compare":
@@ -2974,18 +3164,26 @@ def load_resume(args) -> None:
         if not wl:
             continue
         m = row.get("measure") or {}
+        # the recorded number is the RECORDED round's prompt (M+(K-1)N), not
+        # the workload's base M: comparing it against wl["prompt"] made every
+        # multi-round resume look like a changed experiment
         old_pr = int(m.get("prompt_tokens") or 0)
-        if old_pr and wl["prompt"] and old_pr != wl["prompt"]:
+        want_pr = measured_prompt(wl) if old_pr else 0
+        if old_pr and want_pr and old_pr != want_pr:
             bad.append("负载 %s 的前缀长度 %d → %d"
-                       % (wid, old_pr, wl["prompt"]))
+                       % (wid, old_pr, want_pr))
+    if salvaged:
+        log("NOTE: salvage 沿用格的容量按本次 detect 记录（崩溃运行没有 bundle "
+            "可对照）；端点与前缀口径已按分析文件逐项核对")
     if bad:
         _die("无法补跑 %s：口径已变（%s）。把两套阈值/两台引擎并到一条阶梯上会"
              "得到任何一次引擎配置都没真正跑出来的曲线；请开一次新的运行，再用 "
              "--compare 做跨运行对比" % (path.name, "；".join(bad)))
 
-    if str(doc.get("version") or "") != str(args.caps.get("version") or ""):
+    old_ev = (doc.get("capacities") or {}).get("version")
+    if old_ev and str(old_ev) != str(args.caps.get("version") or ""):
         log("NOTE: 沿用格的引擎版本是 %s，本次是 %s（容量口径一致，K 不受影响）"
-            % (doc.get("version"), args.caps.get("version")))
+            % (old_ev, args.caps.get("version")))
     reps = max(1, int(args.repeats))
     thin = [r for r in old_rows if len(r.get("rep_kinds") or []) < reps]
     if thin and reps > 1:
@@ -2994,12 +3192,19 @@ def load_resume(args) -> None:
 
     # merging into an existing run must not spawn a second file next to it:
     # the file being resumed is the run's identity (--compare points at it)
-    args.out_stem = path.stem
     _slug = run_slug(getattr(args, "run_label", None))
-    if _slug and not path.stem.endswith("-" + _slug):
-        log("NOTE: 本次 --run-label=%s 与文件名后缀不一致 —— 合并后的报告仍写回 "
-            "%s（运行身份不变），新名字只进报表标题与 JSON 的 label 字段"
-            % (args.run_label, path.name))
+    if salvaged:
+        # the crashed run never wrote a bundle, so there is nothing to keep
+        # the old name for: the stamp (what the wave files carry) + this
+        # run's label is the identity a fresh run would have produced
+        args.out_stem = "e2e-capacity-%s%s" % (
+            doc.get("stamp"), ("-" + _slug) if _slug else "")
+    else:
+        args.out_stem = path.stem
+        if _slug and not path.stem.endswith("-" + _slug):
+            log("NOTE: 本次 --run-label=%s 与文件名后缀不一致 —— 合并后的报告仍"
+                "写回 %s（运行身份不变），新名字只进报表标题与 JSON 的 label 字段"
+                % (args.run_label, path.name))
     args.resume_stamp = str(doc.get("stamp") or path.stem.replace(
         "e2e-capacity-", ""))
     args.resume_rows = old_rows
@@ -3978,6 +4183,26 @@ def main(argv: Optional[List[str]] = None) -> int:
             b["rep_kinds"].append(kind)
         return meas
 
+    def _ordered_rows() -> List[Dict[str, Any]]:
+        """summarise every cell with at least one completed wave, in plan
+        order -- shared by the per-chain checkpoint and the final bundle."""
+        rows: List[Dict[str, Any]] = []
+        for cell in cell_order:
+            bucket = per_cell[cell]
+            if not bucket["measures"]:
+                continue
+            merged = _merge_repeats(bucket["measures"])
+            row = summarise_cell(cell, bucket["profile"],
+                                 bucket["scenario"], bucket["conc"],
+                                 bucket["warm"], bucket["warm_runs"],
+                                 merged, workload=bucket["workload"],
+                                 chain=bucket.get("chain"),
+                                 shared_by=bucket.get("shared_by", 1),
+                                 inherited=bucket.get("inherited"))
+            row["rep_kinds"] = list(bucket.get("rep_kinds") or [])
+            rows.append(row)
+        return rows
+
     for ch in chains:
         chain_cells = [c for w in ch["waves"] for c in w["cells"]]
         warm_log: List[Dict[str, Any]] = []
@@ -4061,6 +4286,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                         continue
                     break
 
+        # crash insurance: the JSON that --resume (or a salvage) reads grows
+        # chain by chain, so an engine crash loses at most the wave it died
+        # inside.  JSON only -- a half-finished report must never exist.
+        ck = checkpoint_run(args, stamp, _ordered_rows())
+        if not state.get("ck_logged"):
+            state["ck_logged"] = True
+            log("[capacity] 崩溃保险：运行 JSON 按链增量落盘于 %s，"
+                "中断后 --resume %s 可续跑" % (ck.name, stamp))
+
     args.l3_clears = int(state.get("l3_clears", 0))
     args.l3_clear_failures = int(state.get("l3_clear_failures", 0))
     args.cost = plan_cost(args, cells, chains)
@@ -4071,21 +4305,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                    "inherited": bool(w["inherited"])}
                                   for w in ch["waves"]]}
                        for ch in chains]
-    ordered = []
-    for cell in cell_order:
-        bucket = per_cell[cell]
-        if not bucket["measures"]:
-            continue
-        merged = _merge_repeats(bucket["measures"])
-        row = summarise_cell(cell, bucket["profile"],
-                             bucket["scenario"], bucket["conc"],
-                             bucket["warm"], bucket["warm_runs"],
-                             merged, workload=bucket["workload"],
-                             chain=bucket.get("chain"),
-                             shared_by=bucket.get("shared_by", 1),
-                             inherited=bucket.get("inherited"))
-        row["rep_kinds"] = list(bucket.get("rep_kinds") or [])
-        ordered.append(row)
+    ordered = _ordered_rows()
     carried: List[Dict[str, Any]] = []
     if getattr(args, "resume_rows", None):
         # rows from the earlier run, tagged so §9 can say where each number
