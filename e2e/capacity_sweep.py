@@ -4297,14 +4297,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_dry_plan(args, cells, steps, chains)
         return 0
 
-    naive_purges = len(cells)
-    naive_rows = sum(c["warm_target"] or 0 for c in cells)
-    log("plan: %d cells · %d 链 · 冷重置 %d 次 · 预热 %d 行 · 波 %d 次"
-        "（对比逐格冷重置：%d 次重置 / %d 预热行）"
-        % (len(cells), len(chains), len(chains),
-           sum(ch["warm_rows"] for ch in chains),
-           sum(len(ch["waves"]) for ch in chains),
-           naive_purges, naive_rows))
+    # ONE line of bookkeeping, same numbers as the dry-plan footer: what
+    # actually runs (purges, genuinely-cold frontier rows, rows that come
+    # back as restores), and -- in parentheses -- the counterfactual of
+    # resetting per cell.  Wording matters: readers kept taking the
+    # counterfactual for the plan.
+    cost = plan_cost(args, cells, chains)
+    log("plan: %d cells · %d 链 · 实际冷重置 %d 次 · 冷 prefill %d 行"
+        "（另 %d 行是热恢复）· 测量波 %d 次 —— 若逐格冷重置才需要 %d 次重置 /"
+        " %d 行全冷"
+        % (len(cells), len(chains), cost["purges"], cost["cold_rows"],
+           cost["hit_rows"], cost["waves"], cost["naive_purges"],
+           cost["naive_cold_rows"]))
     # steps = every planned action (cold reset + warm chunks + waves);
     # rounds = the subset that actually sends requests.  Measured waves are
     # counted separately -- conflating them made the line read "rounds 21/21"
