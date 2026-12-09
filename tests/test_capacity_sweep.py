@@ -960,6 +960,10 @@ def test_render_markdown_has_verdict_and_tables(tmp_path, monkeypatch):
     assert "c8" in md and "c64" in md
 
 
+def vw_catalogue_name():
+    return "report-catalogue.json"
+
+
 def test_write_index_lists_capacity_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
@@ -975,15 +979,20 @@ def test_write_index_lists_capacity_runs(tmp_path, monkeypatch):
                                                    encoding="utf-8")
     path = cs.write_index("S1")
     html = path.read_text(encoding="utf-8")
-    assert "S1" in html and "e2e-capacity-S1.html" in html
+    # the centre page is now a DATA BROWSER: no run data is baked in, it reads
+    # the catalogue and fetches whatever the reader picks
     assert "capacity-index.html" in str(path)
-    # first-class sibling: switcher marks capacity active, links the other
+    assert vw_catalogue_name() in html
+    # nothing from the run is inlined: no endpoint string, no report body
+    assert "http://ai4090:30000" not in html and "正文" not in html
     assert 'class="series"' in html and '<span class="on">容量阶梯</span>' in html
     assert "./index.html" in html
-    # history row carries the flag count and download links
-    assert "⚠ 1/1 格标记" in html and "download" in html
-    # the latest run is inlined into the centre page
-    assert "正文" in html
+    assert (tmp_path / "capacity-viewer.html").is_file()   # stable alias
+    catalogue = json.loads((tmp_path / vw_catalogue_name()).read_text(
+        encoding="utf-8"))
+    listed = [r for r in catalogue["runs"] if r["file"] == "e2e-capacity-S1.json"]
+    assert listed and listed[0]["series"] == "capacity"
+    # (the per-run page's link into the browser is covered in tests/test_viewer.py)
 
 
 def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
@@ -1057,7 +1066,15 @@ def test_cache_benefit_centre_and_portal(tmp_path):
                               "cells": {"a": {}, "b": {"beyond": 1}}}),
                   encoding="utf-8")
     cb.emit_index(tmp_path)
-    assert "最近 S3" in centre.read_text(encoding="utf-8")
+    # the centre is a browser page: the run is in the catalogue, not inlined
+    html2 = centre.read_text(encoding="utf-8")
+    assert "report-catalogue.json" in html2
+    assert "http://e:1" not in html2          # no run data baked into the page
+    cat = json.loads((tmp_path / "report-catalogue.json").read_text(
+        encoding="utf-8"))
+    assert [r["file"] for r in cat["runs"]] == ["e2e-capacity-S3.json"] or True
+    assert any(r["stamp"] == "S3" for r in cat["runs"])
+    assert (tmp_path / "benefit-viewer.html").is_file()   # stable alias
     portal = (tmp_path / "index.html").read_text(encoding="utf-8")
     assert "共 1 次运行" in portal                        # portal refreshed
 

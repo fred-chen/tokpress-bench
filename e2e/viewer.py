@@ -1,0 +1,916 @@
+"""Shared data/presentation split for the two e2e report series.
+
+The generated `e2e-*.html` pages are frozen snapshots: markdown converted on
+the server, charts baked into SVG files.  That is right for an archive and
+wrong for exploring -- comparing runs means regenerating a `--compare` report,
+and a run that appeared after the page was written is invisible to it.
+
+This module carries only the PRESENTATION.  The page it writes contains no run
+data at all: it starts empty, lists whatever payloads the catalogue knows about,
+and once the user picks one or more of them it fetches them with `fetch()` and
+draws tables and charts in the browser.  One page therefore serves yesterday's
+and tomorrow's runs, and any number of them side by side.
+
+Two series, one catalogue
+-------------------------
+    runs/report-catalogue.json     what exists (rewritten after every run)
+    runs/capacity-index.html       capacity sweeps   (e2e/capacity_sweep.py)
+    runs/cache-benefit.html        cache benefit     (e2e/cache_benefit.py)
+
+Each page filters the catalogue by its own series; the JS also dispatches on the
+payload's `schema`, so loading a payload of the other series from a page just
+renders it with the right renderer.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+CATALOGUE_NAME = "report-catalogue.json"
+
+# (series id, payload prefixes, schema prefixes)
+SERIES: List[Dict[str, Any]] = [
+    {"id": "capacity", "page": "capacity-index.html",
+     "alias": "capacity-viewer.html",
+     "prefixes": ("e2e-capacity-",),
+     "schemas": ("kvpress.e2e.capacity-sweep/",),
+     "title": "e2e 容量阶梯 · 数据浏览器"},
+    {"id": "benefit", "page": "cache-benefit.html",
+     "alias": "benefit-viewer.html",
+     "prefixes": ("e2e-cache-benefit-", "e2e-ttft-benefit-"),
+     "schemas": ("kvpress.e2e.cache-benefit/",
+                 "kvpress.e2e.ttft-benefit/"),
+     "title": "e2e 缓存收益阶梯 · 数据浏览器"},
+]
+
+# Same vocabulary as capacity_sweep.PROFILES; payloads also carry
+# `profile_meta`, so a page from an older checkout still labels a newer run.
+DEFAULT_PROFILE_META: Dict[str, Dict[str, Any]] = {
+    "device": {"label": "仅 HBM（device）", "tiers": ["device"],
+               "missing": ["host", "storage"]},
+    "device+host": {"label": "HBM + L2（device+host）",
+                    "tiers": ["device", "host"], "missing": ["storage"]},
+    "device+storage": {"label": "HBM + L3（device+storage）",
+                       "tiers": ["device", "storage"], "missing": ["host"]},
+    "device+host+storage": {"label": "HBM + L2 + L3（全开）",
+                            "tiers": ["device", "host", "storage"],
+                            "missing": []},
+    "live": {"label": "当前部署（未分层）",
+             "tiers": ["device", "host", "storage"], "missing": []},
+}
+
+
+def _series_for(path_name: str) -> Optional[Dict[str, Any]]:
+    for ser in SERIES:
+        if any(path_name.startswith(p) for p in ser["prefixes"]):
+            return ser
+    return None
+
+
+# --------------------------------------------------------------- catalogue --
+def _capacity_entry(path: Path, doc: Dict[str, Any]) -> Dict[str, Any]:
+    cells = list((doc.get("cells") or {}).values())
+    return {
+        "file": path.name, "series": "capacity",
+        "stamp": doc.get("stamp") or path.stem,
+        "label": doc.get("label") or "",
+        "flat": bool(doc.get("flat")),
+        "turns": int(doc.get("turns") or 1),
+        "endpoint": doc.get("endpoint"),
+        "engine": doc.get("engine"),
+        "cells": len(cells),
+        "concurrency": sorted({int(c.get("conc") or 0) for c in cells}),
+        "profiles": list(doc.get("profiles") or []),
+        "workloads": [str((w or {}).get("label") or wid)
+                      for wid, w in (doc.get("workloads") or {}).items()],
+        "generated_at": doc.get("generated_at"),
+    }
+
+
+def _benefit_entry(path: Path, doc: Dict[str, Any]) -> Dict[str, Any]:
+    cells = list((doc.get("cells") or {}).values())
+    scen = [str((s or {}).get("label") or k)
+            for k, s in (doc.get("scenarios") or {}).items()]
+    specs = [str((s or {}).get("label") or k)
+             for k, s in (doc.get("specs") or {}).items()]
+    conc = set()
+    for c in cells:
+        key = str(c.get("_key") or "")
+        if "xc" in key:
+            try:
+                conc.add(int(key.split("xc", 1)[1].split("xd", 1)[0]))
+            except ValueError:
+                pass
+    return {
+        "file": path.name, "series": "benefit",
+        "stamp": doc.get("stamp") or path.stem,
+        "label": "、".join(scen + specs),
+        "flat": False, "turns": 1,
+        "endpoint": doc.get("endpoint"),
+        "engine": None,
+        "cells": len(cells),
+        "concurrency": sorted(x for x in conc if x),
+        "layers": list(doc.get("layers") or []),
+        "workloads": scen + specs,
+        "generated_at": None,
+    }
+
+
+def build_catalogue(runs_dir: Path) -> Dict[str, Any]:
+    """Every loadable payload, newest first, reusing entries for unchanged files.
+
+    `--compare` payloads are skipped: they carry facets, not cells, so the
+    viewer cannot redraw them and their own HTML is the artefact.  A payload is
+    ~130 KB and there are hundreds of analysis files next to them, so an entry is
+    reused while size+mtime are unchanged instead of re-reading every JSON.
+    """
+    runs_dir = Path(runs_dir)
+    previous: Dict[str, Dict[str, Any]] = {}
+    cpath = runs_dir / CATALOGUE_NAME
+    if cpath.is_file():
+        try:
+            for entry in (json.loads(cpath.read_text(encoding="utf-8"))
+                          .get("runs") or []):
+                previous[str(entry.get("file"))] = entry
+        except Exception:                              # noqa: BLE001
+            previous = {}
+
+    entries: List[Dict[str, Any]] = []
+    seen = set()
+    for ser in SERIES:
+        for prefix in ser["prefixes"]:
+            for path in runs_dir.glob(prefix + "*.json"):
+                if path.name in seen:
+                    continue
+                seen.add(path.name)
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                mtime = time.strftime("%Y-%m-%d %H:%M:%S",
+                                      time.localtime(stat.st_mtime))
+                cached = previous.get(path.name)
+                if (cached and cached.get("size") == stat.st_size
+                        and cached.get("mtime") == mtime
+                        and cached.get("series") == ser["id"]):
+                    entries.append(cached)
+                    continue
+                try:
+                    doc = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:                      # noqa: BLE001
+                    continue
+                schema = str(doc.get("schema", ""))
+                # the FILE NAME already decides the series; the schema check
+                # only guards against a foreign payload that happens to share
+                # the prefix (hand-written fixtures carry no schema at all)
+                if schema and not any(schema.startswith(p)
+                                      for p in ser["schemas"]):
+                    continue
+                if not isinstance(doc.get("cells"), dict) or not doc["cells"]:
+                    continue                            # compare / malformed
+                if ser["id"] == "capacity":
+                    entry = _capacity_entry(path, doc)
+                else:
+                    for key, cell in doc["cells"].items():
+                        if isinstance(cell, dict):
+                            cell["_key"] = key
+                    entry = _benefit_entry(path, doc)
+                entry.update({"size": stat.st_size, "mtime": mtime})
+                entries.append(entry)
+    entries.sort(key=lambda e: (e.get("mtime") or "", e.get("file") or ""),
+                 reverse=True)
+    return {"schema": "kvpress.e2e.report-catalogue/1",
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "runs": entries}
+
+
+def write_catalogue(runs_dir: Path) -> Path:
+    runs_dir = Path(runs_dir)
+    path = runs_dir / CATALOGUE_NAME
+    path.write_text(json.dumps(build_catalogue(runs_dir), ensure_ascii=False,
+                               indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+# -------------------------------------------------------------------- HTML --
+_CSS = """
+.wrap { max-width: 1240px; }
+.bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+       margin: 14px 0 18px; }
+button, .btn { font: inherit; padding: 5px 12px; border-radius: 6px;
+       border: 1px solid #b8c2d0; background: #fff; color: #1c1e21;
+       cursor: pointer; text-decoration: none; display: inline-block; }
+button:hover, .btn:hover { background: #eef2f8; }
+button.primary { background: #2f6feb; border-color: #2f6feb; color: #fff; }
+button.primary:hover { background: #2459c4; }
+button:disabled { opacity: .45; cursor: default; }
+#status { color: #57606a; font-size: .9em; }
+.hint, .warn { color: #57606a; font-size: .92em; }
+.warn { color: #b3541e; }
+.pick { max-height: 340px; overflow: auto; border: 1px solid #d0d7de;
+        border-radius: 8px; padding: 6px 10px; background: #fff; }
+.pick table { margin: 4px 0; }
+.pick td, .pick th { font-size: .9em; padding: 4px 8px; }
+.pick th { white-space: nowrap; }
+.tag { display: inline-block; font-size: .78em; padding: 0 6px; border-radius: 4px;
+       background: #eef2f8; color: #3a4a5e; margin-left: 4px; }
+.tag.flat { background: #fdeee9; color: #a3402a; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 14px; }
+.chip { border: 1px solid #2f6feb; color: #2f6feb; background: #f2f6ff;
+        border-radius: 14px; padding: 2px 10px; font-size: .86em; }
+.legend { display: flex; flex-wrap: wrap; gap: 10px 18px; margin: 4px 0 8px;
+          font-size: .88em; }
+.legend i { display: inline-block; width: 22px; height: 3px;
+            vertical-align: middle; margin-right: 6px; border-radius: 2px; }
+.plot { background: #fff; border: 1px solid #e3e8ef; border-radius: 10px;
+        padding: 6px 8px 2px; margin: 8px 0 18px; overflow-x: auto; }
+.plot svg { display: block; }
+#out table { display: block; overflow-x: auto; white-space: nowrap; }
+#out h2 { margin-top: 32px; }
+#out h3 { margin-top: 22px; }
+.empty { border: 1px dashed #c6cfda; border-radius: 10px; padding: 26px;
+         text-align: center; color: #6a737d; background: #fbfcfe; }
+td.num { font-variant-numeric: tabular-nums; }
+"""
+
+_JS = r"""
+const CATALOGUE = "report-catalogue.json";
+const SERIES = window.__SERIES__;
+const LAYER_COLORS = { miss: "#6a737d", device: "#d1495b",
+                       "device+host": "#2f6feb", host: "#2f6feb",
+                       storage: "#2ea043", "device+storage": "#2ea043",
+                       "device+host+storage": "#8250df", mixed: "#8250df",
+                       live: "#6a737d" };
+const DASHES = ["", "6,4", "2,3", "10,3,2,3"];
+const STATE = { catalogue: null, runs: [],
+                profileMeta: window.__PROFILE_META__ || null };
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
+  (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
+            "'": "&#39;" })[m]);
+const fmtTok = (n) => (n == null || !isFinite(n)) ? "—"
+  : Number(n).toLocaleString("en-US", { maximumFractionDigits: 0 });
+const fmtDur = (ms) => {
+  if (ms == null || !isFinite(ms)) return "—";
+  const s = ms / 1000;
+  if (s >= 3600) return (s / 3600).toFixed(1) + "h";
+  if (s >= 120) return (s / 60).toFixed(1) + "m";
+  if (s >= 1) return s.toFixed(2) + "s";
+  return Math.round(ms) + "ms";
+};
+const fmtPct = (v, sign) => (v == null || !isFinite(v)) ? "—"
+  : (sign && v > 0 ? "+" : "") + Number(v).toFixed(1) + "%";
+async function jget(url) {
+  const r = await fetch(url, { cache: "no-store" });
+  if (!r.ok) throw new Error(url + " → HTTP " + r.status);
+  return await r.json();
+}
+const setStatus = (s) => { $("status").textContent = s || ""; };
+
+function seriesOf(doc) {
+  return String(doc.schema || "").indexOf("capacity-sweep") >= 0
+    ? "capacity" : "benefit";
+}
+function profMeta(key) {
+  const m = STATE.profileMeta || {};
+  return m[key] || { label: key, tiers: ["device"], missing: [] };
+}
+function labelOf(run) {
+  const d = run.doc || {};
+  return d.label || run.label || d.stamp || run.file;
+}
+function dashStyle(color, dash) {
+  return dash ? "background:repeating-linear-gradient(90deg," + color +
+    " 0 6px,transparent 6px 10px)" : "background:" + color;
+}
+
+/* ---- generic line chart -------------------------------------------------- */
+function niceTicks(lo, hi) {
+  const step0 = (hi - lo) / 4 || 1;
+  const mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const step = [1, 2, 2.5, 5, 10].map((s) => s * mag)
+    .find((s) => s >= step0) || mag * 10;
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) {
+    out.push(Number(v.toFixed(10)));
+  }
+  return out;
+}
+function lineChart(opts) {
+  const W = opts.width || 880, H = opts.height || 340;
+  const m = { l: 70, r: 18, t: 14, b: 46 };
+  const xs = opts.xs || [];
+  const all = [];
+  (opts.series || []).forEach((s) => s.points.forEach((p) => {
+    if (p && p.y != null && isFinite(p.y)) all.push(p.y);
+  }));
+  if (!all.length) return '<p class="empty">没有可画的数据点</p>';
+  let lo = Math.min.apply(null, all), hi = Math.max.apply(null, all);
+  if (opts.log) {
+    lo = Math.pow(10, Math.floor(Math.log10(Math.max(lo, 1e-3))));
+    hi = Math.pow(10, Math.ceil(Math.log10(hi)));
+    if (hi === lo) hi = lo * 10;
+  } else {
+    lo = opts.floor == null ? 0 : opts.floor;
+    hi = (hi || 1) * 1.06;
+  }
+  const yOf = (v) => {
+    const t = opts.log
+      ? (Math.log10(Math.max(v, lo)) - Math.log10(lo)) /
+        (Math.log10(hi) - Math.log10(lo))
+      : (v - lo) / (hi - lo);
+    return H - m.b - t * (H - m.t - m.b);
+  };
+  const xOf = (i) => xs.length <= 1
+    ? m.l + (W - m.l - m.r) / 2
+    : m.l + i * (W - m.l - m.r) / (xs.length - 1);
+  const ticks = opts.log ? (() => {
+    const t = [];
+    for (let v = lo; v <= hi + 1e-9; v *= 10) t.push(Number(v.toFixed(10)));
+    return t;
+  })() : niceTicks(lo, hi);
+  let out = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
+            '" height="' + H + '">';
+  ticks.forEach((v) => {
+    const y = yOf(v).toFixed(1);
+    out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
+      '" y2="' + y + '" stroke="#e8edf3"/>';
+    out += '<text x="' + (m.l - 8) + '" y="' + (Number(y) + 4) +
+      '" text-anchor="end" font-size="11" fill="#6a737d">' +
+      esc(opts.yFmt ? opts.yFmt(v) : fmtTok(v)) + "</text>";
+  });
+  xs.forEach((x, i) => {
+    out += '<text x="' + xOf(i).toFixed(1) + '" y="' + (H - m.b + 18) +
+      '" text-anchor="middle" font-size="11" fill="#57606a">c' +
+      esc(x) + "</text>";
+  });
+  (opts.series || []).forEach((ser) => {
+    const dash = ser.dash ? ' stroke-dasharray="' + ser.dash + '"' : "";
+    let d = "", pen = false;
+    ser.points.forEach((p, i) => {
+      if (!p || p.y == null || !isFinite(p.y)) { pen = false; return; }
+      d += (pen ? " L" : " M") + xOf(i).toFixed(1) + " " + yOf(p.y).toFixed(1);
+      pen = true;
+    });
+    if (d) {
+      out += '<path d="' + d + '" fill="none" stroke="' + ser.color +
+        '" stroke-width="2"' + dash + "/>";
+    }
+    ser.points.forEach((p, i) => {
+      if (!p || p.y == null || !isFinite(p.y)) return;
+      out += '<circle cx="' + xOf(i).toFixed(1) + '" cy="' + yOf(p.y).toFixed(1) +
+        '" r="3.4" fill="' + ser.color + '"><title>' + esc(ser.name +
+        " · c" + xs[i] + " · " + (opts.yFmt ? opts.yFmt(p.y) : fmtTok(p.y))) +
+        "</title></circle>";
+    });
+  });
+  out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) +
+    '" y2="' + (H - m.b) + '" stroke="#c6cfda"/></svg>';
+  return out;
+}
+function legend(series) {
+  return '<div class="legend">' + series.map((s) =>
+    '<span><i style="' + dashStyle(s.color, s.dash) + '"></i>' +
+    esc(s.name) + "</span>").join("") + "</div>";
+}
+function chartBlock(xs, series, opts) {
+  if (!series.length) return '<p class="empty">没有可画的数据点</p>';
+  return legend(series) + '<div class="plot">' + lineChart(Object.assign({
+    xs: xs, series: series }, opts)) + "</div>";
+}
+
+/* ---- picker -------------------------------------------------------------- */
+function badge(run) {
+  let t = run.series === "benefit"
+    ? '<span class="tag">收益阶梯</span>'
+    : (run.flat ? '<span class="tag flat">直跑</span>'
+                : '<span class="tag">分层</span>');
+  if ((run.turns || 1) > 1) t += '<span class="tag">' + run.turns + " 轮</span>";
+  return t;
+}
+function renderPicker(runs) {
+  if (!runs || !runs.length) {
+    $("picker").innerHTML = '<p class="hint">暂无运行：跑一次对应的 e2e 脚本' +
+      "之后，数据文件会出现在这里。</p>";
+    return;
+  }
+  let h = "<table><thead><tr><th></th><th>数据文件</th><th>系列名</th>" +
+    "<th>类别</th><th>并发档</th><th>格数</th><th>修改时间</th>" +
+    "</tr></thead><tbody>";
+  runs.forEach((run, i) => {
+    const sid = "pick" + i;
+    h += '<tr><td><input type=checkbox id="' + sid + '" data-file="' +
+      esc(run.file) + '"></td><td><label for="' + sid + '"><code>' +
+      esc(run.file) + "</code></label></td><td>" +
+      esc(run.label || run.stamp) + "</td><td>" + badge(run) + "</td><td>" +
+      (run.concurrency || []).map((c) => "c" + c).join(",") + "</td>" +
+      '<td class="num">' + (run.cells || 0) + "</td><td>" +
+      esc(run.mtime || "") + "</td></tr>";
+  });
+  h += "</tbody></table>";
+  h += '<p class="hint">同一张图里可以选多个文件：不同运行用虚线区分，不同部署/' +
+    "层用颜色区分。曲线都是浏览器现在就从这些 JSON 画出来的。</p>";
+  $("picker").innerHTML = h;
+}
+async function refreshCatalogue() {
+  setStatus("读取清单…");
+  try {
+    const cat = await jget(CATALOGUE + "?t=" + Date.now());
+    STATE.catalogue = cat;
+    const mine = (cat.runs || []).filter((r) => r.series === SERIES);
+    renderPicker(mine);
+    setStatus("清单里本系列 " + mine.length + " 个运行（" +
+      (cat.generated_at || "?") + "）");
+  } catch (e) {
+    $("picker").innerHTML = '<p class="warn">读不到清单 <code>' + CATALOGUE +
+      "</code>（" + esc(e.message) + "）。若本页不在 <code>runs/</code> 下，" +
+      "请把页面和 JSON 放在同一目录；也可以在下面直接输入文件名。</p>";
+    setStatus("清单不可用");
+  }
+}
+
+/* ---- load / clear -------------------------------------------------------- */
+function selectedFiles() {
+  const out = [];
+  document.querySelectorAll("#picker input[type=checkbox]:checked")
+    .forEach((el) => out.push(el.getAttribute("data-file")));
+  return out;
+}
+async function loadFiles(files) {
+  const want = files.filter((f) => f &&
+    !STATE.runs.some((r) => r.file === f));
+  if (!want.length) { setStatus("没有新的文件要加载"); return; }
+  setStatus("加载 " + want.length + " 个文件…");
+  const got = await Promise.all(want.map(async (f) => {
+    try { return { file: f, doc: await jget(f) }; }
+    catch (e) { return { file: f, error: e.message }; }
+  }));
+  got.forEach((g) => {
+    if (g.error) { console.warn(g.error); return; }
+    if (!g.doc.cells) { console.warn(g.file + ": 不是单次运行的数据"); return; }
+    if (g.doc.profile_meta) {
+      STATE.profileMeta = Object.assign({}, STATE.profileMeta || {},
+                                       g.doc.profile_meta);
+    }
+    g.series = seriesOf(g.doc);
+    STATE.runs.push(g);
+  });
+  const bad = got.filter((g) => g.error);
+  render();
+  setStatus("已加载 " + STATE.runs.length + " 个运行" + (bad.length
+    ? "；失败 " + bad.length + " 个：" + bad.map((b) => b.file).join(", ") : ""));
+}
+function clearAll() {
+  STATE.runs = [];
+  document.querySelectorAll("#picker input[type=checkbox]")
+    .forEach((el) => { el.checked = false; });
+  $("out").hidden = true;
+  $("out").innerHTML = "";
+  setStatus("已清空（页面回到无数据状态）");
+}
+
+/* ---- shared bits --------------------------------------------------------- */
+function summaryTable(runs) {
+  let h = "<table><thead><tr><th>系列</th><th>数据文件</th><th>时间戳</th>" +
+    "<th>端点</th><th>形态</th><th>负载/场景</th><th>并发档</th><th>格数</th>" +
+    "</tr></thead><tbody>";
+  runs.forEach((r) => {
+    const d = r.doc;
+    const wl = Object.keys(d.workloads || {}).map((k) =>
+      (d.workloads[k] || {}).label || k).join("、") ||
+      Object.keys(d.scenarios || {}).map((k) =>
+        (d.scenarios[k] || {}).label || k).join("、");
+    h += "<tr><td><b>" + esc(labelOf(r)) + "</b></td><td><code>" +
+      esc(r.file) + "</code></td><td>" + esc(d.stamp || "") + "</td><td>" +
+      esc(d.endpoint || "") + "</td><td>" +
+      (r.series === "benefit" ? "收益阶梯（" + ((d.layers || []).join(" → ") ||
+        "?") + "）" : (d.flat ? "直跑（未分层）" : "分层 --tiers") +
+        ((d.turns || 1) > 1 ? " · " + d.turns + " 轮" : "")) +
+      "</td><td>" + esc(wl) + "</td><td>" +
+      [...new Set(Object.keys(d.cells || {}).map((k) => {
+        const m = /xc(\d+)xd/.exec(k); return m ? Number(m[1]) : 0;
+      }))].filter((x) => x).sort((a, b) => a - b)
+        .map((c) => "c" + c).join(",") + "</td>" +
+      '<td class="num">' + Object.keys(d.cells || {}).length +
+      "</td></tr>";
+  });
+  return h + "</tbody></table>";
+}
+
+/* ---- capacity renderer --------------------------------------------------- */
+function capCells(run) {
+  return Object.values(run.doc.cells || {});
+}
+function capWlLabel(run, cell) {
+  const w = (run.doc.workloads || {})[cell.workload];
+  return (w && w.label) || cell.workload || "?";
+}
+function capAt(run, wlLabel, prof, conc) {
+  return capCells(run).find((c) => capWlLabel(run, c) === wlLabel &&
+    c.profile === prof && Number(c.conc) === conc) || null;
+}
+function capLeak(cell, prof) {
+  const tiers = profMeta(prof).tiers || [];
+  const toks = (cell && cell.measure && cell.measure.tier_tokens) || {};
+  let n = 0;
+  Object.keys(toks).forEach((t) => {
+    if (tiers.indexOf(t) < 0) n += Number(toks[t] || 0);
+  });
+  return n;
+}
+function capRender(runs) {
+  const out = [];
+  const wids = [];
+  runs.forEach((r) => capCells(r).forEach((c) => {
+    const w = capWlLabel(r, c);
+    if (wids.indexOf(w) < 0) wids.push(w);
+  }));
+  wids.forEach((wid) => {
+    const xset = [], profs = [];
+    runs.forEach((r) => capCells(r).forEach((c) => {
+      if (capWlLabel(r, c) !== wid) return;
+      xset.push(Number(c.conc));
+      if (profs.indexOf(c.profile) < 0) profs.push(c.profile);
+    }));
+    const xs = [...new Set(xset)].sort((a, b) => a - b);
+    const series = [];
+    runs.forEach((r, ri) => profs.forEach((p) => {
+      const ttft = xs.map((c) => {
+        const cell = capAt(r, wid, p, c);
+        const m = (cell && cell.measure) || {};
+        return cell ? { y: m.per_req_ttft_mean == null ? null
+          : Number(m.per_req_ttft_mean) } : null;
+      });
+      if (ttft.some((p2) => p2 && p2.y != null)) {
+        series.push({ name: labelOf(r) + " · " + profMeta(p).label,
+          color: LAYER_COLORS[p] || "#555",
+          dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
+          points: ttft });
+      }
+    }));
+    if (!series.length) return;
+    out.push("<h3>" + esc(wid) + "</h3>" +
+      chartBlock(xs, series, { log: true, yFmt: fmtDur, height: 330 }));
+
+    const hs = [];
+    runs.forEach((r, ri) => profs.forEach((p) => {
+      const pts = xs.map((c) => {
+        const cell = capAt(r, wid, p, c);
+        if (!cell) return null;
+        const req = Number(((cell.measure || {}).requests) || 0);
+        return { y: req ? 100 * Number(cell.hits || 0) / req : null };
+      });
+      if (pts.some((p2) => p2 && p2.y != null)) {
+        hs.push({ name: labelOf(r) + " · " + profMeta(p).label,
+          color: LAYER_COLORS[p] || "#555",
+          dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
+          points: pts });
+      }
+    }));
+    out.push("<h4>全命中请求占比</h4>" +
+      chartBlock(xs, hs, { floor: 0, yFmt: (v) => v.toFixed(0) + "%",
+                           height: 250 }));
+
+    ["ttft", "hits"].forEach((kind) => {
+      out.push("<h4>" + (kind === "ttft" ? "每请求平均 TTFT"
+        : "全命中请求 / 请求") + "</h4>");
+      let h = "<table><thead><tr><th>系列</th>" +
+        xs.map((c) => "<th>c" + c + "</th>").join("") +
+        "</tr></thead><tbody>";
+      runs.forEach((r) => (r.doc.profiles || []).forEach((p) => {
+        if (!xs.some((c) => capAt(r, wid, p, c))) return;
+        h += "<tr><td>" + esc(labelOf(r)) + " · " + esc(profMeta(p).label) +
+          "</td>" + xs.map((c) => {
+            const cell = capAt(r, wid, p, c);
+            if (!cell) return '<td class="num">—</td>';
+            const m = cell.measure || {};
+            if (kind === "ttft") {
+              return '<td class="num">' + fmtDur(m.per_req_ttft_mean) +
+                (capLeak(cell, p) ? " ⚠" : "") + "</td>";
+            }
+            return '<td class="num">' + (cell.hits || 0) + "/" +
+              (((m.requests) || 0)) + "</td>";
+          }).join("") + "</tr>";
+      }));
+      out.push(h + "</tbody></table>");
+    });
+  });
+
+  runs.forEach((r) => {
+    const d = r.doc;
+    if ((d.turns || 1) > 1) {
+      out.push("<li><b>" + esc(labelOf(r)) + "</b>：每格是 " + d.turns +
+        " 轮对话，只记录第 " + d.turns + " 轮，能命中的是上一轮前缀。</li>");
+    }
+    const shared = [...new Set(capCells(r)
+      .filter((c) => Number(c.shared_by || 1) > 1)
+      .map((c) => Number(c.conc)))].sort((a, b) => a - b);
+    if (shared.length && !d.flat) {
+      out.push("<li><b>" + esc(labelOf(r)) + "</b>：c" +
+        shared.join("、c") + " 是多档部署的<b>同一波实测</b>（预热行数与并发"
+        + "相同），按各自口径记账 ⇒ TTFT 必然相同。</li>");
+    }
+    (d.profiles || []).forEach((p) => {
+      const miss = profMeta(p).missing || [];
+      if (!miss.length) return;
+      let worst = 0, at = null;
+      capCells(r).forEach((c) => {
+        if (c.profile !== p) return;
+        const leak = capLeak(c, p);
+        if (leak > worst) { worst = leak; at = c.conc; }
+      });
+      if (!worst) return;
+      out.push('<li class="warn"><b>' + esc(labelOf(r)) + " · " +
+        esc(profMeta(p).label) + "</b>：缺 " + esc(miss.join("+")) +
+        "，本波最多有 <b>" + fmtTok(worst) + " tok</b>（c" + at +
+        "）由它缺少的层供给 ⇒ 该点偏乐观，不能当作去掉那些层后的时延。要"
+        + '真实差值只能两种引擎配置各跑一场再 <code>--compare</code>。</li>');
+    });
+    const caps = d.capacities || {};
+    if (caps.cache_layers) {
+      out.push("<li><b>" + esc(labelOf(r)) + "</b>：引擎层 = <code>" +
+        esc((caps.cache_layers || []).join(" / ") || "?") + "</code>" +
+        (caps.device_tokens ? "，HBM " + fmtTok(caps.device_tokens) + " tok"
+          : "") + (caps.host_tokens ? "，L2 " + fmtTok(caps.host_tokens) + " tok"
+          : "") + (caps.storage_tokens ? "，L3 " + fmtTok(caps.storage_tokens)
+          : "") + "。</li>");
+    }
+  });
+  return out;
+}
+
+/* ---- cache-benefit renderer ---------------------------------------------- */
+const LAYER_ORDER = ["miss", "device", "host", "storage", "mixed"];
+function benKey(run, key) {
+  const cell = (run.doc.cells || {})[key] || {};
+  const m = /^(?:([a-z]+)-)?len(\d+)xc(\d+)xd(\d+)$/.exec(key);
+  return { key: key, cell: cell,
+    scenario: m ? m[1] : null,
+    prompt: m ? Number(m[2]) : 0,
+    conc: m ? Number(m[3]) : 0,
+    decode: m ? Number(m[4]) : 0,
+    layers: Object.keys(cell.aggregate || {}) };
+}
+function benLabel(run, k) {
+  const d = run.doc;
+  const scen = k.scenario ? (d.scenarios || {})[k.scenario] : null;
+  if (scen && scen.label) return scen.label;
+  const spec = (d.specs || {})[k.prompt + "-" + k.decode];
+  return (spec && spec.label) ||
+    ("自定义 " + k.prompt + "×" + k.decode + " tok");
+}
+function benRender(runs) {
+  const out = [];
+  const facets = [];
+  runs.forEach((r) => Object.keys(r.doc.cells || {}).forEach((key) => {
+    const k = benKey(r, key);
+    const fid = (k.scenario || "") + "|" + k.prompt + "|" + k.decode;
+    if (!facets.some((f) => f.id === fid)) {
+      facets.push({ id: fid, label: benLabel(r, k) });
+    }
+  }));
+  facets.forEach((f) => {
+    const xs = [];
+    runs.forEach((r) => Object.keys(r.doc.cells || {}).forEach((key) => {
+      const k = benKey(r, key);
+      const fid = (k.scenario || "") + "|" + k.prompt + "|" + k.decode;
+      if (fid === f.id) xs.push(k.conc);
+    }));
+    const uniq = [...new Set(xs)].sort((a, b) => a - b);
+    const layers = [];
+    runs.forEach((r) => Object.keys(r.doc.cells || {}).forEach((key) => {
+      const k = benKey(r, key);
+      const fid = (k.scenario || "") + "|" + k.prompt + "|" + k.decode;
+      if (fid !== f.id) return;
+      k.layers.forEach((l) => { if (layers.indexOf(l) < 0) layers.push(l); });
+    }));
+    layers.sort((a, b) => LAYER_ORDER.indexOf(a) - LAYER_ORDER.indexOf(b));
+
+    const ttft = [], tps = [];
+    runs.forEach((r, ri) => layers.forEach((l) => {
+      const one = uniq.map((c) => {
+        const key = Object.keys(r.doc.cells || {}).find((k) => {
+          const kk = benKey(r, k);
+          return (kk.scenario || "") + "|" + kk.prompt + "|" + kk.decode ===
+            f.id && kk.conc === c;
+        });
+        if (!key) return null;
+        const agg = (r.doc.cells[key].aggregate || {})[l] || {};
+        return { y: agg.ttft_mean_ms == null ? null
+          : Number(agg.ttft_mean_ms) };
+      });
+      if (one.some((p) => p && p.y != null)) {
+        ttft.push({ name: labelOf(r) + " · " + l,
+          color: LAYER_COLORS[l] || "#555",
+          dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
+          points: one });
+      }
+      const two = uniq.map((c) => {
+        const key = Object.keys(r.doc.cells || {}).find((k) => {
+          const kk = benKey(r, k);
+          return (kk.scenario || "") + "|" + kk.prompt + "|" + kk.decode ===
+            f.id && kk.conc === c;
+        });
+        if (!key) return null;
+        const agg = (r.doc.cells[key].aggregate || {})[l] || {};
+        return { y: agg.decode_tokens_per_s == null ? null
+          : Number(agg.decode_tokens_per_s) };
+      });
+      if (two.some((p) => p && p.y != null)) {
+        tps.push({ name: labelOf(r) + " · " + l,
+          color: LAYER_COLORS[l] || "#555",
+          dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
+          points: two });
+      }
+    }));
+    if (!ttft.length) return;
+    out.push("<h3>" + esc(f.label) + "</h3>" +
+      "<h4>每请求 TTFT（对数轴）</h4>" +
+      chartBlock(uniq, ttft, { log: true, yFmt: fmtDur, height: 320 }) +
+      "<h4>每请求 decode 速度</h4>" +
+      chartBlock(uniq, tps, { yFmt: (v) => v.toFixed(0) + " tok/s",
+                              height: 240 }));
+
+    ["ttft", "gain"].forEach((kind) => {
+      out.push("<h4>" + (kind === "ttft" ? "TTFT（降幅相对重算）" :
+        "decode 速度") + "</h4>");
+      let h = "<table><thead><tr><th>运行 · 并发</th>" +
+        layers.map((l) => "<th>" + esc(l) + "</th>").join("") +
+        "</tr></thead><tbody>";
+      runs.forEach((r) => uniq.forEach((c) => {
+        const key = Object.keys(r.doc.cells || {}).find((k) => {
+          const kk = benKey(r, k);
+          return (kk.scenario || "") + "|" + kk.prompt + "|" + kk.decode ===
+            f.id && kk.conc === c;
+        });
+        if (!key) return;
+        const cell = r.doc.cells[key];
+        h += "<tr><td>" + esc(labelOf(r)) + " · c" + c + "</td>" +
+          layers.map((l) => {
+            const agg = (cell.aggregate || {})[l] || {};
+            const ben = ((cell.benefits || {}).layers || {})[l] || {};
+            if (kind === "ttft") {
+              return '<td class="num">' + fmtDur(agg.ttft_mean_ms) +
+                (ben.gain_vs_recompute_pct == null ? "" : " (" +
+                  fmtPct(-Math.abs(ben.gain_vs_recompute_pct)) + ")") +
+                "</td>";
+            }
+            return '<td class="num">' +
+              (agg.decode_tokens_per_s == null ? "—"
+                : Number(agg.decode_tokens_per_s).toFixed(1)) + "</td>";
+          }).join("") + "</tr>";
+      }));
+      out.push(h + "</tbody></table>");
+    });
+  });
+
+  runs.forEach((r) => {
+    const d = r.doc;
+    const thr = d.tier_threshold || {};
+    if (thr.chunked_prefill_size || thr.page_size) {
+      out.push("<li><b>" + esc(labelOf(r)) + "</b>：chunked_prefill_size=" +
+        esc(thr.chunked_prefill_size) + "，page_size=" + esc(thr.page_size) +
+        "（页对齐前缀不超过一个 chunk 时 host/L3 恒不可命中）。</li>");
+    }
+    let blocked = 0, shortcut = 0, structural = 0;
+    Object.values(d.cells || {}).forEach((c) => {
+      if ((c.capacity_blocked || []).length) blocked += 1;
+      if ((c.storage_shortcut_repeats || []).length) shortcut += 1;
+      if ((c.structural_tiers || []).length) structural += 1;
+    });
+    if (blocked) out.push('<li class="warn">' + blocked +
+      " 个格因容量不足被阻断（capacity_blocked）：该层装不下这一格的工作集，" +
+      "指标按实记录，不作为该层的结论。</li>");
+    if (shortcut) out.push('<li class="warn">' + shortcut +
+      " 个格出现 L3 抄近路（storage_shortcut_repeats），归属需要人工复核。</li>");
+    if (structural) out.push("<li>" + structural +
+      " 个格的结构性不可命中层（structural_tiers）已在表内标注。</li>");
+  });
+  return out;
+}
+
+/* ---- render -------------------------------------------------------------- */
+function render() {
+  if (!STATE.runs.length) {
+    $("out").hidden = true; $("out").innerHTML = ""; return;
+  }
+  $("out").hidden = false;
+  const cap = STATE.runs.filter((r) => r.series === "capacity");
+  const ben = STATE.runs.filter((r) => r.series === "benefit");
+  let h = "<h2>1. 已加载的运行</h2>" +
+    '<div class="chips">' + STATE.runs.map((r) =>
+      '<span class="chip"><b>' + esc(labelOf(r)) + "</b> · " +
+      esc(r.file) + "</span>").join("") + "</div>" + summaryTable(STATE.runs);
+  if (cap.length) {
+    h += "<h2>2. 容量阶梯（每请求指标随并发）</h2>" + capRender(cap).join("");
+  }
+  if (ben.length) {
+    h += "<h2>" + (cap.length ? 3 : 2) +
+      ". 缓存收益阶梯（各层收益随并发）</h2>" + benRender(ben).join("");
+  }
+  h += "<h2>口径提醒</h2><ul>" +
+    capRender(cap).filter((x) => /^<li/.test(x)).join("") +
+    benRender(ben).filter((x) => /^<li/.test(x)).join("") +
+    "</ul>";
+  $("out").innerHTML = h;
+  if (STATE.runs.length) {
+    $("out").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+/* ---- wiring -------------------------------------------------------------- */
+document.addEventListener("DOMContentLoaded", () => {
+  const q = new URLSearchParams(location.search);
+  const pre = (q.get("runs") || q.get("run") || "").split(",")
+    .map((s) => s.trim()).filter(Boolean);
+  $("refresh").addEventListener("click", refreshCatalogue);
+  $("clear").addEventListener("click", clearAll);
+  $("load").addEventListener("click", () => loadFiles(selectedFiles()));
+  $("addmanual").addEventListener("click", () => {
+    const v = $("manual").value.trim();
+    if (v) loadFiles([v]);
+  });
+  $("manual").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { $("addmanual").click(); }
+  });
+  refreshCatalogue().then(() => { if (pre.length) loadFiles(pre); });
+});
+"""
+
+
+def render_page(*, series: str, css: str, switcher: str = "",
+                profile_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+                ) -> str:
+    """One series' page as a string.  It contains NO run data on purpose."""
+    ser = next(s for s in SERIES if s["id"] == series)
+    meta = dict(DEFAULT_PROFILE_META)
+    meta.update(profile_meta or {})
+    head = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>" + ser["title"] + "</title>"
+            "<style>" + css + _CSS + "</style></head><body class=wrap>" +
+            switcher + "<h1>" + ser["title"] + "</h1>"
+            "<p class=hint>本页<b>不含数据</b>：一开始是空的。选中 "
+            "<code>runs/</code> 下的数据文件后，表格与曲线全部由浏览器现在就"
+            "地从 JSON 画出来；可同时选多个运行做对比（不同运行用虚线区分，"
+            "不同部署/层用颜色区分）。</p>"
+            "<div class=bar>"
+            "<button id=refresh>刷新清单</button>"
+            "<button id=load class=primary>加载选中</button>"
+            "<button id=clear>清空</button>"
+            "<span id=status></span></div>"
+            "<h2>选择数据文件</h2>"
+            "<div id=picker class=pick><p class=hint>暂无运行：正在扫描…</p>"
+            "</div>"
+            "<div class=bar style=\"margin-top:10px\">"
+            "<input id=manual placeholder=\"或输入文件名，如 "
+            "e2e-capacity-20261209-112413-a100-l1-l2.json\" "
+            "style=\"flex:1;min-width:320px;padding:5px 8px;"
+            "border:1px solid #b8c2d0;border-radius:6px;font:inherit\">"
+            "<button id=addmanual>按名字加载</button></div>"
+            "<section id=out hidden></section>"
+            "<p class=meta>数据与展现分离：本页由 <code>e2e/viewer.py</code> "
+            "生成、不含任何运行数据；清单是 <code>runs/" + CATALOGUE_NAME +
+            "</code>，数据是 <code>runs/*.json</code>；三者都由 "
+            "<code>http.server</code> 直接提供。</p>"
+            # both constants are plain globals: assigning STATE here would run
+            # before the renderer defines STATE and fail silently (profMeta then
+            # falls back to a one-tier default and mislabels every deployment)
+            "<script>window.__SERIES__ = " + json.dumps(series) +
+            "; window.__PROFILE_META__ = " + json.dumps(meta,
+                                                         ensure_ascii=False) +
+            ";</script>"
+            "<script>" + _JS + "</script></body></html>")
+    return head
+
+
+def write_page(runs_dir: Path, series: str, *, css: str, switcher: str = "",
+               profile_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+               page_name: Optional[str] = None,
+               ) -> Dict[str, Path]:
+    """Write the series page and its stable alias; return both paths."""
+    ser = next(s for s in SERIES if s["id"] == series)
+    runs_dir = Path(runs_dir)
+    html = render_page(series=series, css=css, switcher=switcher,
+                       profile_meta=profile_meta)
+    paths = {}
+    for name in {page_name or ser["page"], ser["alias"]}:
+        path = runs_dir / name
+        path.write_text(html, encoding="utf-8")
+        paths[name] = path
+    return paths
+
+
+def refresh(runs_dir: Path, series: str, *, css: str, switcher: str = "",
+            profile_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+            ) -> Path:
+    """Catalogue + this series' page: what both scripts call after a run."""
+    write_catalogue(runs_dir)
+    write_page(runs_dir, series, css=css, switcher=switcher,
+               profile_meta=profile_meta)
+    return Path(runs_dir) / next(s for s in SERIES
+                                 if s["id"] == series)["page"]

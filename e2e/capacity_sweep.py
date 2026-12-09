@@ -76,6 +76,10 @@ _rs_spec = importlib.util.spec_from_file_location(
     "report_series", HERE / "report_series.py")
 rs = importlib.util.module_from_spec(_rs_spec)
 _rs_spec.loader.exec_module(rs)          # sibling, shared report-series bits
+_vw_spec = importlib.util.spec_from_file_location(
+    "report_viewer", HERE / "viewer.py")
+vw = importlib.util.module_from_spec(_vw_spec)
+_vw_spec.loader.exec_module(vw)          # sibling: data/presentation split
 RUNS = cb.RUNS
 KVPRESS = cb.KVPRESS
 
@@ -2222,11 +2226,13 @@ def emit_html(stamp: str, md: str, out_md: Path,
         '<div class="banner">'
         '<a href="%s" download>下载 Markdown 报告</a>'
         '<a href="%s" download>下载 JSON 数据</a>'
+        '<a href="./capacity-viewer.html?run=%s">在数据浏览器里打开'
+        '（可与其他运行对比）</a>'
         '<a href="./capacity-index.html">容量报表中心</a>'
         '</div>'
         '<div class="meta">本页由 <code>http.server</code> 从 '
         '<code>runs/</code> 提供服务 · 生成于 %s</div>'
-        % (out_md.name, out_json.name,
+        % (out_md.name, out_json.name, out_json.name,
            time.strftime("%Y-%m-%d %H:%M:%S")))
     body = cb._inline_chart_imgs(cb.md_to_html(md), stamp)
     doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
@@ -2240,16 +2246,20 @@ def emit_html(stamp: str, md: str, out_md: Path,
 
 
 def write_index(stamp: str) -> Path:
-    """runs/capacity-index.html -- this series' centre (switcher bar, latest
-    sweep inlined, full history table), plus a refresh of the portal at
-    runs/index.html that lists every e2e report series."""
-    centre = rs.write_center(
-        RUNS, css=cb.HTML_CSS, title="e2e 容量阶梯 · 报告中心",
-        heading="e2e 容量阶梯 · 报告中心",
-        intro="层级组合 × 并发：每请求 TTFT / decode 速度 / 端到端时间随"
-              "并发的塌方曲线（并列系列：缓存收益阶梯）",
-        active="capacity", current_stamp=stamp,
-        inline=lambda html_body: cb._inline_chart_imgs(html_body, stamp))
+    """Refresh the catalogue and this series' page (runs/capacity-index.html).
+
+    The centre used to inline the newest sweep; that made it a frozen snapshot
+    which could not show a run that appeared later, nor two runs side by side.
+    It is now a data browser: the page itself carries no data, lists every
+    payload from runs/report-catalogue.json and draws whatever the reader picks.
+    """
+    centre = vw.refresh(RUNS, "capacity", css=cb.HTML_CSS,
+                        switcher=rs.switcher_bar("capacity"),
+                        profile_meta={k: {"label": v["label"],
+                                          "tiers": list(v["tiers"]),
+                                          "missing": list(v.get("missing")
+                                                          or [])}
+                                      for k, v in PROFILES.items()})
     rs.portal(RUNS, cb.HTML_CSS)
     return centre
 
@@ -2269,6 +2279,13 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "workloads": {wid: dict(wl) for wid, wl in args.workloads.items()},
         "concurrency": list(args.concurrency),
         "profiles": list(args.profiles),
+        # the vocabulary the browser needs to label and to judge a line: which
+        # tiers each deployment has, and which it is missing
+        "profile_meta": {name: {"label": PROFILES[name]["label"],
+                                "tiers": list(PROFILES[name]["tiers"]),
+                                "missing": list(PROFILES[name].get("missing")
+                                                or [])}
+                         for name in PROFILES},
         "capacities": args.caps,
         "capacity_source": args.capacity_source,
         "per_request_tokens": args.per_request_tokens,

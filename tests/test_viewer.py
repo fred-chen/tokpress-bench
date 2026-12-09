@@ -1,0 +1,270 @@
+"""Data/presentation split: the pages ship WITHOUT data and load it in place.
+
+A frozen page could not show a run written after it was generated, nor two runs
+side by side; these tests pin the replacement contract -- an empty page + a
+catalogue + payloads fetched at read time -- for BOTH e2e series.
+"""
+
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "e2e"))
+
+import capacity_sweep as cs          # noqa: E402
+import cache_benefit as cb          # noqa: E402
+import viewer as vw                 # noqa: E402
+
+
+def _capacity_payload(stamp="C1", label="a100-l1-l2"):
+    return {"schema": cs.SCHEMA, "stamp": stamp, "label": label,
+            "generated_at": "2026-12-09T11:24:13", "flat": False, "turns": 2,
+            "endpoint": "http://10.128.58.20:19000", "engine": "sglang",
+            "profiles": ["device", "device+host"], "concurrency": [1, 4],
+            "workloads": {"len8193xd128-t2": {"id": "len8193xd128-t2",
+                                              "label": "自定义 8193×128 tok",
+                                              "prompt": 8193, "decode": 128,
+                                              "turns": 2}},
+            "capacities": {"device_tokens": 798848, "host_tokens": 1597728,
+                           "cache_layers": ["device", "host"]},
+            "cells": {
+                "device-len8193xc1xd128t2": {
+                    "cell": "device-len8193xc1xd128t2", "conc": 1,
+                    "profile": "device", "workload": "len8193xd128-t2",
+                    "hits": 0, "beyond": 1, "shared_by": 2,
+                    "measure": {"requests": 1, "per_req_ttft_mean": 200.0,
+                                "tier_tokens": {"device": 0, "host": 8192}}},
+                "device+host-len8193xc1xd128t2": {
+                    "cell": "device+host-len8193xc1xd128t2", "conc": 1,
+                    "profile": "device+host", "workload": "len8193xd128-t2",
+                    "hits": 1, "beyond": 0, "shared_by": 2,
+                    "measure": {"requests": 1, "per_req_ttft_mean": 200.0,
+                                "tier_tokens": {"device": 0, "host": 8192}}}}}
+
+
+def _benefit_payload(stamp="B1"):
+    return {"schema": "kvpress.e2e.cache-benefit/4", "stamp": stamp,
+            "endpoint": "http://ai4090:30000", "layers": ["device", "host"],
+            "scenarios": {"coding": {"label": "编程 (Coding)",
+                                     "prompt_tokens": 56000,
+                                     "decode_tokens": 700}},
+            "specs": {}, "prompt_tokens": [56000], "concurrency": [1],
+            "decode_tokens": [700],
+            "cells": {"coding-len56000xc1xd700": {
+                "scenario": "coding",
+                "aggregate": {"miss": {"ttft_mean_ms": 11980.0,
+                                       "decode_tokens_per_s": 34.6,
+                                       "requests": 1},
+                              "host": {"ttft_mean_ms": 2268.0,
+                                       "decode_tokens_per_s": 83.0,
+                                       "requests": 1}},
+                "benefits": {"layers": {"host": {
+                    "gain_vs_recompute_pct": 81.1,
+                    "speedup_vs_recompute_x": 5.28}}},
+                "capacity_blocked": [], "structural_tiers": [],
+                "storage_shortcut_repeats": [], "measurements": []}}}
+
+
+@pytest.fixture(scope="module")
+def runs(tmp_path_factory):
+    d = tmp_path_factory.mktemp("runs")
+    (d / "e2e-capacity-C1-a100-l1-l2.json").write_text(
+        json.dumps(_capacity_payload()), encoding="utf-8")
+    (d / "e2e-cache-benefit-B1.json").write_text(
+        json.dumps(_benefit_payload()), encoding="utf-8")
+    # a --compare product must NOT appear: it has facets, not cells
+    (d / "e2e-capacity-cmp-X.json").write_text(json.dumps(
+        {"schema": cs.SCHEMA, "kind": "compare", "stamp": "X",
+         "facets": []}), encoding="utf-8")
+    # an unrelated analysis file sitting in the same directory
+    (d / "kvpress-cap-abc.analysis.json").write_text("{}", encoding="utf-8")
+    return d
+
+
+def test_catalogue_covers_both_series_and_skips_compare(runs):
+    cat = json.loads(vw.write_catalogue(runs).read_text(encoding="utf-8"))
+    by_file = {r["file"]: r for r in cat["runs"]}
+    assert by_file["e2e-capacity-C1-a100-l1-l2.json"]["series"] == "capacity"
+    assert by_file["e2e-capacity-C1-a100-l1-l2.json"]["turns"] == 2
+    assert by_file["e2e-cache-benefit-B1.json"]["series"] == "benefit"
+    assert "e2e-capacity-cmp-X.json" not in by_file
+    assert "kvpress-cap-abc.analysis.json" not in by_file
+
+
+def test_both_pages_ship_without_data(runs):
+    for series, page in (("capacity", "capacity-index.html"),
+                         ("benefit", "cache-benefit.html")):
+        paths = vw.write_page(runs, series, css="body{}",
+                              switcher='<div class="series">nav</div>')
+        html = paths[page].read_text(encoding="utf-8")
+        # the page itself carries no run: no endpoint, no cell payload
+        assert "http://10.128.58.20:19000" not in html
+        assert "http://ai4090:30000" not in html
+        assert "per_req_ttft_mean" in html      # ... but the renderer knows it
+        assert "report-catalogue.json" in html  # it reads the catalogue
+        assert 'class="series"' in html
+        assert html.count("<script>") == 2
+    # stable aliases exist next to the canonical names
+    assert (runs / "capacity-viewer.html").is_file()
+    assert (runs / "benefit-viewer.html").is_file()
+
+
+def test_js_parses(runs):
+    """The client renderer is the whole point of the page: a syntax error there
+    would render an empty page with a console error and look like 'no data'."""
+    node = subprocess.run(["sh", "-c", "command -v node"], capture_output=True,
+                          text=True)
+    if node.returncode != 0 or not node.stdout.strip():
+        pytest.skip("node not installed")
+    for series in ("capacity", "benefit"):
+        html = vw.render_page(series=series, css="")
+        parts = re.findall(r"<script>(.*?)</script>", html, re.S)
+        js = parts[-1]
+        p = runs / ("%s-viewer.js" % series)
+        p.write_text(js, encoding="utf-8")
+        got = subprocess.run(["node", "--check", str(p)],
+                             capture_output=True, text=True)
+        assert got.returncode == 0, got.stderr[:800]
+
+
+def test_pages_work_over_the_report_server(runs):
+    """Exactly the deployment the user runs: `http.server` over runs/.  The page
+    must find its catalogue and the payloads through relative URLs."""
+    import socket
+
+    # self-contained: do not depend on another test having written the
+    # catalogue (workers under -n auto each get their own tmp dir and run in a
+    # different order)
+    vw.refresh(runs, "capacity", css="body{}")
+    vw.refresh(runs, "benefit", css="body{}")
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1",
+         "--directory", str(runs)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        base = "http://127.0.0.1:%d/" % port
+        for _ in range(60):
+            try:
+                urllib.request.urlopen(base + "report-catalogue.json", timeout=1)
+                break
+            except (urllib.error.URLError, urllib.error.HTTPError,
+                    ConnectionError):
+                time.sleep(0.1)
+        page = urllib.request.urlopen(base + "capacity-index.html",
+                                     timeout=5).read().decode("utf-8")
+        assert "report-catalogue.json" in page
+        cat = json.loads(urllib.request.urlopen(
+            base + "report-catalogue.json", timeout=5).read())
+        assert {r["series"] for r in cat["runs"]} == {"capacity", "benefit"}
+        payload = json.loads(urllib.request.urlopen(
+            base + "e2e-capacity-C1-a100-l1-l2.json", timeout=5).read())
+        assert payload["cells"]
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_per_run_pages_point_into_the_browser(runs):
+    """The archive snapshot keeps working, but gains a one-click hop into the
+    browser page with that file preselected."""
+    md = runs / "e2e-capacity-C1-a100-l1-l2.md"
+    jp = runs / "e2e-capacity-C1-a100-l1-l2.json"
+    md.write_text("# 报告\n", encoding="utf-8")
+    html = cs.emit_html("C1", "# 报告\n", md, jp).read_text(encoding="utf-8")
+    assert "capacity-viewer.html?run=e2e-capacity-C1-a100-l1-l2.json" in html
+
+    class _A:                      # the benefit emitter takes the parsed args
+        pass
+    bmd = runs / "e2e-cache-benefit-B1.md"
+    bjp = runs / "e2e-cache-benefit-B1.json"
+    bmd.write_text("# 报告\n", encoding="utf-8")
+    bjp.write_text(json.dumps(_benefit_payload()), encoding="utf-8")
+    args = _A()
+    args.layers = ["device", "host"]
+    args.concurrency_list = [1]
+    args.prompt_list = [56000]
+    args.decode_list = [700]
+    args.scenario_ids = ["coding"]
+    args.spec_labels = {}
+    args.repeats = 1
+    args.tier_threshold = None
+    args.tier_page = None
+    got = cb.emit_html("B1", args, "# 报告\n", bmd, bjp, "e2e-cache-benefit-B1.html")
+    assert "benefit-viewer.html?run=e2e-cache-benefit-B1.json" in got.read_text(
+        encoding="utf-8")
+
+
+def test_the_renderers_actually_draw_payloads(runs):
+    """Not just syntax: run the page's own renderer over both payload kinds and
+    assert it produces charts and tables. A runtime error here is exactly what
+    would make the page look 'empty' in the browser."""
+    node = subprocess.run(["sh", "-c", "command -v node"], capture_output=True,
+                          text=True)
+    if node.returncode != 0 or not node.stdout.strip():
+        pytest.skip("node not installed")
+    page = vw.write_page(runs, "capacity", css="body{}")[
+        "capacity-index.html"]
+    got = subprocess.run(
+        ["node", str(ROOT / "tests" / "tools" / "render_smoke.js"), str(page),
+         str(runs / "e2e-capacity-C1-a100-l1-l2.json"),
+         str(runs / "e2e-cache-benefit-B1.json")],
+        capture_output=True, text=True, timeout=120)
+    assert got.returncode == 0, got.stderr[-1500:]
+    line = [ln for ln in got.stdout.splitlines() if ln.startswith("SMOKE_JSON ")]
+    assert line, got.stdout[-500:]
+    smoke = json.loads(line[0][len("SMOKE_JSON "):])
+    cap, ben = smoke["series"]["capacity"], smoke["series"]["benefit"]
+    assert cap["svg"] >= 2 and cap["tr"] >= 2        # TTFT + hits chart + tables
+    assert ben["svg"] >= 2 and ben["tr"] >= 2        # TTFT + decode speed
+    assert smoke["summaryRows"] == 2                 # both loaded runs listed
+    # the capacity line missing host is flagged, not silently published
+    assert cap["warn"] >= 1
+    # the page's own vocabulary must be in effect (a broken injection once made
+    # every deployment render as its raw key, which also invented ⚠ marks)
+    label_line = [ln for ln in got.stdout.splitlines()
+                  if ln.startswith("SMOKE_LABELS ")]
+    labels = json.loads(label_line[0][len("SMOKE_LABELS "):])
+    assert labels["device"] == "仅 HBM（device）"
+    assert labels["live"] == "当前部署（未分层）"
+    assert labels["liveLeak"] == 0        # a line with every tier leaks nothing
+
+
+def test_same_scenario_wins_over_a_changed_workload_id(tmp_path):
+    """A flat run and a tiered run record the same scenario under different
+    payload ids (`len8193xd128` vs `len8193xd128-t2`). Faceting on the id split
+    them across two charts, so "compare these two runs" silently showed one run
+    per chart; facets are keyed by the human label instead."""
+    a = _capacity_payload("C1", "a100-l1")
+    b = _capacity_payload("C2", "a100-l1+l2")
+    b["workloads"] = {"len8193xd128": dict(
+        a["workloads"]["len8193xd128-t2"])}
+    b["cells"] = {k.replace("len8193xd128-t2", "len8193xd128"):
+                  dict(v, workload="len8193xd128")
+                  for k, v in a["cells"].items()}
+    for doc, name in ((a, "e2e-capacity-C1.json"), (b, "e2e-capacity-C2.json")):
+        (tmp_path / name).write_text(json.dumps(doc), encoding="utf-8")
+    page = vw.write_page(tmp_path, "capacity", css="body{}")[
+        "capacity-index.html"]
+    got = subprocess.run(
+        ["node", str(ROOT / "tests" / "tools" / "render_smoke.js"), str(page),
+         str(tmp_path / "e2e-capacity-C1.json"),
+         str(tmp_path / "e2e-capacity-C2.json")],
+        capture_output=True, text=True, timeout=120)
+    assert got.returncode == 0, got.stderr[-1200:]
+    smoke = json.loads([ln for ln in got.stdout.splitlines()
+                        if ln.startswith("SMOKE_JSON ")][0][11:])
+    cap = smoke["series"]["capacity"]
+    assert cap["runs"] == 2 and cap["facets"] == 1     # one chart, both runs

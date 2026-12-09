@@ -79,6 +79,28 @@ TPOT/总时延；不触引擎，JSON 为事实源不改写）。
 注意：host/storage 安置默认 `drop_cache` 预清（`kvpress` 自带），
 整条阶梯约 4~7 个请求轮，跑动期间勿在本集群并发其它负载。
 
+## 报表页：数据与展现分离（两个脚本共用）
+
+两个系列的 HTML 都不再内嵌任何一次运行的数据，页面一开始是空的：
+
+| 页面 | 由谁刷新 | 可加载的数据 |
+| --- | --- | --- |
+| `runs/capacity-index.html`（别名 `capacity-viewer.html`） | `capacity_sweep.py`（每次跑完 / `--render-only`） | `runs/e2e-capacity-*.json` |
+| `runs/cache-benefit.html`（别名 `benefit-viewer.html`） | `cache_benefit.py`（每次跑完） | `runs/e2e-cache-benefit-*.json` |
+
+- 页面本体由 `e2e/viewer.py` 生成，**不含数据**；清单是
+  `runs/report-catalogue.json`（每次运行后重写，`--compare` 产物不进去，
+  因为它是一组 facet 而不是 cells）。选中文件后由浏览器 `fetch()` 取 JSON
+  并就地画表/画图。
+- 一次可以选多个文件：不同运行用**虚线**区分，不同部署/层用**颜色**区分。
+  所以「这次和上次比」「有 L2 和没 L2 比」不再需要 `--compare` 重新出报表。
+- 静态的 `e2e-capacity-<stamp>.html` 仍作为存档产物保留，页首有
+  「在数据浏览器里打开（可与其他运行对比）」，链接是
+  `capacity-viewer.html?run=<file>` / `benefit-viewer.html?run=<file>`，
+  打开即预选该文件。
+- 必须走 `http.server`（根目录 `runs/`）：`fetch()` 同源，`file://` 打不开
+  JSON。跑完脚本会自动起/复用服务器并打印地址。
+
 ## 场景模拟（token 画像六类典型负载）
 
 场景表取自培训 deck 的「推理场景 Token 画像」（03/22）：上下文 = 平均输入

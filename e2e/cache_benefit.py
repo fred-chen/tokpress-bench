@@ -1914,17 +1914,35 @@ def _inline_chart_imgs(body: str, stamp: str) -> str:
     return re.sub(r'<img class="chart" src="([^"]+)"[^>]*>', _sub, body)
 
 
+def _load_viewer():
+    """Sibling module, imported by path like report_series (no package)."""
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location("report_viewer",
+                                        ROOT / "e2e" / "viewer.py")
+    if spec is None or spec.loader is None:          # pragma: no cover
+        raise SystemExit("cannot load e2e/viewer.py")
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+vw = _load_viewer()
+
+
 def emit_html(stamp: str, args, md: str, out_md: Path, out_json: Path,
               served_name: str) -> Path:
     banner = (
         '<div class="banner">'
         '<a href="%s" download>下载 Markdown 报告</a>'
         '<a href="%s" download>下载 JSON 数据</a>'
+        '<a href="./benefit-viewer.html?run=%s">在数据浏览器里打开'
+        '（可与其他运行对比）</a>'
         '<a href="./cache-benefit.html">返回本系列中心（缓存收益阶梯）</a>'
         '</div>'
         '<div class="meta">本页面与下载链接由 <code>http.server</code> 从 '
         '<code>runs/</code> 目录提供服务；直接以文件打开时相对链接同样有效。'
         '· 生成于 %s</div>' % (html_mod.escape(out_md.name),
+                               html_mod.escape(out_json.name),
                                html_mod.escape(out_json.name),
                                time.strftime("%Y-%m-%d %H:%M:%S")))
     body = _inline_chart_imgs(md_to_html(md), stamp)
@@ -1991,91 +2009,20 @@ def collect_history(runs_dir: Path) -> List[Dict[str, Any]]:
 
 def emit_index(runs_dir: Path, current_md: Optional[Path] = None,
                current_json: Optional[Path] = None) -> Path:
-    """runs/cache-benefit.html -- this series' centre: the latest run inline,
-    then a history table linking every past run (view HTML/MD, download
-    MD/JSON).  Also refreshes runs/index.html, the portal http.server serves
-    at `/` that lists every e2e report series (report_series.portal), so a
-    third script only needs a SERIES entry to appear here and in the
-    switcher."""
-    hist = collect_history(runs_dir)
-    latest_md = current_md if (current_md and current_md.is_file()) else None
-    if latest_md is None:
-        cands = sorted(runs_dir.glob("e2e-cache-benefit-*.md"))
-        latest_md = cands[-1] if cands else None
-    body = ""
-    latest_stamp = "-"
-    if latest_md is not None:
-        latest_stamp = latest_md.stem
-        for prefix in ("e2e-cache-benefit-", "e2e-ttft-benefit-"):
-            if latest_md.stem.startswith(prefix):
-                latest_stamp = latest_md.stem[len(prefix):]
-        try:
-            body = _inline_chart_imgs(md_to_html(latest_md.read_text()),
-                                      latest_stamp)
-        except Exception:
-            body = "<p>(报告正文读取失败)</p>"
-    banner = ""
-    if current_md is not None and current_md.is_file():
-        links = ['<a href="%s" download>下载本次 Markdown</a>'
-                 % html_mod.escape(current_md.name)]
-        if current_json is not None and current_json.is_file():
-            links.append('<a href="%s" download>下载本次 JSON</a>'
-                         % html_mod.escape(current_json.name))
-        if latest_md is not None and latest_md.with_suffix(".html").is_file():
-            links.append('<a href="%s">本次运行独立页</a>'
-                         % html_mod.escape(latest_md.with_suffix(".html").name))
-        banner = '<div class="banner">%s</div>' % "".join(links)
-    rows = []
-    for h in hist:
-        if not h["gate_total"]:
-            gate = "—"
-        elif h["gate_bad"]:
-            gate = "⚠ %d/%d 轮归属失败" % (h["gate_bad"], h["gate_total"])
-        else:
-            gate = "✅ %d/%d" % (h["gate_total"], h["gate_total"])
-        if h["html"].is_file():
-            view = '<a href="%s">HTML</a>' % html_mod.escape(h["html"].name)
-        elif h["md"].is_file():
-            view = '<a href="%s">MD</a>' % html_mod.escape(h["md"].name)
-        else:
-            view = "—"
-        dl = []
-        if h["md"].is_file():
-            dl.append('<a href="%s" download>md</a>'
-                      % html_mod.escape(h["md"].name))
-        if h["json"].is_file():
-            dl.append('<a href="%s" download>json</a>'
-                      % html_mod.escape(h["json"].name))
-        rows.append("<tr><td>%s</td><td><code>%s</code></td><td>%s</td>"
-                    "<td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
-                    % (html_mod.escape(h["stamp"]),
-                       html_mod.escape(str(h["endpoint"])),
-                       html_mod.escape(h["scan"]),
-                       h["repeats"] if h["repeats"] is not None else "-",
-                       gate, view, " ".join(dl) or "—"))
-    table = ""
-    if rows:
-        table = ('<table><thead><tr><th>运行 (stamp)</th><th>endpoint</th>'
-                 "<th>扫描 (len×conc×dec)</th><th>repeats</th>"
-                 "<th>归属门禁</th><th>查看</th><th>下载</th></tr></thead>"
-                 "<tbody>%s</tbody></table>" % "".join(rows))
-    else:
-        table = "<p>（暂无历史报告——跑一次 <code>cache_benefit.py</code> 就会出现在这里）</p>"
-    doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
-           "<meta name=viewport content='width=device-width,initial-scale=1'>"
-           "<title>e2e 缓存收益 · 报告中心</title><style>%s</style></head>"
-           "<body>%s<h1>e2e 缓存收益 · 报告中心</h1>%s"
-           '<div class="meta">服务器根目录 <code>runs/</code> · 共 %d 次运行'
-           " · 生成于 %s</div>"
-           "<h2>最近一次运行：%s</h2>%s%s"
-           "<h2>历史结果（新 → 旧，共 %d 次）</h2>%s"
-           "</body></html>"
-           % (HTML_CSS, report_series.switcher_bar("cache-benefit"),
-              report_series.capacity_pointer(runs_dir),
-              len(hist), time.strftime("%Y-%m-%d %H:%M:%S"),
-              html_mod.escape(latest_stamp), banner, body, len(hist), table))
-    path = runs_dir / "cache-benefit.html"
-    path.write_text(doc, encoding="utf-8")
+    """runs/cache-benefit.html -- this series' page, now a DATA BROWSER.
+
+    It used to inline the newest report and a history table: a frozen snapshot
+    that could not show a run written after the page was generated, nor two runs
+    side by side.  The page now carries no data at all: it lists every payload
+    from runs/report-catalogue.json and draws whatever the reader ticks (several
+    runs at once, dashed apart).  The static per-run HTML is unchanged and stays
+    the archive artefact.
+
+    `current_md`/`current_json` are kept for call-site compatibility: the
+    catalogue is rebuilt from what is on disk, so the newest run is always in it.
+    """
+    path = vw.refresh(runs_dir, "benefit", css=HTML_CSS,
+                      switcher=report_series.switcher_bar("cache-benefit"))
     report_series.portal(runs_dir, HTML_CSS)
     return path
 
