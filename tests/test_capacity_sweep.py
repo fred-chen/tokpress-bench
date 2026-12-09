@@ -1,6 +1,7 @@
 """Tests for e2e/capacity_sweep.py (offline: no engine traffic)."""
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -1431,6 +1432,12 @@ def test_compare_merges_runs_with_deltas(tmp_path, monkeypatch):
     assert payload["kind"] == "compare" and payload["baseline"] == "on"
     assert [r["name"] for r in payload["runs"]] == ["on", "off"]
     assert (tmp_path / "capacity-index.html").is_file()
+    # two runs must be two COLOURS, not two greys told apart by the legend
+    svg = (tmp_path / "charts-capacity" / payload["stamp"]
+           / "ttft-vs-conc.svg").read_text(encoding="utf-8")
+    line_colors = set(re.findall(
+        r'<(?:path|polyline)[^>]*stroke="(#[0-9a-f]{6})"', svg))
+    assert len(line_colors) == 2, line_colors
 
 
 def test_compare_flags_incomparability_and_prunes_empty_columns(tmp_path,

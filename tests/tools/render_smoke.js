@@ -49,11 +49,17 @@ function check(name, set, fn) {
   const rows = (joined.match(/<tr>/g) || []).length;
   const notes = out.filter((x) => /^<li/.test(x)).length;
   const warn = out.filter((x) => /warn/.test(x)).length;
+  /* series colours actually used on <path>/<circle> (grid/axis excluded):
+     the charts must tell series apart by colour, not only by dash */
+  const uniq = new Set(
+    [...joined.matchAll(/<(?:path|polyline|circle)[^>]*stroke="(#[0-9a-fA-F]{6})"/g)]
+      .map((m) => m[1].toLowerCase()));
   RESULT[name] = { runs: set.length, blocks: out.length, svg: svg, tr: rows,
                    notes: notes, warn: warn, chars: joined.length,
                    facets: out.filter((x) => x.indexOf("<h3") === 0).length,
                    span: joined.indexOf("完成所有请求的时间") >= 0,
-                   daggers: (joined.match(/†/g) || []).length };
+                   daggers: (joined.match(/†/g) || []).length,
+                   colors: uniq.size };
   total += joined.length;
   if (svg === 0 || joined.length < 800) {
     throw new Error(name + " rendered nothing");

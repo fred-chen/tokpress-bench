@@ -258,6 +258,12 @@ const LAYER_COLORS = { miss: "#6a737d", device: "#d1495b",
                        "device+host+storage": "#8250df", mixed: "#8250df",
                        live: "#6a737d" };
 const DASHES = ["", "6,4", "2,3", "10,3,2,3"];
+// categorical fallback for series that would otherwise share a colour (two
+// runs of the same deployment): a chart must be readable by colour, not only
+// by decoding dash patterns
+const SERIES_COLORS = ["#c9543f", "#2f6feb", "#2da44e", "#8250df",
+                       "#d29922", "#1b7c83", "#bf3989", "#e36209",
+                       "#57606a", "#0b6fa4", "#7a4f01", "#3f8f3f"];
 const STATE = { catalogue: null, runs: [], files: [],
                 sort: "time_desc", filterSeries: "", q: "",
                 profileMeta: window.__PROFILE_META__ || null };
@@ -440,8 +446,26 @@ function legend(series) {
     '<span><i style="' + dashStyle(s.color, s.dash) + '"></i>' +
     esc(s.name) + "</span>").join("") + "</div>";
 }
+function colorizeSeries(series) {
+  /* Keep a tier's own colour while it is unambiguous; the moment two series
+     share a colour (same deployment in two runs) give every series a distinct
+     hue so the chart reads without decoding dashes. */
+  const seen = new Set();
+  const clash = series.some((s) => {
+    if (seen.has(s.color)) return true;
+    seen.add(s.color);
+    return false;
+  });
+  if (clash) {
+    series.forEach((s, i) => {
+      s.color = SERIES_COLORS[i % SERIES_COLORS.length];
+    });
+  }
+  return series;
+}
 function chartBlock(xs, series, opts) {
   if (!series.length) return '<p class="empty">没有可画的数据点</p>';
+  colorizeSeries(series);
   return legend(series) + '<div class="plot">' + lineChart(Object.assign({
     xs: xs, series: series }, opts)) + "</div>";
 }
@@ -567,8 +591,9 @@ function renderPicker(runs) {
       esc(run.mtime || "") + "</td></tr>";
   });
   h += "</tbody></table>";
-  h += '<p class="hint">同一张图里可以选多个文件：不同运行用虚线区分，不同部署/' +
-    "层用颜色区分。曲线都是浏览器现在就从这些 JSON 画出来的。</p>";
+  h += '<p class="hint">同一张图里可以选多个文件：<b>每个系列一种颜色</b>（同一' +
+    "部署的不同运行也会分到不同颜色，虚线只作辅助），曲线都是浏览器现在就从" +
+    "这些 JSON 画出来的。</p>";
   $("picker").innerHTML = h;
 }
 async function refreshCatalogue() {
@@ -629,7 +654,7 @@ async function loadFiles(files) {
       return;
     }
     if (STATE.runs.length > 1) {
-      setStatus("两类数据混选：在本页一起显示（不同系列按颜色/虚线区分）");
+      setStatus("两类数据混选：在本页一起显示（每个系列一种颜色，虚线只作辅助）");
     }
   }
   render();
@@ -1141,8 +1166,8 @@ def render_page(*, series: Optional[str], css: str, switcher: str = "",
         body = (
             "<p class=hint>本页<b>不含数据</b>：一开始是空的。选中 "
             "<code>runs/</code> 下的数据文件后，表格与曲线全部由浏览器现在就"
-            "地从 JSON 画出来；可同时选多个运行做对比（不同运行用虚线区分，"
-            "不同部署/层用颜色区分）。</p>"
+            "地从 JSON 画出来；可同时选多个运行做对比（每个系列一种颜色，"
+            "同一部署的不同运行也会分到不同颜色，虚线只作辅助）。</p>"
             "<div class=bar>"
             "<button id=refresh>刷新清单</button>"
             "<button id=load class=primary>加载选中</button>"

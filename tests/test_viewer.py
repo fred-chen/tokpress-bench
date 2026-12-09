@@ -290,6 +290,42 @@ def test_home_list_sorts_filters_and_links_into_the_right_page(runs):
     assert "renderHomeList" in str(page.read_text(encoding="utf-8"))
 
 
+def test_two_runs_of_the_same_deployment_get_two_colours(tmp_path):
+    """A multi-run chart used to draw both runs of the same deployment in one
+    colour and tell them apart only by dash pattern; the page must give every
+    series its own hue instead."""
+    a = _capacity_payload("C1", "a100-l1")
+    b = _capacity_payload("C2", "a100-l2")
+    (tmp_path / "e2e-capacity-C1-a100-l1.json").write_text(json.dumps(a),
+                                                           encoding="utf-8")
+    (tmp_path / "e2e-capacity-C2-a100-l2.json").write_text(json.dumps(b),
+                                                           encoding="utf-8")
+    page = vw.write_page(tmp_path, "capacity", css="body{}")[
+        "capacity-index.html"]
+    smoke = _smoke(page, [tmp_path / "e2e-capacity-C1-a100-l1.json"])
+    one = smoke["series"]["capacity"]["colors"]
+    smoke = _smoke(page, [tmp_path / "e2e-capacity-C1-a100-l1.json",
+                          tmp_path / "e2e-capacity-C2-a100-l2.json"])
+    two = smoke["series"]["capacity"]["colors"]
+    assert one >= 1 and two > one, (one, two)
+
+
+def _smoke(page, payloads):
+    node = subprocess.run(["sh", "-c", "command -v node"], capture_output=True,
+                          text=True)
+    if node.returncode != 0 or not node.stdout.strip():
+        pytest.skip("node not installed")
+    got = subprocess.run(
+        ["node", str(ROOT / "tests" / "tools" / "render_smoke.js"), str(page)]
+        + [str(p) for p in payloads],
+        capture_output=True, text=True, timeout=120)
+    assert got.returncode == 0, got.stderr[-1500:]
+    line = [ln for ln in got.stdout.splitlines()
+            if ln.startswith("SMOKE_JSON ")]
+    assert line, got.stdout[-500:]
+    return json.loads(line[0][len("SMOKE_JSON "):])
+
+
 def test_timeout_cut_cells_are_marked_in_the_browser_page(tmp_path):
     """The chart draws a 600 s plateau when a request hits the client timeout;
     the page must mark that point (†) and explain that the rate is a floor."""

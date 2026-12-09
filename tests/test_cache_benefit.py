@@ -173,3 +173,20 @@ def test_serve_report_disabled_prints_nothing(tmp_path, monkeypatch, capsys):
     assert cb.serve_report(tmp_path, "x.html", 8388, False) is None
     got = capsys.readouterr()
     assert got.out == "" and got.err == ""
+
+
+def test_series_colours_separate_unknown_names_and_keep_tier_meanings():
+    """A compare chart names its series after the run, so every name missed
+    CHART_COLORS and all lines came out the same grey.  The palette gives them
+    distinct colours while leaving tier names (device/host/...) alone."""
+    cmap = cb.series_color_map(["device", "host", "on", "off"])
+    assert cmap["device"] == cb.CHART_COLORS["device"]
+    assert cmap["host"] == cb.CHART_COLORS["host"]
+    assert cmap["on"] != cmap["off"]
+    assert len(set(cmap.values())) == 4
+    # 12 series (3 runs x 4 deployments) stay distinguishable
+    many = cb.series_color_map(["r%d" % i for i in range(12)])
+    assert len(set(many.values())) == 12
+    # a name that repeats across facets keeps ONE colour
+    two = cb.series_color_map(["on", "off", "on"])
+    assert two["on"] == two["on"] and len(set(two.values())) == 2

@@ -63,7 +63,7 @@ import sys
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 KVPRESS = ROOT / "kvpress"
@@ -683,6 +683,40 @@ def _common_prefix(names: List[str]) -> str:
 
 CHART_COLORS = {"recompute": "#9aa4b2", "device": "#2da44e",
                 "host": "#2f6feb", "storage": "#d29922"}
+# Categorical colours for series that are NOT a cache tier -- most often the
+# runs of a `--compare` chart, which are named after the run.  Without this
+# every unknown series fell back to the same grey, so only the legend could
+# tell the lines apart.
+SERIES_PALETTE = ("#c9543f", "#2f6feb", "#2da44e", "#8250df", "#d29922",
+                  "#1b7c83", "#bf3989", "#e36209", "#57606a", "#0b6fa4",
+                  "#7a4f01", "#3f8f3f")
+
+
+def series_color_map(names: Sequence[str]) -> Dict[str, str]:
+    """name -> hex, distinct within one chart.  Tier names keep the
+    CHART_COLORS meaning; anything else takes the next palette colour no other
+    series of this chart already uses."""
+    out: Dict[str, str] = {}
+    used = set()
+    pending: List[str] = []
+    for name in names:
+        if name in out:
+            continue
+        c = CHART_COLORS.get(name)
+        if c and c not in used:
+            out[name] = c
+            used.add(c)
+        else:
+            pending.append(name)
+    j = 0
+    for name in pending:
+        while j < len(SERIES_PALETTE) and SERIES_PALETTE[j] in used:
+            j += 1
+        c = SERIES_PALETTE[j] if j < len(SERIES_PALETTE) else "#57606A"
+        out[name] = c
+        used.add(c)
+        j += 1
+    return out
 CHART_FONT = ("-apple-system,'PingFang SC','Microsoft YaHei',system-ui,"
               "sans-serif")
 # Internal SVG stylesheet: light values mirror the attribute defaults; the
@@ -768,6 +802,7 @@ def _y_scale(vals: List[float], ylog: bool, mt: float, ph: float,
 def svg_grouped_bars(cats: List[str], series: List[Tuple[str, List]],
                      ylog: bool, fmt, title: str = "", w: int = 1080,
                      h: int = 400) -> str:
+    cmap = series_color_map([n for n, _vs in series])
     vals = [v for _n, vs in series for v in vs if v]
     if not vals or not cats:
         return ""
@@ -786,7 +821,7 @@ def svg_grouped_bars(cats: List[str], series: List[Tuple[str, List]],
         tw = 16 + 7 * len(name) + 18
         lx -= tw
         p.append('<rect x="%.1f" y="10" width="12" height="12" rx="2" '
-                 'fill="%s"/>' % (lx, CHART_COLORS.get(name, "#57606a")))
+                 'fill="%s"/>' % (lx, cmap.get(name, "#57606a")))
         p.append('<text x="%.1f" y="20" font-size="12" class="main" fill="#1c1e21">%s</text>'
                  % (lx + 16, _esc(name)))
     for tv, lbl in ticks:
@@ -812,7 +847,7 @@ def svg_grouped_bars(cats: List[str], series: List[Tuple[str, List]],
             p.append('<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" '
                      'rx="2" fill="%s"><title>%s: %s</title></rect>'
                      % (x, y, max(bw - 2.5, 2.0), mt + ph - y,
-                        CHART_COLORS.get(name, "#57606a"), _esc(name),
+                        cmap.get(name, "#57606a"), _esc(name),
                         _esc(fmt(v))))
             p.append('<text x="%.1f" y="%.1f" font-size="10" '
                      'text-anchor="middle" class="sub" fill="#57606a">%s</text>'
@@ -832,6 +867,8 @@ def svg_panel_bars(panels: List[Tuple[str, List[str],
     concurrency clusters, series = tiers.  One shared Y scale and legend;
     panels tile up to 3 per row so two scenarios sit side by side.  Bar
     value labels render only while they still fit the bar width."""
+    cmap = series_color_map([n for _hd, _cs, sers in panels
+                            for n, _vs in sers])
     allv = [v for _hd, _cs, sers in panels
             for _n, vs in sers for v in vs if v]
     if not allv or not panels:
@@ -855,7 +892,7 @@ def svg_panel_bars(panels: List[Tuple[str, List[str],
         tw = 16 + 7 * len(name) + 18
         lx -= tw
         p.append('<rect x="%.1f" y="10" width="12" height="12" rx="2" '
-                 'fill="%s"/>' % (lx, CHART_COLORS.get(name, "#57606A")))
+                 'fill="%s"/>' % (lx, cmap.get(name, "#57606A")))
         p.append('<text x="%.1f" y="20" font-size="12" class="main" '
                  'fill="#1c1e21">%s</text>' % (lx + 16, _esc(name)))
     for idx, (hd, cats, sers) in enumerate(panels):
@@ -891,7 +928,7 @@ def svg_panel_bars(panels: List[Tuple[str, List[str],
                          'height="%.1f" rx="2" fill="%s"><title>%s · %s: '
                          '%s</title></rect>'
                          % (gx + j * bw, y, max(bw - 2.5, 2.0),
-                            pt + ph - y, CHART_COLORS.get(name, "#57606A"),
+                            pt + ph - y, cmap.get(name, "#57606A"),
                             _esc(hd), _esc(name), _esc(fmt(v))))
                 if show_lbl:
                     p.append('<text x="%.1f" y="%.1f" font-size="9" '
@@ -915,6 +952,8 @@ def svg_panel_lines(panels: List[Tuple[str, List,
     one line per tier series.  Shared Y scale + legend; None values split
     a line into segments; point labels alternate heights so sibling series
     stay readable where lines converge."""
+    cmap = series_color_map([n for _hd, _cs, sers in panels
+                            for n, _vs in sers])
     allv = [v for _hd, _cs, sers in panels
             for _n, vs in sers for v in vs if v]
     if not allv or not panels:
@@ -940,7 +979,7 @@ def svg_panel_lines(panels: List[Tuple[str, List,
         tw = 16 + 7 * len(name) + 18
         lx -= tw
         p.append('<rect x="%.1f" y="10" width="12" height="12" rx="2" '
-                 'fill="%s"/>' % (lx, CHART_COLORS.get(name, "#57606A")))
+                 'fill="%s"/>' % (lx, cmap.get(name, "#57606A")))
         p.append('<text x="%.1f" y="20" font-size="12" class="main" '
                  'fill="#1c1e21">%s</text>' % (lx + 16, _esc(name)))
     for idx, (hd, cats, sers) in enumerate(panels):
@@ -968,7 +1007,7 @@ def svg_panel_lines(panels: List[Tuple[str, List,
               [px + pad + i * (panel_w - 2 * pad) / (n - 1)
                for i in range(n)])
         for j, (name, vs) in enumerate(sers):
-            color = CHART_COLORS.get(name, "#57606A")
+            color = cmap.get(name, "#57606A")
             seg: List[str] = []
             for i in range(n):
                 v = vs[i] if i < len(vs) else None
@@ -1008,7 +1047,7 @@ def svg_panel_lines(panels: List[Tuple[str, List,
                     p.append('<text x="%.1f" y="%.1f" font-size="9.5" '
                              'text-anchor="middle" class="sub" fill="%s">'
                              '%s</text>'
-                             % (xs[i], ly, CHART_COLORS.get(name, "#57606A"),
+                             % (xs[i], ly, cmap.get(name, "#57606A"),
                                 _esc(fmt(v))))
                     prev = ly
         for i, cat in enumerate(cats):
@@ -1021,6 +1060,7 @@ def svg_panel_lines(panels: List[Tuple[str, List,
 
 def svg_lines(xcats: List[str], series: List[Tuple[str, List]], ylog: bool,
               title: str = "", w: int = 1080, h: int = 380) -> str:
+    cmap = series_color_map([n for n, _vs in series])
     vals = [v for _n, vs in series for v in vs if v]
     if not vals or len(xcats) < 2:
         return ""
@@ -1038,7 +1078,7 @@ def svg_lines(xcats: List[str], series: List[Tuple[str, List]], ylog: bool,
         tw = 16 + 7 * len(name) + 18
         lx -= tw
         p.append('<rect x="%.1f" y="10" width="12" height="12" rx="2" '
-                 'fill="%s"/>' % (lx, CHART_COLORS.get(name, "#57606a")))
+                 'fill="%s"/>' % (lx, cmap.get(name, "#57606a")))
         p.append('<text x="%.1f" y="20" font-size="12" class="main" fill="#1c1e21">%s</text>'
                  % (lx + 16, _esc(name)))
     for tv, lbl in ticks:
@@ -1057,7 +1097,7 @@ def svg_lines(xcats: List[str], series: List[Tuple[str, List]], ylog: bool,
                  'class="main" fill="#1c1e21">%s</text>'
                  % (xs[i], h - mb + 22, _esc(cat)))
     for name, vs in series:
-        color = CHART_COLORS.get(name, "#57606a")
+        color = cmap.get(name, "#57606a")
         seg: List[str] = []
         for i, v in enumerate(vs):
             if v:
