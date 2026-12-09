@@ -335,7 +335,12 @@ def probe_capacities(endpoint: str, *, offline: bool = False,
     # hierarchical-cache, no storage backend) reports neither, and there the
     # sweep must neither clear L3 nor offer an L2 line -- on 2026-12-09 a run
     # against an a100 endpoint without L2/L3 died on the L3 clear returning 400.
-    if cache.get("layers"):
+    if not doc:
+        # offline with nothing cached: the engine's layers are UNKNOWN, not
+        # "device only".  Absence of evidence must not become evidence of
+        # absence -- the validator below refuses lines only on real evidence.
+        layers = []
+    elif cache.get("layers"):
         layers = list(cache["layers"])
     else:
         layers = ["device"]
@@ -361,7 +366,8 @@ def probe_capacities(endpoint: str, *, offline: bool = False,
 
 
 def degenerate_workloads(caps: Dict[str, Any],
-                         workloads: Dict[str, Dict[str, Any]]
+                         workloads: Dict[str, Dict[str, Any]],
+                         replay: bool = False
                          ) -> List[Tuple[Dict[str, Any], int]]:
     """Workloads whose page-aligned prefix can NEVER match on this engine.
 
@@ -384,7 +390,7 @@ def degenerate_workloads(caps: Dict[str, Any],
         # what must beat one chunk is the prefix a round can find ALREADY
         # CACHED, i.e. the previous round's whole prompt (M+(K-2)N) -- not the
         # round's own longer prompt, whose fresh tail is prefilled anyway
-        aligned = (hit_prefix(wl) // page) * page
+        aligned = (hit_prefix(wl, replay) // page) * page
         if aligned <= int(chunk):
             bad.append((wl, aligned))
     return bad
@@ -462,12 +468,31 @@ def measured_prompt(wl: Dict[str, Any]) -> int:
     return turn_prompt(wl, turns_of(wl))
 
 
-def hit_prefix(wl: Dict[str, Any]) -> int:
-    """Longest prefix the recorded turn can find already cached: the whole
-    prompt of the turn before it.  turns=1 (the legacy same-prefix warm) hits
-    its own warmed prefix, so this returns M."""
+def hit_prefix(wl: Dict[str, Any], replay: bool = False) -> int:
+    """Longest prefix the recorded turn can find already cached.
+
+    dataset-continuation (tiered mode, legacy flat): the previous turn's
+    whole prompt, M+(K-2)N -- its decoded tail is the model's own tokens and
+    diverges from the dataset's, so the request cannot match past the slice.
+
+    replay (flat conversation mode): the warm rounds replay the engine's OWN
+    answers, so the previous round leaves EXACTLY the recorded round's full
+    prompt in the tree: M+(K-1)N.  One full generation deeper, which is what
+    makes no-purge chaining sound -- every cell measures a first pass through
+    content its own warm wave just wrote.
+    """
     k = turns_of(wl)
-    return int(wl["prompt"]) if k == 1 else turn_prompt(wl, k - 1)
+    if k == 1:
+        return int(wl["prompt"])
+    return measured_prompt(wl) if replay else turn_prompt(wl, k - 1)
+
+
+def flat_replay(args) -> bool:
+    """Flat conversation mode on replay continuation -- the regime where cells
+    may share the cache (see plan_chains).  Tiered mode and dataset-
+    continuation flat keep the per-cell cold reset."""
+    return (bool(getattr(args, "flat", False))
+            and str(getattr(args, "continuation", "dataset")) == "replay")
 
 
 def row_footprint(wl: Dict[str, Any]) -> int:
@@ -614,7 +639,8 @@ def auto_concurrency(args) -> Optional[List[int]]:
     # every workload unmatchable (page-aligned prefix <= chunked_prefill):
     # no band can ever be entered -- "加 L2/L3 也一样" -- a plain geometric
     # ladder is all the answer needs
-    if len(degenerate_workloads(args.caps or {}, workloads)) == len(workloads):
+    if len(degenerate_workloads(args.caps or {}, workloads,
+                                flat_replay(args))) == len(workloads):
         rows0 = getattr(args, "dataset_rows", None)
         return [c for c in CONC_GEOM_FALLBACK
                 if c <= (rows0 or 10 ** 12)] or [1]
@@ -897,6 +923,74 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                         "prompt_tokens": measured_prompt(wl),
                         "decode_tokens": int(wl["decode"])})}
 
+        # ---------------- replay flat: ONE conversation chain per workload
+        #
+        # The user-facing semantics (原始需求): round 1 warms C rows; the
+        # recorded round replays EACH ROW'S OWN ANSWER from the warm wave as
+        # its prompt tail.  A cell's wave therefore measures a first pass
+        # through exactly what its own warm wave wrote -- what earlier cells
+        # left in the cache is the same conversations at the same or shallower
+        # depth and cannot change any request's hit depth.  The consequence is
+        # the one this branch exists for: NO purge between cells.  One cold
+        # reset per workload opens the chain (its first cell's round-1 warm
+        # keeps the warm=0 gate -- it proves the reset happened); cells then
+        # run warm->measure in ascending concurrency, sharing nothing but the
+        # tree.  Dataset-continuation flat and tiered mode keep per-cell /
+        # per-chain resets: there, a re-sent turn-2 prompt WOULD match its own
+        # previous pass and silently deepen every hit.
+        conv_flat = (flat_multi and flat_replay(args)
+                     and any((wid, pf, cc) not in skip
+                             for pf in prof_set for cc in grid))
+        if conv_flat:
+            cid = "ch%d" % len(chains)
+            grid_seq = sorted(grid)
+            first_conc = next(cc for cc in grid_seq
+                              if any((wid, pf, cc) not in skip
+                                     for pf in prof_set))
+            cells_seq: List[Dict[str, Any]] = []
+            warms_all: List[Dict[str, Any]] = []
+            waves_all: List[Dict[str, Any]] = []
+            warm_rows_total = 0
+            for conc in grid_seq:
+                names = [cell_name(wl, pf, conc) for pf in prof_set
+                         if (wid, pf, conc) not in skip]
+                if not names:
+                    continue
+                sfx = "-c%d" % conc
+                rounds: List[List[Dict[str, Any]]] = []
+                for t in range(1, turns_n):
+                    rsteps: List[Dict[str, Any]] = []
+                    for off, n in _chunks(0, conc, chunk):
+                        st = _warm(cid, off, n, conc, sfx)[t - 1]
+                        # every warm round's answer feeds the next one
+                        st["record_output_ids"] = True
+                        if t >= 2:
+                            st["slice_tokens"] = turn_prompt(wl, t - 1)
+                            st["needs_cont"] = True
+                        if conc != first_conc or t >= 2:
+                            # only the chain's very first warm round may
+                            # claim "nothing here may hit"
+                            st["gate"] = "none"
+                        rsteps.append(st)
+                    rounds.append(rsteps)
+                    warms_all.extend(rsteps)
+                wave = {"step": _wave(cid, conc, conc, names),
+                        "k": conc, "c": conc, "cells": list(names),
+                        "in_place": True, "redos": [],
+                        "inherited": bool(waves_all),
+                        "needs_cont": True}
+                waves_all.append(wave)
+                warm_rows_total += conc
+                cells_seq.append({"conc": conc, "k": conc, "cells": names,
+                                  "rounds": rounds, "wave": wave})
+            chains.append({"id": cid, "workload": wid,
+                           "purge": _purge(cid), "warms": warms_all,
+                           "waves": waves_all, "warm_rows": warm_rows_total,
+                           "max_k": max([e["conc"] for e in cells_seq] or [0]),
+                           "solo": False, "flat_conv": True,
+                           "cells_seq": cells_seq})
+            continue
+
         cur: Optional[Dict[str, Any]] = None
         m = 0
         for (k, conc, solo), shared in sorted(jobs.items(),
@@ -936,11 +1030,12 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
             cur["waves"].append(wave)
             m = max(m, conc)
         for ch in chains:
-            if ch["workload"] == wid:
-                ch["repair_warms"] = [st for off, n in
-                                      _chunks(0, ch["max_k"], chunk)
-                                      for st in _warm(ch["id"], off, n,
-                                                      ch["max_k"])]
+            if ch["workload"] != wid or ch.get("flat_conv"):
+                continue
+            ch["repair_warms"] = [st for off, n in
+                                  _chunks(0, ch["max_k"], chunk)
+                                  for st in _warm(ch["id"], off, n,
+                                                  ch["max_k"])]
     return chains
 
 
@@ -1049,11 +1144,20 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
     # (51201 on ai4090) and would silently override the scenario length,
     # which would also skew the K = capacity / per-request-token maths.
     length = int(step.get("prompt_tokens") or length)
+    # continuation steps: --prompt-tokens is the DATASET SLICE (the row
+    # prefix every round starts from); the sent prompt is slice + replayed
+    # answer, and `length` above stays the expected SENT total (validated
+    # against the per-sample echoes below)
+    slice_len = int(step.get("slice_tokens") or length)
     extra = ["--label", step["label"],
-             "--prompt-tokens", str(length),
+             "--prompt-tokens", str(slice_len),
              "--dataset-offset", str(step.get("offset", 0)),
              "--num-requests", str(step["n"]),
              "--decode-tokens", str(dec)]
+    for cf in step.get("continuation") or []:
+        extra += ["--continuation", str(cf)]
+    if step.get("record_output_ids"):
+        extra += ["--record-output-ids"]
     argv = _kvpress_argv(args, extra)
     log("$ " + " ".join("./kvpress" if a == str(KVPRESS) else a
                         for a in argv))
@@ -1067,6 +1171,10 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
     if path is None:
         _die("no analysis JSON for label %s" % step["label"])
     meas = parse_measurement(path, step.get("warm"))
+    if step.get("gate") == "none":
+        # replay chain: a warm round for a row an earlier cell touched is
+        # SUPPOSED to hit -- no floor exists that contamination could cross
+        meas["false_hits"] = []
     got = meas.get("prompt_tokens")
     if got is not None and int(got) != int(length):
         _die("引擎实际用了 %s tok 前缀，本次要求 %d：容量折算"
@@ -1183,13 +1291,21 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
     per_req_wall = [s.get("latency_ms") for s in ok_samples]
     per_req_ttft = [s.get("ttft_ms") for s in ok_samples]
     cfg = (run.get("config") or {})
+    # the config echo is the DATASET SLICE; a continuation request sent that
+    # slice plus the replayed answer, and the ledger/capacity maths must see
+    # the sent length.  Per-sample targets are authoritative when present
+    # (older files carry them too, where sent == slice, so this is additive).
+    sent = [int(s.get("prompt_tokens_target") or 0) for s in samples
+            if s.get("ok")]
+    sent_max = max(sent) if sent else 0
     return {
         "analysis_path": str(path),
         "result_path": result_path,
         # which engine this wave actually ran against: a salvage needs it to
         # prove the files belong to this run's endpoint
         "endpoint": cfg.get("endpoint"),
-        "prompt_tokens": cfg.get("prompt_tokens"),
+        "continuation": bool(cfg.get("continuation")),
+        "prompt_tokens": sent_max or cfg.get("prompt_tokens"),
         "requests": len(tiers) or summary.get("requests"),
         "ok": summary.get("ok"),
         "warmed": warm,
@@ -1712,6 +1828,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
          "场景自带上下文与 decode 长度。" if args.mode == "scenario"
          else "每个长度组合是独立的工作负载，各自一份 K 与一组曲线。"))
     rounds = max((turns_of(wl) for wl in args.workloads.values()), default=1)
+    conv = flat_replay(args) and rounds > 1
     if rounds > 1:
         A(lines, "- **每格是一场 %d 轮对话**（`--turns %d`）：并发 C 个请求 = C 个"
               "用户，第 t 轮发前缀 M+(t-1)N、解码 N；第 1..%d 轮只用来把 KV 写"
@@ -1721,17 +1838,36 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               % (rounds, rounds, rounds - 1, rounds,
                  (rounds - 1) * max(int(wl["decode"])
                                     for wl in args.workloads.values())))
-        A(lines, "- **每轮新增的 N 个 token 取的是数据集同一行的后续 token**，不是"
-              "引擎真的解码出来的那 N 个（这是不改动引擎的代价）。真对话里上一轮解码"
-              "的 KV 已经在树里、能一并命中，本模型命不中 ⇒ **比真对话保守一个 N**，"
-              "只会低估收益，不会高估。要精确到真实 token，让 kvpress 用 "
-              "`return_token_ids` 记回解码结果即可（口径已留好）。")
+        if conv:
+            A(lines, "- **每轮新增的 N 个 token 是引擎上一轮实际回吐的那 N 个**"
+                  "（tokpress 以 `return_token_ids` 记回流式里的 output ids，下一轮"
+                  "逐字回放）。所以记录轮请求的前缀，正是它的预热轮刚刚整条写进树"
+                  "的内容——**命中深度 = 整个请求前缀（减去最后一个不完整 chunk）**，"
+                  "与真实多轮对话一致；也正因此，格与格之间不需要清缓存（见下）。")
+        else:
+            A(lines, "- **每轮新增的 N 个 token 取的是数据集同一行的后续 token**，不是"
+                  "引擎真的解码出来的那 N 个（这是不改动引擎的代价）。真对话里上一轮解码"
+                  "的 KV 已经在树里、能一并命中，本模型命不中 ⇒ **比真对话保守一个 N**，"
+                  "只会低估收益，不会高估。")
         A(lines, "- 容量折算按**记录轮真正占用**的行大小 M+%dN（前缀 + 正在生成的 "
               "N）来除，所以对话越长、装得下的行数越少。" % rounds)
         A(lines, "")
 
     if getattr(args, "flat", False):
-        A(lines, "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、**格间不复"
+        A(lines, "- **直跑模式（默认，不加 `--tiers`）**，replay 续写：不折算 "
+              "K，**一条链只做一次冷重置**——`drop_cache --include-storage` → "
+              "grace 之后，各并发档按升序连着跑：每格 = 第 1..K-1 轮预热波 → 第 "
+              "K 轮记录波，**格间不清缓存**。这在 replay 口径下是干净的：记录轮"
+              "请求的前缀由**本格的预热轮刚刚写成**，早先格子留下的是同一批会话"
+              "的等深/更深副本——命中深度由请求自身封顶，多出来的树内容既进不了"
+              "这次命中、也只是同一会话的旁支；旧行的预热因此变成便宜的恢复，省"
+              "下的正是这些重复 prefill。tier 归属照实记录（那是**真命中**：上一"
+              "轮回吐的 KV 被这一轮读到），但直跑没有「部署」概念，不作层级结论；"
+              "跨配置比较用 `--compare` 合并。dataset 续写的旧口径（逐格冷重置）"
+              "仍可用 `--continuation dataset` 复现，`--resume` 会自动沿用自己的"
+              "口径。"
+              if conv else
+              "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、**格间不复"
               "用**——每格自己 `drop_cache --include-storage` → grace →（多轮"
               "形态下）第 1..K-1 轮的预热波 → 第 K 轮的测量波，C 个请求各带一条"
               "绝不相同的 row。每格自带一次冷重置是语义要求而非浪费：上一格留下的"
@@ -1760,15 +1896,26 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     _cost = getattr(args, "cost", None) or {}
     reused = chained and int(_cost.get("purges") or 0) < int(
         _cost.get("naive_purges") or 0)
-    A(lines, "- 执行策略：**%s**（%s）。行是数据集位置，一"
-      "个并发 C 的波只触碰行 `[0,C)`；记 M = 本链内已触碰过的最高行号，则下"
-      "一格当 **K ≥ M** 时可直接继承链内状态（它需要的冷行 `[K,C)` 落在所有"
-      "算过的行之外，需要热行只需补增量 `[M,K)`，增量行仍是重置后的首次触碰），"
-      "否则说明上一波污染了它必须冷的行 ⇒ 另起一链做真正的冷重置。格子按并发"
-      "升序、同并发按 K 升序访问：先测带冷尾的格子，它的冷尾顺带把同并发"
-      "「全服务」格子的预热行算好（免费）。降序不可行：c64 之后行 10..63 已"
-      "热，c16(K=10) 就测不到自己的冷尾了。"
-      % ("链式复用" if reused else "逐格冷重置",
+    if conv:
+        A(lines, "- 执行策略：**replay 链**——每个负载只做**一次**冷重置，之后"
+              "各并发档按升序连着跑「预热轮 → 记录轮」，**格间不清缓存**。"
+              "记录轮请求的前缀就是**本格预热轮**刚写进树的内容（数据集前缀 + "
+              "引擎自己回吐的 N 个 token 逐字回放）；更早格子留下的只是同一批"
+              "会话的等深/更深副本——命中深度由请求自身封顶，不因此改变。旧行"
+              "的预热因此是按 ~20k tok/s 恢复而非重算，省下的正是这些重复 "
+              "prefill。冷重置后第 1 格的预热轮仍带 warm=0 门禁：那里任何命中"
+              "都说明重置不彻底，整链重做。")
+        A(lines, "")
+    else:
+        A(lines, "- 执行策略：**%s**（%s）。行是数据集位置，一"
+          "个并发 C 的波只触碰行 `[0,C)`；记 M = 本链内已触碰过的最高行号，则下"
+          "一格当 **K ≥ M** 时可直接继承链内状态（它需要的冷行 `[K,C)` 落在所有"
+          "算过的行之外，需要热行只需补增量 `[M,K)`，增量行仍是重置后的首次触碰），"
+          "否则说明上一波污染了它必须冷的行 ⇒ 另起一链做真正的冷重置。格子按并发"
+          "升序、同并发按 K 升序访问：先测带冷尾的格子，它的冷尾顺带把同并发"
+          "「全服务」格子的预热行算好（免费）。降序不可行：c64 之后行 10..63 已"
+          "热，c16(K=10) 就测不到自己的冷尾了。"
+          % ("链式复用" if reused else "逐格冷重置",
          "复用可证明干净的 KV，而不是每格各自重置、各自预热" if reused else
          ("本场没有**跨格**复用的 KV（直跑每格自成一条链：格内预热轮与测量波连着"
           "跑，格与格之间一律冷重置），所以每格各自冷重置" if chained else
@@ -2782,6 +2929,10 @@ def build_payload(args, stamp: str, cells: List[Dict[str, Any]],
         # part of the run's identity: --resume and --compare need to know how
         # many rounds produced these numbers
         "turns": int(getattr(args, "turns", None) or 1),
+        # replay | dataset: which tokens a round continues from; part of the
+        # run's identity, --resume refuses across it
+        "continuation": str(getattr(args, "continuation", "dataset")
+                            or "dataset"),
         "l3_clears": int(getattr(args, "l3_clears", 0) or 0),
         "l3_clear_failures": int(getattr(args, "l3_clear_failures", 0) or 0),
         "label": (getattr(args, "run_label", None) or ""),
@@ -2897,6 +3048,7 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     # --turns 1) is that shape; --resume must continue the SAME experiment, so
     # the turn count comes from the payload unless --turns is passed explicitly
     a.turns = int(doc.get("turns") or 1)
+    a.continuation = str(doc.get("continuation") or "dataset")
     if not a.caps.get("chunked_prefill_size"):
         # payloads recorded before the geometry was stored: the same detect
         # lives in every per-round analysis file on disk (offline read)
@@ -2929,12 +3081,26 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
         # runs recorded before the annotation existed: the condition is
         # derivable from the capacities + workload lengths
         a.unmatchable = {w["id"]: aligned for w, aligned
-                         in degenerate_workloads(a.caps, a.workloads)}
+                         in degenerate_workloads(a.caps, a.workloads,
+                                                 flat_replay(a))}
     return a
 
 
 def _cell_key(row: Dict[str, Any]) -> Tuple[Any, str, int]:
     return (row.get("workload"), row.get("profile"), int(row["conc"]))
+
+
+def _resume_doc(path: str) -> Optional[Dict[str, Any]]:
+    """A --resume payload read EARLY (defaults come from the experiment being
+    continued): JSON path, bare stamp, or None when neither resolves yet
+    (load_resume does the loud version, including the salvage fallback)."""
+    cand = Path(str(path))
+    if not cand.is_file() and "/" not in str(path):
+        cand = RUNS / ("e2e-capacity-%s.json" % path)
+    try:
+        return json.loads(cand.read_text(encoding="utf-8"))
+    except Exception:                                # noqa: BLE001
+        return None
 
 
 def _payload_turns(path: str) -> int:
@@ -3073,6 +3239,11 @@ def salvage_from_analysis(args, stamp: str) -> Optional[Dict[str, Any]]:
         "safety": args.safety, "flat": bool(getattr(args, "flat", False)),
         "capacity_override": args.capacity or None,
         "turns": int(getattr(args, "turns", None) or 1),
+        # replay waves recorded continuation in their run config; everything
+        # written before the mode exists is dataset by definition
+        "continuation": "replay" if any(
+            (c.get("measure") or {}).get("continuation")
+            for c in cells.values()) else "dataset",
         "label": "", "salvaged": True,
         "cells": cells,
     }
@@ -3153,6 +3324,11 @@ def load_resume(args) -> None:
     if (doc.get("capacity_override") or None) != (args.capacity or None):
         bad.append("容量覆盖 %s → %s"
                    % (doc.get("capacity_override"), args.capacity))
+    old_cont = str(doc.get("continuation") or "dataset")
+    if old_cont != str(getattr(args, "continuation", "dataset")):
+        bad.append("续写口径 %s → %s（replay 的命中比 dataset 深一整轮，"
+                   "两套口径的格子不在同一条曲线上）"
+                   % (old_cont, getattr(args, "continuation", "dataset")))
     old_caps = doc.get("capacities") or {}
     for tier in ("device_tokens", "host_tokens", "storage_tokens"):
         if old_caps.get(tier) != args.caps.get(tier):
@@ -3482,6 +3658,33 @@ def plan_cost(args, cells: Sequence[Dict[str, Any]],
     for ch in chains:
         wl = args.workloads[ch["workload"]]
         foot = row_footprint(wl)          # what one row costs in the recorded round
+        if ch.get("flat_conv"):
+            # replay chain: one purge; each cell re-walks its rows at this
+            # concurrency, but rows an earlier cell already warmed come back
+            # as restores (~20k tok/s), not prefill.  What is genuinely cold
+            # is the frontier's growth: conc - previous conc rows.
+            prev_c = 0
+            out["purges"] += 1
+            for entry in ch["cells_seq"]:
+                c = entry["conc"]
+                walk = 0                   # what one row costs across the
+                for r in entry["rounds"]:  # cell's warm rounds (sent prompt
+                    if r:                  # + decoded answer, every round)
+                        st0 = r[0]
+                        walk += int(st0.get("prompt_tokens")
+                                    or wl["prompt"]) \
+                            + int(st0.get("decode_tokens") or wl["decode"])
+                fresh = max(0, c - prev_c)
+                out["cold_rows"] += fresh
+                out["cold_tokens"] += fresh * walk
+                out["hit_rows"] += min(prev_c, c)
+                out["hit_tokens"] += min(prev_c, c) * walk
+                prev_c = max(prev_c, c)
+                out["waves"] += 1 + (reps - 1 if entry["wave"]["in_place"]
+                                     else 0)
+                out["hit_rows"] += c * reps
+                out["hit_tokens"] += c * reps * foot
+            continue
         for st in ch["warms"]:
             # every warm row is a first touch: full prefill, no restore
             out["cold_tokens"] += step_tokens(wl, st)
@@ -3570,11 +3773,23 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
             % (wl["label"], wl["prompt"], wl["decode"],
              # what K is divided by: the recorded round's footprint
              row_footprint(wl), " · ".join(ks)))
+    conv = flat_replay(args) and max(
+        (turns_of(wl) for wl in args.workloads.values()), default=1) >= 2
+    single_shot = max((turns_of(wl) for wl in args.workloads.values()),
+                      default=1) <= 1
     log("# 形态：%s" % (
-        "直跑（默认）：不折算 K、格间不复用，一条实测曲线；分层实验请加 "
-        "--tiers device,device+host,device+host+storage" if args.flat else
+        ("直跑（默认）：replay 续写——命中轮的前缀 = 数据集段 + 本格预热轮"
+         "引擎实际回吐的 token；一条实测曲线" if conv else
+         "直跑（dataset 续写）：不折算 K、格间不复用，一条实测曲线"
+         if not single_shot else
+         "直跑（默认）：不折算 K、不预热，一条实测曲线")
+        if args.flat else
         "分层 --tiers %s" % ",".join(args.profiles)))
     log("# 执行策略：%s" % (
+        "replay 链：每个负载一次冷重置，之后每格 预热(第1..K-1轮)→记录(第K轮) "
+        "按并发升序连着跑，格间不清缓存——记录轮请求的正是自己预热轮刚写进树"
+        "的内容，更早格子留下的只是同会话的等深/更深副本，不改变命中深度"
+        if conv else
         "每格自成一条链：格内按轮发（第 1..K-1 轮预热 → 第 K 轮记录），格与格"
         "之间一律冷重置" if getattr(args, "flat", False) and max(
             (turns_of(wl) for wl in args.workloads.values()), default=1) >= 2
@@ -3775,6 +3990,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "still be resident to be a hit.  Use --turns 1 for "
                          "the single-shot shape (warm the exact prefix, then "
                          "measure it)")
+    ap.add_argument("--continuation", choices=("replay", "dataset"),
+                    default=None, metavar="MODE",
+                    help="what a conversation round's prompt continues from "
+                         "(flat: default replay; tiered: fixed dataset).  "
+                         "replay appends the ENGINE'S OWN reply of the "
+                         "previous round (tokpress records the streamed "
+                         "output ids per row) -- the flat curve then means "
+                         "what a real conversation means, and because every "
+                         "cell measures a first pass through content its own "
+                         "warm wave wrote, cells chain on ONE cold reset "
+                         "instead of purging per cell.  dataset slices the "
+                         "next M+N tokens from the row instead (tiered mode: "
+                         "the K boundary maths is that regime; old flat runs "
+                         "keep it via --resume)")
     ap.add_argument("--strict", action="store_true",
                     help="exit 3 when a cell hit a tier deeper than its "
                          "profile allows")
@@ -3899,6 +4128,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.safety != DEFAULT_SAFETY or args.warm_chunk != DEFAULT_WARM_CHUNK:
             log("NOTE: 直跑模式不按容量折算，--safety / --warm-chunk 不起作用"
                 "（预热波仍按 --warm-chunk 分批发送，但不受容量上限约束）")
+    # continuation source (flat/tiered decided above).  A resumed run keeps
+    # the regime its waves were actually written under (mixing replay and
+    # dataset rounds into one ladder would stitch two hit depths into one
+    # curve); a fresh flat conversation run gets the mode matching its
+    # original requirement (每轮回放引擎自己的回应).
+    if args.continuation is None and args.resume:
+        args.continuation = (_resume_doc(args.resume)
+                             or {}).get("continuation") or "dataset"
+    if args.continuation is None:
+        args.continuation = "replay" if args.flat else "dataset"
+    if args.continuation == "replay" and not args.flat:
+        _die("--continuation replay 只适用于直跑：分层模式的 K 边界折算与"
+             "冷尾对照建立在数据集续写口径上，replay 会把命中深度整体加深"
+             "一轮，等这套折算跟上再放开")
+    if args.continuation == "replay" and args.turns < 2:
+        log("NOTE: --turns 1 没有上一轮可续；replay 对单轮直跑等同 dataset")
+
     args.capacity = _parse_capacity(args.capacity)
     resolve_coverage(args)          # scenarios vs manual lengths (see above)
 
@@ -3942,6 +4188,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if t != "device" and t not in have and not over.get(t)]
             if lack:
                 absent.append("%s 缺 %s" % (prof, "+".join(lack)))
+        if absent and not have:
+            # nothing was detected at all (offline, empty runs/): a refusal
+            # here would be a claim about hardware we never looked up
+            log("NOTE: 没有任何探测依据（%s）：不拒绝 --tiers，但容量未知的"
+                "格子会退回默认梯子；上线前先 --dry-run 或 --refresh-detect"
+                % args.capacity_source)
+            absent = []
         if absent:
             _die("这台引擎没有那些层（探测到 cache_layers=%s，容量来源 %s）："
                  "%s。没有对应硬件的部署线测出来只会是另一条线的复制；请用默认"
@@ -4014,7 +4267,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                  measured_prompt(wl), wl["prompt"],
                                  turns_of(wl), wl["decode"], max(1, fit)))
 
-    bad = degenerate_workloads(args.caps, args.workloads)
+    bad = degenerate_workloads(args.caps, args.workloads, flat_replay(args))
     args.unmatchable = {w["id"]: aligned for w, aligned in bad}
     if bad:
         chunk = int(args.caps["chunked_prefill_size"])
@@ -4203,11 +4456,121 @@ def main(argv: Optional[List[str]] = None) -> int:
             rows.append(row)
         return rows
 
+    def _conv_result_path(meas: Dict[str, Any], label: str) -> Path:
+        rp = str(meas.get("result_path") or "")
+        if not rp:
+            _die("续写链拿不到 %s 的 tokpress 结果文件（result_path 为空）："
+                 "下一轮的 prompt 尾就是这一轮的回吐，缺文件即断链" % label)
+        f = Path(rp)
+        return f if f.is_absolute() else ROOT / f
+
+    def _conv_check_replies(path: Path, ws: Dict[str, Any],
+                            n_dec: int) -> None:
+        """Every row must answer with EXACTLY --decode-tokens ids: the next
+        round's prompt is made of nothing else, so a short answer (early EOS)
+        or a lost stream is a broken experiment, not a shorter prompt."""
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:                       # noqa: BLE001
+            _die("续写链读不到结果文件 %s：%s" % (path, exc))
+        want = set(range(int(ws.get("offset", 0)),
+                         int(ws.get("offset", 0)) + int(ws["n"])))
+        seen = {int(sm.get("dataset_row", -1)): (sm.get("output_ids") or [])
+                for sm in (doc.get("samples") or [])
+                if int(sm.get("dataset_row", -1)) in want}
+        bad = ["row %d：%s" % (r, "无 output_ids（请求失败或引擎未回吐 token id）"
+                               if not seen.get(r) else
+                               "回了 %d 个 token，要求恰好 %d"
+                               % (len(seen[r]), n_dec))
+               for r in sorted(want)
+               if len(seen.get(r) or []) != n_dec]
+        if bad:
+            _die("replay 续写要求每轮恰好回吐 decode=%d 个 token：\n  %s\n"
+                 "最常见原因是实验 TOML 未开 ignore_eos（引擎提前停表）或流"
+                 "被中断。下一轮的前缀就是这些 token 本身，缺一个都不能测；"
+                 "context: %s" % (n_dec, "\n  ".join(bad[:8]), ws["label"]), 6)
+
+    def _run_flat_conv(ch: Dict[str, Any],
+                       chain_cells: List[str]) -> None:
+        """One purge, then warm->measure per cell, never purging in between.
+        Continuation files are threaded at run time: round t reads round t-1's
+        result (same row window), the recorded round reads the last warm
+        round.  Only the first cell's round-1 warm carries the gate (warm=0:
+        a hit there proves the purge lied) -- every other warm round is
+        EXPECTED to hit, that is what the chain pays nothing for."""
+        n_dec = int(args.workloads[ch["workload"]]["decode"])
+        for attempt in range(MAX_ATTEMPTS):
+            for cell in chain_cells:
+                per_cell.pop(cell, None)
+            if attempt:
+                prog.total_steps += 1 + len(ch["warms"]) + len(ch["waves"])
+                prog.total_rounds += len(ch["warms"]) + len(ch["waves"])
+                state["waves_total"] += len(ch["waves"])
+            _purge(ch["purge"], retry=bool(attempt))
+            dirty = False
+            for entry in ch["cells_seq"]:
+                sink: List[Dict[str, Any]] = []
+                prev: Dict[int, Path] = {}
+                for t, rsteps in enumerate(entry["rounds"], start=1):
+                    cur: Dict[int, Path] = {}
+                    for ws in rsteps:
+                        if ws.get("needs_cont"):
+                            src = prev.get(ws["offset"])
+                            if src is None:
+                                _die("internal：续写链第 %d 轮 offset %d 没有"
+                                     "上游结果可接" % (t, ws["offset"]))
+                            ws["continuation"] = [src]
+                        else:
+                            ws.pop("continuation", None)
+                        meas = run_step(args, ws)
+                        prog.done(True)
+                        log(_pline())
+                        if (meas.get("requests")
+                                and not args.allow_unproven
+                                and int(meas.get("unproven") or 0)
+                                == int(meas["requests"])):
+                            _die("预热轮（replay 链）全部归属 unavailable —— "
+                                 "引擎没有回传缓存字段，整条链的命中证据都会失明。"
+                                 "检查实验 TOML [run] capture_raw=\"first\" "
+                                 "与引擎的 cached_tokens_details。\n"
+                                 "context: %s" % ws["label"], 4)
+                        sink.append({"n": ws["n"], "offset": ws["offset"],
+                                     "ttft_mean_ms": meas.get("ttft_mean_ms"),
+                                     "requests": meas.get("requests"),
+                                     "tier_counts": meas.get("tier_counts"),
+                                     "false_hits": meas.get("false_hits"),
+                                     "analysis_path":
+                                         meas.get("analysis_path")})
+                        if meas.get("false_hits"):
+                            log("  冷重置后第 1 格预热报 %d 个命中（rows %s）"
+                                "—— 重置不彻底，整链重做"
+                                % (len(meas["false_hits"]),
+                                   meas["false_hits"][:8]))
+                            dirty = True
+                            break
+                        rp = _conv_result_path(meas, ws["label"])
+                        _conv_check_replies(rp, ws, n_dec)
+                        cur[ws["offset"]] = rp
+                    prev = cur
+                    if dirty:
+                        break
+                w = entry["wave"]
+                w["step"]["continuation"] = list(prev.values())
+                for cell in w["cells"]:
+                    _bucket(cell)["warm_runs"] = list(sink)
+                if dirty:
+                    break
+                _run_wave(w, kind="planned")
+            if not dirty:
+                break
+
     for ch in chains:
         chain_cells = [c for w in ch["waves"] for c in w["cells"]]
         warm_log: List[Dict[str, Any]] = []
         clean = False
-        for attempt in range(MAX_ATTEMPTS):
+        if ch.get("flat_conv"):
+            _run_flat_conv(ch, chain_cells)
+        for attempt in range(0 if ch.get("flat_conv") else MAX_ATTEMPTS):
             for cell in chain_cells:         # a discarded try stays in the
                 per_cell.pop(cell, None)     # log, never in the aggregates
             if attempt:

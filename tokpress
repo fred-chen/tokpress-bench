@@ -748,6 +748,14 @@ def build_parser(defaults: Dict[str, Any],
                         "tokpress dataset make)")
     p.add_argument("--dataset-offset", type=int, default=defaults["dataset_offset"],
                    help="start row for this run; request i uses row offset+i")
+    p.add_argument("--continuation", action="append", default=None,
+                   metavar="RESULT",
+                   help="replay a previous send's generated ids: request i "
+                        "prompts dataset row offset+i first --prompt-tokens "
+                        "ids PLUS the output_ids its ok sample recorded in "
+                        "RESULT (repeatable; maps merge by dataset row, every "
+                        "row of this window must be covered).  Requires "
+                        "--api generate, which streams output_ids")
     p.add_argument("--prompt-tokens", type=int, default=defaults["prompt_tokens"],
                    help="number of prompt token ids per request; must fit in a row")
     p.add_argument("--num-requests", type=int, default=defaults["num_requests"],
@@ -992,6 +1000,40 @@ class Sample:
     completion_tokens: Optional[int] = None
     completion_tokens_estimated: bool = False
 
+    # The ids the engine actually generated, accumulated across stream
+    # events.  This is what a continuation run replays as the next turn's
+    # prompt tail -- the model's own answer, not the dataset's.  Two dialects
+    # are folded: /generate streams per-chunk DELTAS; /v1/completions with
+    # return_token_ids streams per-chunk lists whose mode (delta vs
+    # cumulative -- `incremental_streaming_output`) is server config and is
+    # detected online from the second chunk (cumulative chunks repeat their
+    # predecessor as a prefix).
+    output_ids: List[int] = field(default_factory=list)
+    _ids_last: List[int] = field(default_factory=list, repr=False)
+    _ids_mode: Optional[str] = field(default=None, repr=False)
+
+    def record_delta_ids(self, cur: List[int]) -> None:
+        """Top-level output_ids: documented as per-chunk deltas."""
+        self.output_ids.extend(cur)
+
+    def record_choice_ids(self, cur: List[int]) -> None:
+        """choice.token_ids: mode unknown until the second chunk."""
+        if self._ids_mode == "cumulative":
+            self.output_ids = list(cur)
+        elif self._ids_mode == "delta":
+            self.output_ids.extend(cur)
+        elif not self.output_ids:
+            self.output_ids = list(cur)
+        else:
+            last = self._ids_last
+            if len(cur) >= len(last) and cur[:len(last)] == last:
+                self._ids_mode = "cumulative"
+                self.output_ids = list(cur)
+            else:
+                self._ids_mode = "delta"
+                self.output_ids.extend(cur)
+        self._ids_last = list(cur)
+
     # Only the engine-neutral total from the OpenAI-style usage block.
     # Per-tier attribution is deliberately NOT computed here.
     cached_tokens: Optional[int] = None
@@ -1029,6 +1071,7 @@ class Sample:
                 if self.tpot_s and self.tpot_s > 0 else None),
             "completion_tokens": self.completion_tokens,
             "completion_tokens_estimated": self.completion_tokens_estimated,
+            "output_ids": list(self.output_ids) or None,
             "cached_tokens": self.cached_tokens,
             "extras": self.extras,
             "content_events": self.content_events,
@@ -1129,6 +1172,38 @@ async def discover_model(client: httpx.AsyncClient, base: str,
     return "", "empty"
 
 
+def load_continuation_maps(paths: Sequence[str]) -> Dict[int, List[int]]:
+    """dataset_row -> the ids a previous send's model generated.
+
+    Only ok samples with recorded output_ids count; a row present in two
+    files keeps the later file's answer (the caller orders files oldest
+    first).  Empty/failed rows are NOT dropped silently -- the send loop
+    requires full window coverage and dies with the missing rows listed.
+    """
+    cont: Dict[int, List[int]] = {}
+    for raw_path in paths:
+        path = Path(raw_path)
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:                       # noqa: BLE001
+            raise SystemExit("--continuation: cannot read %s: %s"
+                             % (raw_path, exc))
+        got = 0
+        for sample in doc.get("samples") or []:
+            oids = sample.get("output_ids")
+            if not sample.get("ok") or not isinstance(oids, list) or not oids:
+                continue
+            cont[int(sample["dataset_row"])] = [int(x) for x in oids]
+            got += 1
+        if not got:
+            raise SystemExit(
+                "--continuation: %s has no recorded output_ids -- nothing "
+                "to replay. The generating run must have streamed its ids "
+                "back (kvpress --record-output-ids / return_token_ids, or "
+                "--api generate)" % raw_path)
+    return cont
+
+
 async def execute_one(client: httpx.AsyncClient, url: str, raw: bytes,
                       index: int, dataset_row: int, target: int,
                       args: argparse.Namespace,
@@ -1207,6 +1282,23 @@ async def execute_one(client: httpx.AsyncClient, url: str, raw: bytes,
                     sample.last_content_s = now_abs - t0
                     if sample.first_content_s is None:
                         sample.first_content_s = now_abs - t0
+
+                oids = evt.get("output_ids")
+                if isinstance(oids, list) and oids:
+                    try:
+                        sample.record_delta_ids([int(x) for x in oids])
+                    except (TypeError, ValueError):
+                        pass
+                for chn in (evt.get("choices") or []):
+                    if isinstance(chn, dict):
+                        tids = chn.get("token_ids")
+                        if isinstance(tids, list) and tids:
+                            try:
+                                sample.record_choice_ids(
+                                    [int(x) for x in tids])
+                            except (TypeError, ValueError):
+                                pass
+                        break
 
                 meta = evt.get("meta_info")
                 if isinstance(meta, dict):
@@ -1329,6 +1421,13 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
                                                        args.model)
             url = args.endpoint + ("/generate" if args.api == "generate"
                                    else "/v1/completions")
+            cont_map: Optional[Dict[int, List[int]]] = None
+            if args.continuation:
+                # the replayed ids come from the PREVIOUS run's result files
+                # (recorded via return_token_ids / /generate output_ids);
+                # this request's own API only has to accept id prompts,
+                # which both /v1/completions and /generate do
+                cont_map = load_continuation_maps(args.continuation)
             sem = asyncio.Semaphore(args.num_requests)
             started = time.perf_counter()
 
@@ -1340,14 +1439,32 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
                                     ids_sha256="")
                     try:
                         ids = dataset.row_prefix(index)
-                        ids_sha256 = dataset.row_prefix_sha256(index)
+                        sent_target = args.prompt_tokens
+                        if cont_map is not None:
+                            row = dataset.dataset_offset + index
+                            tail = cont_map.get(row)
+                            if not tail:
+                                raise SystemExit(
+                                    "--continuation: no recorded output_ids "
+                                    "for dataset row %d (the window "
+                                    "%d..%d must be fully covered by the "
+                                    "given result files)"
+                                    % (row, dataset.dataset_offset,
+                                       dataset.dataset_offset
+                                       + args.num_requests - 1))
+                            ids = ids + list(tail)
+                            sent_target = len(ids)
+                            ids_sha256 = sha256_bytes(
+                                np.asarray(ids, dtype=np.uint32).tobytes())
+                        else:
+                            ids_sha256 = dataset.row_prefix_sha256(index)
                         raw = make_payload(
                             ids, args.decode_tokens,
                             args, model)
                         sample = await execute_one(
                             client, url, raw, index,
                             dataset.dataset_offset + index,
-                            args.prompt_tokens, args,
+                            sent_target, args,
                             raw_writer=raw_writer)
                         sample.ids_sha256 = ids_sha256
                     except Exception as exc:

@@ -79,6 +79,11 @@ def tokspress_argv(run_cfg: Dict[str, Any], target: Dict[str, Any],
         argv += ["--api-key", str(target["api_key"])]
     if run_cfg.get("request_api") == "generate":
         argv += ["--api", "generate"]
+    # repeatable: one --continuation per previous-round result file
+    cont = run_cfg.get("continuation") or None
+    if cont:
+        for path in (cont if isinstance(cont, (list, tuple)) else [cont]):
+            argv += ["--continuation", str(path)]
     for key, flag in (("prompt_tokens", "--prompt-tokens"),
                       ("num_requests", "--num-requests"),
                       ("decode_tokens", "--decode-tokens"),

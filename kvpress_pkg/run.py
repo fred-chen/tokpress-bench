@@ -185,6 +185,16 @@ def run_experiment(experiment: Dict[str, Any], dry_run: bool = False,
     run_cfg["request_api"] = detection.request_api
     layer = str(run_cfg.get("cache_layer") or "device")
     extras = request_extras_for(adaptor, detection, run_cfg.get("request_extra"))
+    if run_cfg.get("record_output_ids") or run_cfg.get("continuation"):
+        # ask sglang to stream the generated ids alongside the text; a
+        # continuation run's whole prompt tail IS those ids, so they must
+        # exist -- and the run that PRODUCED them had to ask for them
+        if str(detection.engine or "").lower() != "sglang":
+            raise SystemExit(
+                "return_token_ids is an sglang request field; engine "
+                "detected as %s cannot record replayable output ids"
+                % (detection.engine or "unknown"))
+        extras.setdefault("return_token_ids", True)
     if extras:
         log("request extras: %s"
              % json.dumps(extras, ensure_ascii=False, sort_keys=True))

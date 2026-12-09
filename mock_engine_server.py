@@ -518,6 +518,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": {"message": "unrecognized request field(s)"}}, 400)
             return
         include_usage = bool(stream_opts.get("include_usage"))
+        # sglang dialect: return_token_ids streams the generated ids per
+        # chunk -- DELTA lists, or CUMULATIVE ones when the server runs with
+        # incremental_streaming_output.  tokpress must fold both.
+        want_ids = bool(body.get("return_token_ids"))
+        ids_cumulative = bool(CFG.get("ids_cumulative"))
         continuous = bool(stream_opts.get("continuous_usage_stats"))
         want_details = bool(body.get("return_cached_tokens_details"))
         if CFG.get("no_usage") and stream:
@@ -596,10 +601,14 @@ class Handler(BaseHTTPRequestHandler):
                                   "completion_tokens": sent},
                 }
             else:
+                choice = {"index": 0, "text": text, "finish_reason": None}
+                if want_ids:
+                    choice["token_ids"] = ([900000 + j for j in range(sent)]
+                                           if ids_cumulative else [900000 + i])
                 chunk = {
                     "id": rid, "object": "text_completion", "created": created,
                     "model": CFG["model"],
-                    "choices": [{"index": 0, "text": text, "finish_reason": None}],
+                    "choices": [choice],
                 }
             if continuous:
                 chunk["usage"] = self.usage(prompt_tokens, sent, cached, details, want_details)
@@ -700,6 +709,9 @@ def main() -> None:
                     help="omit streaming usage (non-stream requests keep usage)")
     ap.add_argument("--no-token-ids", action="store_true",
                     help="400 when a completion prompt is a list of token ids")
+    ap.add_argument("--ids-cumulative", action="store_true",
+                    help="stream token_ids as cumulative lists (sglang "
+                         "incremental_streaming_output)")
     ap.add_argument("--prompt-offset", type=int, default=0,
                     help="report len(ids)+N prompt tokens (simulates a server-added BOS)")
     ap.add_argument("--no-cache-details", action="store_true",
@@ -729,6 +741,7 @@ def main() -> None:
         "usage_details_on_hit_only": args.usage_details_on_hit_only,
         "no_loads": args.no_loads, "loads_running": args.loads_running,
         "no_token_ids": args.no_token_ids,
+        "ids_cumulative": args.ids_cumulative,
         "no_cache_details": args.no_cache_details,
         "prompt_offset": args.prompt_offset,
     })

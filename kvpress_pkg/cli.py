@@ -96,6 +96,15 @@ def build_parser() -> argparse.ArgumentParser:
                      help="label used in result and analysis file names")
     run.add_argument("--capture-raw", choices=("none", "first", "all"),
                      default=None, help="raw reply capture mode")
+    run.add_argument("--record-output-ids", action="store_true", default=None,
+                     help="ask the engine to stream the generated token ids "
+                          "and archive them per sample -- the material a "
+                          "later --continuation replays (sglang dialect)")
+    run.add_argument("--continuation", action="append", default=None,
+                     metavar="RESULT",
+                     help="replay the listed tokpress result files' "
+                          "output_ids as each request's prompt tail (pass "
+                          "once per file; requires the generate API)")
     run.add_argument("--cache-layer", choices=("device", "host", "storage"),
                      default=None,
                      help="after the run, place its KV in the given tier; "
@@ -368,6 +377,8 @@ _RUN_OVERRIDES = {
     "decode_tokens": "decode_tokens",
     "label": "label",
     "capture_raw": "capture_raw",
+    "continuation": "continuation",
+    "record_output_ids": "record_output_ids",
     "request_extra": "request_extra",
     "verify_dataset": "verify_dataset",
     "cache_layer": "cache_layer",

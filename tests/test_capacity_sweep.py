@@ -89,6 +89,8 @@ def _plan_args(**kw):
     a.mode = kw.get("mode", "scenario")
     a.profiles = kw.get("profiles", list(cs.AVAILABLE_PROFILES))
     a.concurrency = kw.get("concurrency", [1, 2, 4])
+    a.flat = kw.get("flat", False)
+    a.continuation = kw.get("continuation")
     a.warm_chunk = kw.get("warm_chunk", 8)
     a.repeats = kw.get("repeats", 1)
     a.settle = kw.get("settle", 5)
@@ -498,6 +500,29 @@ def _mk_meas(requests, false_hits=None, tiers=None):
             "samples": n, "warnings": [],
             "analysis_path": "runs/kvpress-fake.analysis.json",
             "result_path": None}
+
+
+def _replay_result(step, decode=128, tmp_path=None):
+    """A tokpress result file whose every row answered with exactly `decode`
+    ids -- what the replay chain threads into the next round's prompt."""
+    off = int(step.get("offset", 0))
+    n = int(step.get("n") or 0)
+    d = int(step.get("decode_tokens") or decode)
+    samples = [{"dataset_row": off + i, "ok": True,
+                "output_ids": [7_000_000 + (off + i) * 1000 + j
+                               for j in range(d)],
+                "prompt_tokens_target": int(step.get("prompt_tokens") or 0)}
+               for i in range(n)]
+    f = (tmp_path or cs.RUNS) / ("res-%s.json" % step["label"])
+    f.write_text(json.dumps({"samples": samples}), encoding="utf-8")
+    return str(f)
+
+
+def _mk_replay_meas(step, **kw):
+    m = _mk_meas(int(step["n"]), **kw)
+    if step.get("kind") == "warm":
+        m["result_path"] = _replay_result(step)
+    return m
 
 
 def test_main_clean_run_offline(tmp_path, monkeypatch):
@@ -999,6 +1024,126 @@ def test_checkpoint_run_writes_partial_json_per_chain(tmp_path, monkeypatch):
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert payload["partial"] is True and len(payload["cells"]) == 1
     assert not cs.checkpoint_run(a, "20261209-000002", []).exists()
+
+
+# ------------------------------------------------- replay conversation ----
+def _replay_plan(**kw):
+    kw.setdefault("flat", True)
+    kw.setdefault("turns", 2)
+    kw.setdefault("continuation", "replay")
+    kw.setdefault("profiles", ["live"])
+    kw.setdefault("concurrency", [1, 4, 6])
+    args = _plan_args(**kw)
+    # the round count lives on the WORKLOAD (resolve_coverage stamps it there
+    # in a real run); plan_chains reads turns_of(wl), not args.turns
+    for wl in args.workloads.values():
+        wl["turns"] = kw["turns"]
+    return cs.plan_chains(args, "s")
+
+
+def test_replay_flat_chains_the_whole_ladder_behind_one_reset():
+    chains = _replay_plan()
+    assert len(chains) == 1 and chains[0]["flat_conv"] is True
+    ch = chains[0]
+    assert [e["conc"] for e in ch["cells_seq"]] == [1, 4, 6]
+    assert [w["c"] for w in ch["waves"]] == [1, 4, 6]
+    assert all(w["in_place"] for w in ch["waves"])
+    steps = cs._flatten(chains)
+    kinds = [x["kind"] for x in steps]
+    assert kinds.count("control") == 1        # ONE purge for the ladder
+    assert kinds.count("warm") == 1 + 1 + 1   # chunk 8: each cell one step
+    assert kinds.count("measure") == 3
+    labels = [x["label"] for x in steps if x.get("label")]
+    assert len(labels) == len(set(labels)), "labels must be unique"
+    # the gate: only the chain's first warm round may claim "nothing here
+    # may hit" -- every other round expects (and pays for) restores
+    first = ch["cells_seq"][0]["rounds"][0][0]
+    assert first["warm"] == 0 and "gate" not in first
+    for st in [s for e in ch["cells_seq"][1:] for r in e["rounds"]
+               for s in r]:
+        assert st.get("gate") == "none"
+
+
+def test_replay_rounds_slice_the_previous_answer_and_chain_by_offset():
+    ch = _replay_plan(turns=3, concurrency=[10], warm_chunk=8)[0]
+    entry = ch["cells_seq"][0]
+    r1, r2 = entry["rounds"]
+    # round 1: pure dataset slice, no continuation
+    assert all("continuation" not in st and not st.get("needs_cont")
+               for st in r1)
+    # round 2: slice = round-1 total (56000), sent total = 56700, continues
+    for st in r2:
+        assert st["needs_cont"] and st["gate"] == "none"
+        assert st["slice_tokens"] == 56000
+        assert st["prompt_tokens"] == 56700
+    # chunked windows pair by offset: the executor feeds round-2 chunk i
+    # the round-1 result covering the SAME rows
+    assert [st["offset"] for st in r1] == [st["offset"] for st in r2]
+
+
+def test_replay_chain_prices_only_the_frontier_growth():
+    args = _plan_args(flat=True, turns=2, continuation="replay",
+                      profiles=["live"], concurrency=[1, 4, 8])
+    for wl in args.workloads.values():
+        wl["turns"] = 2
+    chains = cs.plan_chains(args, "s")
+    cells = [{"cell": "c%d" % c, "conc": c, "workload": "coding"}
+             for c in (1, 4, 8)]
+    cost = cs.plan_cost(args, cells, chains)
+    assert cost["purges"] == 1 and cost["naive_purges"] == 3
+    assert cost["cold_rows"] == 8            # 1 + 3 + 4: the frontier
+    assert cost["hit_rows"] > 0              # re-walked rows come back warm
+
+
+def test_dataset_flat_keeps_the_legacy_per_cell_reset():
+    args = _plan_args(flat=True, turns=2, continuation="dataset",
+                      profiles=["live"], concurrency=[1, 4])
+    chains = cs.plan_chains(args, "s")
+    assert all(not ch.get("flat_conv") for ch in chains)
+    assert len(chains) == 2                  # one chain per cell, as before
+    kinds = [x["kind"] for x in cs._flatten(chains)]
+    assert kinds.count("control") == 2
+
+
+def test_replay_hit_material_is_one_generation_deeper():
+    wl = {"prompt": 8193, "decode": 128, "turns": 2}
+    assert cs.hit_prefix(wl) == 8193
+    assert cs.hit_prefix(wl, replay=True) == 8321
+    caps = {"chunked_prefill_size": 8192, "page_size": 64}
+    assert cs.degenerate_workloads(caps, {"w": wl})          # dataset: dead
+    assert cs.degenerate_workloads(caps, {"w": wl}, replay=True) == []
+    # replay writes the answer too, so the same prefix is no longer a zero
+    # ruler: the recorded round CAN hit its own chunked prefix
+
+
+def test_resume_refuses_to_mix_replay_and_dataset_continuation(tmp_path):
+    doc = {"schema": cs.SCHEMA, "stamp": "S", "endpoint": "http://e",
+           "flat": True, "safety": 0.9, "turns": 2,
+           "capacities": {"device_tokens": 262144.0, "host_tokens": 524352.0,
+                          "storage_tokens": None, "version": "0.5.20"},
+           "cells": {"c": {"cell": "c", "profile": "live", "conc": 1,
+                           "workload": None, "rep_kinds": ["wave"],
+                           "measure": {"requests": 1,
+                                       "prompt_tokens": 16513}}}}
+    path = tmp_path / "e2e-capacity-S.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    a = _salv_args()                      # flat live run on http://e
+    a.resume = str(path)
+    a.continuation = "replay"             # the new default for fresh runs
+    with pytest.raises(SystemExit):
+        cs.load_resume(a)
+
+
+def test_checkpoint_records_the_continuation_regime(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    a = _salv_args()
+    a.continuation = "replay"
+    out = cs.checkpoint_run(a, "20261210-000000", [
+        {"cell": "x", "profile": "live", "conc": 1, "workload": "w",
+         "warm_target": 1, "warm_runs": [], "rep_kinds": ["wave"],
+         "hits": 1, "measure": {"requests": 1}}])
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["continuation"] == "replay"
 
 
 def test_dry_run_previews_ladder_and_bands_and_sends_nothing(tmp_path,
@@ -1960,7 +2105,7 @@ def test_flat_run_reports_without_tier_claims(tmp_path, monkeypatch):
     def fake_run(args, step):
         if step["kind"] == "control":
             return {}
-        return _mk_meas(step["n"], tiers=["miss"] * step["n"])
+        return _mk_replay_meas(step, tiers=["miss"] * step["n"])
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     rc = cs.main(["--endpoint", "http://ai4090:30000",
@@ -1975,10 +2120,11 @@ def test_flat_run_reports_without_tier_claims(tmp_path, monkeypatch):
     assert "引擎现状（仅作记录" in md
     assert "**直跑**" in md                        # flat verdict
     assert "容量推算依据" not in md               # no tier claim made
-    assert "执行策略：**逐格冷重置**" in md        # nothing could be reused
+    assert "执行策略：**replay 链**" in md        # one purge serves the ladder
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json")
                           ).read_text(encoding="utf-8"))
     assert doc["flat"] is True and doc["profiles"] == ["live"]
+    assert doc["continuation"] == "replay"
 
 
 def test_legacy_payloads_normalise_to_the_current_vocabulary(tmp_path,
@@ -2950,8 +3096,8 @@ def test_dry_plan_shows_the_rounds_it_will_send(tmp_path, monkeypatch,
 
 def test_section5_explains_the_conversation_and_its_bias(tmp_path, monkeypatch):
     """A reader of the report must be able to tell what was actually sent: how
-    many rounds, which one is recorded, how much of it can hit, and in which
-    direction the dataset-continuation approximation biases the result."""
+    many rounds, which one is recorded, what the tail continues from, and (for
+    the dataset-continuation regime) which way the approximation errs."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     args = _render_args()
@@ -2959,12 +3105,19 @@ def test_section5_explains_the_conversation_and_its_bias(tmp_path, monkeypatch):
     wl = _convo(turns=2, prompt=56000, decode=700)
     wl.update({"id": "coding", "scenario": "coding"})
     args.workloads = {"coding": wl}
+    args.continuation = "dataset"
     md = cs.render_markdown(args, "S", _cells(), {})
     assert "每格是一场 2 轮对话" in md
     assert "只有第 2 轮被记录" in md
     assert "M+(K-2)N" in md                      # what may hit at all
     assert "比真对话保守一个 N" in md             # and which way it errs
-    assert "return_token_ids" in md              # how to close the gap
+    args.continuation = "replay"
+    args.flat = True                             # replay exists only flat
+    md = cs.render_markdown(args, "S", _cells(), {})
+    assert "引擎上一轮实际回吐的那 N 个" in md      # replay: the engine's own answer
+    assert "return_token_ids" in md              # ids really came from the wire
+    assert "命中深度 = 整个请求前缀" in md          # one full generation deeper
+    assert "比真对话保守一个 N" not in md           # the bias is gone
     assert "×2 轮（记录第 2 轮，前缀 56700）" in md
     # a single-round run says none of this (its numbers mean the old thing)
     args1 = _render_args()
@@ -3001,16 +3154,21 @@ def test_flat_two_turn_run_end_to_end(tmp_path, monkeypatch):
         if step["kind"] == "control":
             return {"cleared": True}
         seen.append((step["kind"], step.get("turn"),
-                     step.get("prompt_tokens")))
+                     step.get("prompt_tokens"),
+                     bool(step.get("continuation"))))
         if step["kind"] == "measure":
             return _mk_meas(step["n"], tiers=["device"] * step["n"])
-        return _mk_meas(step["n"])
+        return _mk_replay_meas(step)
 
     monkeypatch.setattr(cs, "run_step", fake)
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--concurrency", "1,4"]) == 0
-    assert seen == [("warm", 1, 8193), ("measure", 2, 8321),
-                    ("warm", 1, 8193), ("measure", 2, 8321)]
+    # replay chain: ONE purge serves both cells (the seen list has no second
+    # purge because controls are not logged -- the checkpoint below proves it),
+    # every round-2 step -- recorded round included -- continues from the
+    # round-1 result of ITS OWN cell
+    assert seen == [("warm", 1, 8193, False), ("measure", 2, 8321, True),
+                    ("warm", 1, 8193, False), ("measure", 2, 8321, True)]
     js = sorted(tmp_path.glob("e2e-capacity-*.json"))[-1]
     doc = json.loads(js.read_text(encoding="utf-8"))
     assert doc["turns"] == 2 and doc["flat"] is True
@@ -3022,7 +3180,8 @@ def test_flat_two_turn_run_end_to_end(tmp_path, monkeypatch):
     md = js.with_suffix(".md").read_text(encoding="utf-8")
     assert "×2 轮（记录第 2 轮，前缀 8321）" in md
     assert "每格是一场 2 轮对话" in md
-    assert "比真对话保守一个 N" in md
+    assert "引擎上一轮实际回吐的那 N 个" in md      # replay: real answers
+    assert "格间不清缓存" in md
 
 
 def test_resume_inherits_the_round_count(tmp_path, monkeypatch, capsys):
@@ -3034,7 +3193,7 @@ def test_resume_inherits_the_round_count(tmp_path, monkeypatch, capsys):
     def fake(args, step):
         if step["kind"] == "control":
             return {"cleared": True}
-        return _mk_meas(step["n"], tiers=["device"] * step["n"])
+        return _mk_replay_meas(step, tiers=["device"] * step["n"])
 
     monkeypatch.setattr(cs, "run_step", fake)
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
@@ -3085,7 +3244,7 @@ def _fake_engine(monkeypatch, hits=True):
         if step["kind"] == "measure":
             n = step["n"]
             return _mk_meas(n, tiers=(["device"] * n if hits else ["miss"] * n))
-        return _mk_meas(step["n"])
+        return _mk_replay_meas(step)
     monkeypatch.setattr(cs, "run_step", fake)
 
 
