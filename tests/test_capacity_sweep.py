@@ -2582,7 +2582,16 @@ def test_device_plus_storage_is_refused_with_a_way_forward(capsys):
     assert "--compare" in out                      # and it says what to do
 
 
-def test_tiers_takes_plus_sets_and_commas_and_rejects_noise(capsys):
+def test_tiers_takes_plus_sets_and_commas_and_rejects_noise(tmp_path,
+                                                            monkeypatch,
+                                                            capsys):
+    # offline probe falls back to the newest detect in runs/ from ANY
+    # endpoint; an in-flight real sweep writing wave files there must not
+    # decide this test's engine layers (2026-12-10: ai4090's files, which
+    # report no storage, made the tiers check refuse "fictionally")
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+
     def header(tiers):
         assert cs.main(["--endpoint", "http://e:1", "--dry-plan",
                         "--tiers", tiers, "--prompt-tokens", "1024"]) == 0
