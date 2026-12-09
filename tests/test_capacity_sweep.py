@@ -2534,3 +2534,38 @@ def test_section0_says_shared_waves_are_one_measurement(tmp_path, monkeypatch):
     assert "同一次实测" in md and "不是没测到" in md
     assert "c1、c8" in md
     assert "c64" in md                       # and it names where they diverge
+
+
+def test_section0_separates_keeping_prefixes_from_serving_concurrency(
+        tmp_path, monkeypatch):
+    """"K=255 ≥ 128" reads as "c128 is covered".  It is not: K counts prefixes
+    a deployment can KEEP, while a wave of C conversations needs C working sets
+    in HBM at the same instant (and with rounds, the previous round's branch is
+    still resident).  The report must state the serving ceiling, or the reader
+    blames the engine for arithmetic."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    args.caps = {"device_tokens": 798848.0, "host_tokens": 1597728.0,
+                 "storage_tokens": None, "cache_layers": ("device", "host")}
+    wl = _convo(turns=2, prompt=8193, decode=128)
+    wl.update({"id": "len8193xd128-t2", "scenario": None})
+    args.workloads = {"len8193xd128-t2": wl}
+    args.per_request_tokens = cs.row_footprint(wl)
+    md = cs.render_markdown(args, "S", _cells(), {})
+    assert "K 是「存得住多少前缀」，不是「能同时跑多少并发」" in md
+    assert "每场对话约 **16898 tok**" in md       # 2 x (8321 prefix + 128 in flight)
+    assert "同时约 47 路" in md                   # 798848 / 16898
+    assert "attention 只能在 HBM 上跑" in md
+    assert "全覆盖" not in md                     # the misleading claim is gone
+    # one round: the hit branch IS the running branch, so no doubling
+    args1 = _render_args()
+    args1.caps = dict(args.caps)
+    one = _convo(turns=1, prompt=8193, decode=128)
+    one.update({"id": "len8193xd128", "scenario": None})
+    args1.workloads = {"len8193xd128": one}
+    args1.per_request_tokens = cs.row_footprint(one)
+    md1 = cs.render_markdown(args1, "S", _cells(), {})
+    # one round costs prefix + its own decode: 8193 + 128 = 8321 -> 96 rows
+    assert "每场对话约 **8321 tok**" in md1
+    assert "同时约 96 路" in md1

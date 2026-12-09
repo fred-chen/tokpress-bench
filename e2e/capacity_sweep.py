@@ -1147,8 +1147,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                 k = _profile_k(args, profile, max(args.concurrency), pr)
                 ktxt = "不限" if k is None else str(k)
                 if k is not None and k >= max(args.concurrency):
-                    ktxt = "%d（≥ 最大并发 %d，全覆盖）" % (k,
-                                                    max(args.concurrency))
+                    ktxt = "%d（前缀存得下；**同时能跑几路是另一回事**，见下）" \
+                        % (k,)
                 full = _full_served_upto(cells, wid, profile,
                                          args.concurrency)
             top = _find_any(cells, wid, profile)
@@ -1225,6 +1225,27 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         A(lines, "")
         A(lines, "安全系数 %.2f（留出引擎自身开销与在飞 KV 的余量）。K 是**"
           "预热目标**；实测命中数见 §4，越界即标 ⚠。" % args.safety)
+        # K answers "how many prefixes can this deployment KEEP".  It is NOT
+        # the concurrency it can SERVE: a wave of C conversations needs C
+        # working sets resident in HBM at the same instant, and with a
+        # conversation the previous round's branch is still in the tree taking
+        # room as well.  A bigger L2 cannot lift that -- attention runs on HBM,
+        # so a host hit only counts once it has been copied back.  Say the
+        # number out loud, or a reader takes "K=255 ≥ 128" to mean c128 is safe.
+        row_tk = max((row_footprint(w) for w in args.workloads.values()),
+                     default=0)
+        dev = (args.caps or {}).get("device_tokens")
+        if dev and row_tk:
+            conv_tk = row_tk * (2 if max(
+                (turns_of(w) for w in args.workloads.values()),
+                default=1) >= 2 else 1)
+            A(lines, "- **K 是「存得住多少前缀」，不是「能同时跑多少并发」**。一次并发 "
+                  "C 的波要在 HBM 里同时放下 C 份正在跑的对话工作集；多轮形态下上一"
+                  "轮那条分支也还在树里占位 ⇒ 每场对话约 **%d tok** ⇒ 这台引擎**同时约"
+                  " %d 路**（HBM 共 %s tok）。C 超过它，必然有请求重算，**L2 开到多大都"
+                  "救不了**：L2 决定「存不存得住」，而 attention 只能在 HBM 上跑，host 的"
+                  "命中必须先搬回 HBM 才算数。实测拐点见 §4。"
+                  % (conv_tk, int(dev // conv_tk), _thousands(int(dev))))
         A(lines, "")
     unm = getattr(args, "unmatchable", None) or {}
     unm = {w: a for w, a in unm.items() if w in args.workloads}
