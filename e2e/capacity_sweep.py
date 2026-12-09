@@ -2259,8 +2259,8 @@ def write_index(stamp: str) -> Path:
                                           "tiers": list(v["tiers"]),
                                           "missing": list(v.get("missing")
                                                           or [])}
-                                      for k, v in PROFILES.items()})
-    rs.portal(RUNS, cb.HTML_CSS)
+                                      for k, v in PROFILES.items()},
+                        home_switcher=rs.switcher_bar("home"))
     return centre
 
 
@@ -2322,7 +2322,8 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
     log("[capacity] report : %s" % out_md.with_suffix(".html"))
     log("[capacity] data   : %s" % out_json)
     log("[capacity] centre : %s" % index)
-    log("[capacity] portal : %s" % (RUNS / rs.HOME_FILE))
+    log("[capacity] home   : %s  (文件索引：点一行进对应页面)"
+        % (RUNS / rs.HOME_FILE))
     return out_json
 
 

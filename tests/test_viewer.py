@@ -100,7 +100,8 @@ def test_catalogue_covers_both_series_and_skips_compare(runs):
 
 
 def test_both_pages_ship_without_data(runs):
-    for series, page in (("capacity", "capacity-index.html"),
+    for series, page in ((None, "index.html"),
+                         ("capacity", "capacity-index.html"),
                          ("benefit", "cache-benefit.html")):
         paths = vw.write_page(runs, series, css="body{}",
                               switcher='<div class="series">nav</div>')
@@ -112,6 +113,13 @@ def test_both_pages_ship_without_data(runs):
         assert "report-catalogue.json" in html  # it reads the catalogue
         assert 'class="series"' in html
         assert html.count("<script>") == 2
+        if series is None:
+            # the home page is a single-click index: its markup has no
+            # multi-select widgets (the renderer still knows how to draw them)
+            assert "<button id=load" not in html
+            assert "<section id=out" not in html
+            assert "<button id=clear" not in html
+            assert "data-sort=time_desc" in html and "data-series=" in html
     # stable aliases exist next to the canonical names
     assert (runs / "capacity-viewer.html").is_file()
     assert (runs / "benefit-viewer.html").is_file()
@@ -240,6 +248,39 @@ def test_the_renderers_actually_draw_payloads(runs):
     assert labels["device"] == "仅 HBM（device）"
     assert labels["live"] == "当前部署（未分层）"
     assert labels["liveLeak"] == 0        # a line with every tier leaks nothing
+
+
+def test_home_list_sorts_filters_and_links_into_the_right_page(runs):
+    """Default order newest-first, sort buttons reorder, filter/search narrow,
+    and every row points at that file's own series page with `?run=`."""
+    node = subprocess.run(["sh", "-c", "command -v node"], capture_output=True,
+                          text=True)
+    if node.returncode != 0 or not node.stdout.strip():
+        pytest.skip("node not installed")
+    page = vw.write_page(runs, None, css="body{}")["index.html"]
+    got = subprocess.run(
+        ["node", str(ROOT / "tests" / "tools" / "render_smoke.js"), str(page),
+         str(runs / "e2e-capacity-C1-a100-l1-l2.json"),
+         str(runs / "e2e-cache-benefit-B1.json")],
+        capture_output=True, text=True, timeout=120)
+    assert got.returncode == 0, got.stderr[-1200:]
+    line = lambda tag: json.loads(
+        [ln for ln in got.stdout.splitlines() if ln.startswith(tag + " ")][0]
+        [len(tag) + 1:])
+    route = line("SMOKE_ROUTE")
+    assert route["capacity"] == "capacity-index.html"
+    assert route["benefit"] == "cache-benefit.html"
+    assert route["mixed"] is None            # mixed set stays on the home page
+    order = line("SMOKE_LIST")
+    assert order["default_order"][0] == "e2e-cache-benefit-c.json"   # newest
+    assert order["oldest_first"][0] == "e2e-capacity-b.json"
+    assert order["only_benefit"] == ["e2e-cache-benefit-c.json"]
+    assert order["search_a"] == ["e2e-capacity-a.json"]
+    assert order["link_capacity"] == "capacity-index.html?run=e2e-capacity-b.json"
+    assert order["link_benefit"] == (
+        "cache-benefit.html?run=e2e-cache-benefit-c.json")
+    # and the home page really renders rows from a catalogue file
+    assert "renderHomeList" in str(page.read_text(encoding="utf-8"))
 
 
 def test_same_scenario_wins_over_a_changed_workload_id(tmp_path):

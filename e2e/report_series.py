@@ -1,9 +1,11 @@
 """report_series — 报告中心里并列的报告系列（cache_benefit 与 capacity_sweep 共用）。
 
-两份 e2e 报表是**并列**关系：同一台 http.server（根目录 runs/）下，
-`index.html`（缓存收益阶梯）与 `capacity-index.html`（容量阶梯）各有中心页，
-页面顶部用同一组切换按钮直达对方。本模块只放两边都需要、又不该互相 import
-的公共件：系列清单、容量系列的磁盘发现、切换按钮与历史表渲染、中心页外壳。
+两份 e2e 报表是**并列**关系：同一台 http.server（根目录 runs/）下各有数据
+浏览器页（`capacity-index.html` 容量阶梯、`cache-benefit.html` 缓存收益阶梯），
+页面顶部用同一组切换按钮直达对方；`index.html` 是统一入口——直接在首页选数据
+文件，按 payload 类型转到对应系列的页面（见 e2e/viewer.py），不再是两选一的菜单。
+本模块只放两边都需要、又不该互相 import 的公共件：系列清单、容量系列的磁盘发现、
+切换按钮与历史表渲染。
 """
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -84,63 +86,13 @@ def collect_capacity_runs(runs_dir: Path) -> List[Dict[str, Any]]:
     return _scan(runs_dir, [CAPACITY_PREFIX])
 
 
-def portal(runs_dir: Path, css: str) -> Path:
-    """The landing page at `/` (index.html): one card per e2e report
-    series -- what it measures, which script writes it, how many runs exist
-    and a direct link to the newest one.  Adding a third e2e script means
-    adding one SERIES entry; this page and the switcher pick it up."""
-    cards = []
-    for entry in SERIES:
-        runs = (_scan(runs_dir, [entry["prefix"]])
-                if entry["prefix"] != CAPACITY_PREFIX
-                else collect_capacity_runs(runs_dir))
-        if entry["prefix"] == "e2e-cache-benefit-":
-            runs = collect_benefit(runs_dir)
-        latest = runs[0] if runs else None
-        body = ("<div class='meta'>暂无运行 · 跑一次 <code>%s</code> 就会出现在这里</div>"
-                % html_mod.escape(entry["script"]) if not latest else
-                "<div class='meta'>共 %d 次运行 · 最近 <code>%s</code> · <code>%s</code><br>"
-                "%s</div>"
-                % (len(runs), html_mod.escape(latest["stamp"]),
-                   html_mod.escape(str(latest["endpoint"])),
-                   html_mod.escape(latest["detail"])))
-        links = ("<div class='banner'><a href='./%s'>进入%s中心</a></div>"
-                 % (html_mod.escape(entry["index"]),
-                    html_mod.escape(entry["label"])))
-        if latest and latest["runs_html"].is_file():
-            links += ("<div class='meta'>最新明细：<a href='./%s'>HTML</a>"
-                      " · <a href='./%s' download>md</a> · "
-                      "<a href='./%s' download>json</a></div>"
-                      % (html_mod.escape(latest["runs_html"].name),
-                         html_mod.escape(latest["runs_md"].name),
-                         html_mod.escape(latest["runs_json"].name)))
-        cards.append("<div class='card'><h2>%s</h2>%s%s</div>"
-                     % (html_mod.escape(entry["label"]),
-                        html_mod.escape(entry["desc"]), body + links))
-    doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
-           "<meta name=viewport content='width=device-width,initial-scale=1'>"
-           "<title>e2e 报告首页</title><style>%s"
-           ".card{border:1px solid #d0d7de;border-radius:12px;padding:6px "
-           "18px 14px;margin:18px 0;background:#fff}"
-           ".card h2{margin-top:14px;border-left:4px solid #2f6feb;"
-           "padding-left:10px}"
-           "@media (prefers-color-scheme:dark){.card{border-color:#30363d;"
-           "background:#111826}}</style></head>"
-           "<body><h1>e2e 报告首页</h1>"
-           '<div class="meta">同一台 http.server（根目录 <code>runs/</code>）'
-           "上的 %d 类报告，点击进入各自中心页查看明细与历史 · 生成于 %s"
-           "</div>%s</body></html>"
-           % (css, len(SERIES), time.strftime("%Y-%m-%d %H:%M:%S"),
-              "".join(cards)))
-    path = runs_dir / HOME_FILE
-    path.write_text(doc, encoding="utf-8")
-    return path
-
-
 def switcher_bar(active: str) -> str:
     """Top-of-page pill bar linking every report series; the active series
     renders as a highlighted, non-clickable pill."""
-    pills = ['<a class="home" href="./index.html">报告首页</a>']
+    if active in ("", "home", HOME_FILE):
+        pills = ['<span class="on">报告首页</span>']
+    else:
+        pills = ['<a class="home" href="./index.html">报告首页</a>']
     for s in SERIES:
         if s["key"] == active:
             pills.append('<span class="on">%s</span>'

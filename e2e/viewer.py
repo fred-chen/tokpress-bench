@@ -13,13 +13,16 @@ and tomorrow's runs, and any number of them side by side.
 
 Two series, one catalogue
 -------------------------
+    runs/index.html                the loader at `/` (any series)
     runs/report-catalogue.json     what exists (rewritten after every run)
     runs/capacity-index.html       capacity sweeps   (e2e/capacity_sweep.py)
     runs/cache-benefit.html        cache benefit     (e2e/cache_benefit.py)
 
-Each page filters the catalogue by its own series; the JS also dispatches on the
-payload's `schema`, so loading a payload of the other series from a page just
-renders it with the right renderer.
+The home page has no per-series buttons: you pick data files there, and it
+dispatches on the payload's `schema` -- one series goes straight to that
+series' page (`?runs=` preselected), a mixed set is drawn on the home page
+itself.  The series pages filter the catalogue by their own series, and their
+renderer also accepts a payload of the other series.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 CATALOGUE_NAME = "report-catalogue.json"
+HOME_NAME = "index.html"
 
 # (series id, payload prefixes, schema prefixes)
 SERIES: List[Dict[str, Any]] = [
@@ -234,6 +238,15 @@ button:disabled { opacity: .45; cursor: default; }
 .empty { border: 1px dashed #c6cfda; border-radius: 10px; padding: 26px;
          text-align: center; color: #6a737d; background: #fbfcfe; }
 td.num { font-variant-numeric: tabular-nums; }
+.bar .sep { color: #8a93a0; font-size: .86em; margin: 0 2px 0 10px; }
+.bar input { padding: 5px 8px; border: 1px solid #b8c2d0; border-radius: 6px;
+             font: inherit; min-width: 180px; }
+button.sbtn.on, button.fbtn.on { background: #2f6feb; border-color: #2f6feb;
+             color: #fff; }
+#picker table td, #picker table th { white-space: nowrap; }
+#picker tr.frow { cursor: pointer; }
+#picker tr.frow:hover td { background: #f2f6ff; }
+#picker tr.frow:focus-within td { background: #f2f6ff; }
 """
 
 _JS = r"""
@@ -245,7 +258,8 @@ const LAYER_COLORS = { miss: "#6a737d", device: "#d1495b",
                        "device+host+storage": "#8250df", mixed: "#8250df",
                        live: "#6a737d" };
 const DASHES = ["", "6,4", "2,3", "10,3,2,3"];
-const STATE = { catalogue: null, runs: [],
+const STATE = { catalogue: null, runs: [], files: [],
+                sort: "time_desc", filterSeries: "", q: "",
                 profileMeta: window.__PROFILE_META__ || null };
 
 const $ = (id) => document.getElementById(id);
@@ -274,6 +288,15 @@ const setStatus = (s) => { $("status").textContent = s || ""; };
 function seriesOf(doc) {
   return String(doc.schema || "").indexOf("capacity-sweep") >= 0
     ? "capacity" : "benefit";
+}
+function seriesPage(series) {
+  return (window.__PAGES__ || {})[series] || null;
+}
+function routeTarget(runs) {
+  /* the home page has no per-series buttons: a set of one kind goes straight
+     to that series' page, a mixed set is drawn here instead */
+  const kinds = [...new Set(runs.map((r) => r.series))];
+  return kinds.length === 1 ? seriesPage(kinds[0]) : null;
 }
 function profMeta(key) {
   const m = STATE.profileMeta || {};
@@ -392,6 +415,98 @@ function badge(run) {
   if ((run.turns || 1) > 1) t += '<span class="tag">' + run.turns + " 轮</span>";
   return t;
 }
+const SORT_KEYS = ["time_desc", "time_asc", "name", "series"];
+
+function fileOrder(runs, sort) {
+  /* newest first by default; mtime is "YYYY-mm-dd HH:MM:SS" so it sorts as text */
+  const time = (r) => String(r.mtime || "");
+  const cmp = {
+    time_desc: (a, b) => time(b).localeCompare(time(a)),
+    time_asc: (a, b) => time(a).localeCompare(time(b)),
+    name: (a, b) => String(a.file).localeCompare(String(b.file)),
+    series: (a, b) => String(a.series).localeCompare(String(b.series)) ||
+      time(b).localeCompare(time(a)),
+  }[sort];
+  return runs.slice().sort(cmp || ((a, b) => time(b).localeCompare(time(a))));
+}
+function fileFilter(runs, opts) {
+  const needle = String((opts || {}).q || "").trim().toLowerCase();
+  const series = (opts || {}).series || "";
+  return runs.filter((r) => (series ? r.series === series : true) &&
+    (!needle || ((r.file + " " + (r.label || "") + " " + (r.stamp || ""))
+      .toLowerCase().indexOf(needle) >= 0)));
+}
+function openURL(run) {
+  /* one file -> the page of its own series, preselected */
+  const page = seriesPage(run.series);
+  return page ? page + "?run=" + encodeURIComponent(run.file) : null;
+}
+function homeRows() {
+  return fileOrder(fileFilter(STATE.files || [], {
+    series: STATE.filterSeries, q: STATE.q }), STATE.sort);
+}
+function markButtons() {
+  document.querySelectorAll("[data-sort]").forEach((b) => {
+    b.classList.toggle("on", b.getAttribute("data-sort") === STATE.sort);
+  });
+  document.querySelectorAll("[data-series]").forEach((b) => {
+    b.classList.toggle("on",
+      (b.getAttribute("data-series") || "") === (STATE.filterSeries || ""));
+  });
+}
+function concRange(run) {
+  /* a file index does not need the whole concurrency ladder: first..last plus
+     the count, with the full list in the tooltip */
+  const cs = run.concurrency || [];
+  const full = cs.map((c) => "c" + c).join(",");
+  if (cs.length <= 2) return esc(full);
+  return '<span title="' + esc(full) + '">c' + cs[0] + "…c" +
+    cs[cs.length - 1] + "（" + cs.length + " 档）</span>";
+}
+function renderHomeList() {
+  const rows = homeRows();
+  const total = (STATE.files || []).length;
+  if (!rows.length) {
+    $("picker").innerHTML = '<p class="hint">' + (total
+      ? "没有符合筛选条件的文件。"
+      : "暂无运行：跑一次对应的 e2e 脚本之后，数据文件会出现在这里。") +
+      "</p>";
+  } else {
+    let h = "<table><thead><tr><th>修改时间</th><th>类别</th>" +
+      "<th>数据文件</th><th>系列名</th><th>并发档</th><th>格数</th>" +
+      "</tr></thead><tbody>";
+    rows.forEach((run) => {
+      const href = openURL(run);
+      h += '<tr class="frow" data-href="' + esc(href || "") + '"' +
+        ' tabindex=0><td>' + esc(run.mtime || "") + "</td><td>" +
+        badge(run) + '</td><td><a href="' + esc(href || "#") + '"><code>' +
+        esc(run.file) + "</code></a></td><td>" +
+        esc(run.label || run.stamp) + "</td><td>" + concRange(run) +
+        '</td><td class="num">' + (run.cells || 0) + "</td></tr>";
+    });
+    h += "</tbody></table>" +
+      '<p class="hint">点一行即进入该文件对应的页面（容量阶梯 → 容量页，' +
+      "缓存收益 → 收益页）；到那边可以再勾选多个文件做对比。排序/筛选只" +
+      "影响本列表。</p>";
+    $("picker").innerHTML = h;
+    document.querySelectorAll("#picker tr.frow").forEach((tr) => {
+      const href = tr.getAttribute("data-href");
+      tr.addEventListener("click", (ev) => {
+        if (!href || (ev.target.closest && ev.target.closest("a"))) return;
+        location.href = href;
+      });
+      tr.addEventListener("keydown", (ev) => {
+        if (href && ev.key === "Enter") location.href = href;
+      });
+    });
+  }
+  markButtons();
+  const st = $("status");
+  if (st) {
+    st.textContent = "共 " + total + " 个数据文件" +
+      (rows.length === total ? "" : "（筛出 " + rows.length + " 个）");
+  }
+}
 function renderPicker(runs) {
   if (!runs || !runs.length) {
     $("picker").innerHTML = '<p class="hint">暂无运行：跑一次对应的 e2e 脚本' +
@@ -421,7 +536,12 @@ async function refreshCatalogue() {
   try {
     const cat = await jget(CATALOGUE + "?t=" + Date.now());
     STATE.catalogue = cat;
-    const mine = (cat.runs || []).filter((r) => r.series === SERIES);
+    STATE.files = cat.runs || [];
+    if (SERIES === null) {
+      renderHomeList();
+      return;
+    }
+    const mine = STATE.files.filter((r) => r.series === SERIES);
     renderPicker(mine);
     setStatus("清单里本系列 " + mine.length + " 个运行（" +
       (cat.generated_at || "?") + "）");
@@ -460,6 +580,18 @@ async function loadFiles(files) {
     STATE.runs.push(g);
   });
   const bad = got.filter((g) => g.error);
+  if (SERIES === null) {                       // home page: route by kind
+    const target = routeTarget(STATE.runs);
+    if (target) {
+      setStatus("按数据类型转到 " + target + " …");
+      const files = STATE.runs.map((r) => encodeURIComponent(r.file));
+      location.replace(target + "?runs=" + files.join(","));
+      return;
+    }
+    if (STATE.runs.length > 1) {
+      setStatus("两类数据混选：在本页一起显示（不同系列按颜色/虚线区分）");
+    }
+  }
   render();
   setStatus("已加载 " + STATE.runs.length + " 个运行" + (bad.length
     ? "；失败 " + bad.length + " 个：" + bad.map((b) => b.file).join(", ") : ""));
@@ -825,35 +957,85 @@ function render() {
 /* ---- wiring -------------------------------------------------------------- */
 document.addEventListener("DOMContentLoaded", () => {
   const q = new URLSearchParams(location.search);
+  if ($("refresh")) $("refresh").addEventListener("click", refreshCatalogue);
+
+  if (SERIES === null) {                 // home: single click -> series page
+    document.querySelectorAll("[data-sort]").forEach((b) => {
+      b.addEventListener("click", () => {
+        STATE.sort = b.getAttribute("data-sort");
+        renderHomeList();
+      });
+    });
+    document.querySelectorAll("[data-series]").forEach((b) => {
+      b.addEventListener("click", () => {
+        STATE.filterSeries = b.getAttribute("data-series") || "";
+        renderHomeList();
+      });
+    });
+    if ($("q")) {
+      $("q").addEventListener("input", () => {
+        STATE.q = $("q").value;
+        renderHomeList();
+      });
+    }
+    refreshCatalogue();
+    return;
+  }
+
   const pre = (q.get("runs") || q.get("run") || "").split(",")
     .map((s) => s.trim()).filter(Boolean);
-  $("refresh").addEventListener("click", refreshCatalogue);
-  $("clear").addEventListener("click", clearAll);
-  $("load").addEventListener("click", () => loadFiles(selectedFiles()));
-  $("addmanual").addEventListener("click", () => {
-    const v = $("manual").value.trim();
-    if (v) loadFiles([v]);
-  });
-  $("manual").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { $("addmanual").click(); }
-  });
+  if ($("load")) $("load").addEventListener(
+    "click", () => loadFiles(selectedFiles()));
+  if ($("clear")) $("clear").addEventListener("click", clearAll);
+  if ($("addmanual")) {
+    $("addmanual").addEventListener("click", () => {
+      const v = $("manual").value.trim();
+      if (v) loadFiles([v]);
+    });
+    $("manual").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { $("addmanual").click(); }
+    });
+  }
   refreshCatalogue().then(() => { if (pre.length) loadFiles(pre); });
 });
 """
 
 
-def render_page(*, series: str, css: str, switcher: str = "",
+def render_page(*, series: Optional[str], css: str, switcher: str = "",
                 profile_meta: Optional[Dict[str, Dict[str, Any]]] = None,
                 ) -> str:
     """One series' page as a string.  It contains NO run data on purpose."""
-    ser = next(s for s in SERIES if s["id"] == series)
+    ser = (next(s for s in SERIES if s["id"] == series)
+           if series is not None else
+           {"title": "e2e 报告 · 数据浏览器", "page": HOME_NAME})
     meta = dict(DEFAULT_PROFILE_META)
     meta.update(profile_meta or {})
-    head = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
-            "<meta name=viewport content='width=device-width,initial-scale=1'>"
-            "<title>" + ser["title"] + "</title>"
-            "<style>" + css + _CSS + "</style></head><body class=wrap>" +
-            switcher + "<h1>" + ser["title"] + "</h1>"
+    pages = {s["id"]: s["page"] for s in SERIES}
+
+    if series is None:                      # home: a one-click file index
+        body = (
+            "<p class=hint>下面是 <code>runs/</code> 里的数据文件，每次运行"
+            "一个。<b>点一行就进入该文件对应的页面</b>（容量阶梯 → 容量页，"
+            "缓存收益 → 收益页）；到了那边还能再勾选多个文件做对比。"
+            "本页不含数据，列表与统计都在浏览器里从 "
+            "<code>" + CATALOGUE_NAME + "</code> 现取。</p>"
+            "<div class=bar>"
+            "<button id=refresh>刷新清单</button>"
+            "<span class=sep>排序</span>"
+            "<button class=sbtn data-sort=time_desc>最新优先</button>"
+            "<button class=sbtn data-sort=time_asc>最早优先</button>"
+            "<button class=sbtn data-sort=name>文件名</button>"
+            "<button class=sbtn data-sort=series>按系列</button>"
+            "<span class=sep>筛选</span>"
+            "<button class=fbtn data-series=\"\">全部</button>"
+            "<button class=fbtn data-series=capacity>容量阶梯</button>"
+            "<button class=fbtn data-series=benefit>缓存收益阶梯</button>"
+            "<input id=q placeholder=\"搜文件名 / 系列名\">"
+            "<span id=status></span></div>"
+            "<div id=picker class=pick><p class=hint>暂无运行：正在扫描…</p>"
+            "</div>")
+    else:                                   # series page: multi-select browser
+        body = (
             "<p class=hint>本页<b>不含数据</b>：一开始是空的。选中 "
             "<code>runs/</code> 下的数据文件后，表格与曲线全部由浏览器现在就"
             "地从 JSON 画出来；可同时选多个运行做对比（不同运行用虚线区分，"
@@ -872,15 +1054,22 @@ def render_page(*, series: str, css: str, switcher: str = "",
             "style=\"flex:1;min-width:320px;padding:5px 8px;"
             "border:1px solid #b8c2d0;border-radius:6px;font:inherit\">"
             "<button id=addmanual>按名字加载</button></div>"
-            "<section id=out hidden></section>"
+            "<section id=out hidden></section>")
+
+    head = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>" + ser["title"] + "</title>"
+            "<style>" + css + _CSS + "</style></head><body class=wrap>" +
+            switcher + "<h1>" + ser["title"] + "</h1>" + body +
             "<p class=meta>数据与展现分离：本页由 <code>e2e/viewer.py</code> "
             "生成、不含任何运行数据；清单是 <code>runs/" + CATALOGUE_NAME +
             "</code>，数据是 <code>runs/*.json</code>；三者都由 "
             "<code>http.server</code> 直接提供。</p>"
-            # both constants are plain globals: assigning STATE here would run
+            # these must be plain globals: assigning STATE here would run
             # before the renderer defines STATE and fail silently (profMeta then
             # falls back to a one-tier default and mislabels every deployment)
             "<script>window.__SERIES__ = " + json.dumps(series) +
+            "; window.__PAGES__ = " + json.dumps(pages) +
             "; window.__PROFILE_META__ = " + json.dumps(meta,
                                                          ensure_ascii=False) +
             ";</script>"
@@ -888,15 +1077,20 @@ def render_page(*, series: str, css: str, switcher: str = "",
     return head
 
 
-def write_page(runs_dir: Path, series: str, *, css: str, switcher: str = "",
+def write_page(runs_dir: Path, series: Optional[str], *, css: str,
+               switcher: str = "",
                profile_meta: Optional[Dict[str, Dict[str, Any]]] = None,
                page_name: Optional[str] = None,
                ) -> Dict[str, Path]:
-    """Write the series page and its stable alias; return both paths."""
-    ser = next(s for s in SERIES if s["id"] == series)
+    """Write a series page (and its stable alias), or the home loader."""
     runs_dir = Path(runs_dir)
     html = render_page(series=series, css=css, switcher=switcher,
                        profile_meta=profile_meta)
+    if series is None:
+        path = runs_dir / (page_name or HOME_NAME)
+        path.write_text(html, encoding="utf-8")
+        return {path.name: path}
+    ser = next(s for s in SERIES if s["id"] == series)
     paths = {}
     for name in {page_name or ser["page"], ser["alias"]}:
         path = runs_dir / name
@@ -907,10 +1101,17 @@ def write_page(runs_dir: Path, series: str, *, css: str, switcher: str = "",
 
 def refresh(runs_dir: Path, series: str, *, css: str, switcher: str = "",
             profile_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+            home_switcher: str = "",
             ) -> Path:
-    """Catalogue + this series' page: what both scripts call after a run."""
+    """Catalogue + this series' page + the home loader.
+
+    Writes `runs/index.html` too: the landing page at `/` is the same browser,
+    not a menu, so it has to be refreshed with the catalogue as well.
+    """
     write_catalogue(runs_dir)
     write_page(runs_dir, series, css=css, switcher=switcher,
+               profile_meta=profile_meta)
+    write_page(runs_dir, None, css=css, switcher=home_switcher,
                profile_meta=profile_meta)
     return Path(runs_dir) / next(s for s in SERIES
                                  if s["id"] == series)["page"]

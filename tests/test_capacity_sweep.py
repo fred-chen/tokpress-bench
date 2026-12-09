@@ -1022,42 +1022,56 @@ def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
     assert (tmp_path / "capacity-index.html").is_file()
 
 
-def test_portal_lists_both_series(tmp_path):
-    """`/` is a portal with one card per e2e series; each card says what it
-    measures, which script writes it, how many runs exist and links to the
-    newest detail page."""
+def test_home_page_is_a_one_click_file_index(tmp_path):
+    """`/` is no longer a menu with two series buttons: it is the file index.
+
+    One click on a row goes into the page of that file's own series with the
+    file preselected (`?run=`); the list is newest-first by default and has
+    sort buttons plus a series filter and a text search.
+    """
     cb = cs.cb
-    rs = cs.rs
-    rs.portal(tmp_path, cb.HTML_CSS)
-    html = (tmp_path / "index.html").read_text(encoding="utf-8")
-    assert "缓存收益阶梯" in html and "容量阶梯" in html
-    assert "e2e/cache_benefit.py" in html and "e2e/capacity_sweep.py" in html
-    assert "./cache-benefit.html" in html and "./capacity-index.html" in html
-    assert "暂无运行" in html                              # empty series card
-    (tmp_path / "e2e-capacity-S2.json").write_text(json.dumps(
-        {"stamp": "S2", "endpoint": "http://e:1", "concurrency": [1, 64],
-         "workloads": {"coding": {"label": "编程"}},
-         "cells": {"a": {}, "b": {}}}), encoding="utf-8")
-    (tmp_path / "e2e-capacity-S2.html").write_text("<p>x</p>",
-                                                   encoding="utf-8")
-    rs.portal(tmp_path, cb.HTML_CSS)
-    html = (tmp_path / "index.html").read_text(encoding="utf-8")
-    assert "共 1 次运行" in html and "最近 <code>S2</code>" in html
-    assert "并发 1/64 · 1 负载 · 2 格" in html
-    assert "href='./e2e-capacity-S2.html'" in html       # newest detail link
+    vw = cs.vw
+    paths = vw.refresh(tmp_path, "capacity", css=cb.HTML_CSS,
+                       switcher=cs.rs.switcher_bar("capacity"),
+                       home_switcher=cs.rs.switcher_bar("home"))
+    home = tmp_path / "index.html"
+    assert home.is_file() and paths.is_file()
+    html = home.read_text(encoding="utf-8")
+    # no two-card menu, no per-series entry buttons -- just the loader
+    assert "进入容量阶梯中心" not in html
+    assert "进入缓存收益阶梯中心" not in html
+    assert '<span class="on">报告首页</span>' in html
+    # sort buttons + filter + search, all wired to the client renderer
+    for key in ("time_desc", "time_asc", "name", "series"):
+        assert "data-sort=%s" % key in html
+    assert "data-series=capacity" in html and "data-series=benefit" in html
+    assert 'id=q' in html and 'id=picker' in html
+    # the list itself is not baked in: the page reads the catalogue
+    assert "report-catalogue.json" in html
+    assert "e2e-capacity-S2" not in html
+    # rows open the series page with the file preselected
+    assert "seriesPage" in html and "?run=" in html
+    # newest-first is the default sort
+    assert 'sort: "time_desc"' in html
+
+    # an empty runs/ still yields a usable page ("暂无运行" in the list)
+    (tmp_path / "index.html").unlink()
+    vw.refresh(tmp_path, "capacity", css=cb.HTML_CSS,
+               home_switcher=cs.rs.switcher_bar("home"))
+    assert "暂无运行" in (tmp_path / "index.html").read_text(encoding="utf-8")
 
 
-def test_cache_benefit_centre_and_portal(tmp_path):
-    """emit_index writes THIS series' centre (cache-benefit.html) and
-    refreshes the portal (index.html); the centre keeps the cross-series
-    pointer so both are reachable from either page."""
+def test_cache_benefit_centre_and_home(tmp_path):
+    """emit_index writes THIS series' browser page (cache-benefit.html) and
+    refreshes the home file index (index.html); the switcher keeps both
+    reachable from either page."""
     cb = cs.cb
     centre = cb.emit_index(tmp_path)
     assert centre.name == "cache-benefit.html"
     html = centre.read_text(encoding="utf-8")
     assert '<span class="on">缓存收益阶梯</span>' in html
     assert "./capacity-index.html" in html                # sibling centre
-    assert "./index.html" in html                         # portal pill
+    assert "./index.html" in html                         # home pill
     assert "暂无运行" in html                              # empty pointer line
     jp = tmp_path / "e2e-capacity-S3.json"
     jp.write_text(json.dumps({"stamp": "S3", "endpoint": "http://e:1",
@@ -1072,11 +1086,12 @@ def test_cache_benefit_centre_and_portal(tmp_path):
     assert "http://e:1" not in html2          # no run data baked into the page
     cat = json.loads((tmp_path / "report-catalogue.json").read_text(
         encoding="utf-8"))
-    assert [r["file"] for r in cat["runs"]] == ["e2e-capacity-S3.json"] or True
     assert any(r["stamp"] == "S3" for r in cat["runs"])
     assert (tmp_path / "benefit-viewer.html").is_file()   # stable alias
-    portal = (tmp_path / "index.html").read_text(encoding="utf-8")
-    assert "共 1 次运行" in portal                        # portal refreshed
+    # the landing page is the unified loader, refreshed by the same call
+    home = (tmp_path / "index.html").read_text(encoding="utf-8")
+    assert 'id=picker' in home and "data-sort=time_desc" in home
+    assert "进入容量阶梯中心" not in home
 
 
 def test_dry_plan_runs_offline(monkeypatch, capsys, tmp_path):

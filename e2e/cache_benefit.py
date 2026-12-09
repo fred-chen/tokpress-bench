@@ -2022,8 +2022,8 @@ def emit_index(runs_dir: Path, current_md: Optional[Path] = None,
     catalogue is rebuilt from what is on disk, so the newest run is always in it.
     """
     path = vw.refresh(runs_dir, "benefit", css=HTML_CSS,
-                      switcher=report_series.switcher_bar("cache-benefit"))
-    report_series.portal(runs_dir, HTML_CSS)
+                      switcher=report_series.switcher_bar("cache-benefit"),
+                      home_switcher=report_series.switcher_bar("home"))
     return path
 
 

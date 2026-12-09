@@ -1,63 +1,95 @@
-// Render smoke test for the data-browser page: loads the page's own JS,
-// stubs just enough DOM, and runs the renderers on real payload files.
+// Render smoke test for the data-browser pages: load the page's own scripts,
+// stub just enough DOM, and run the renderers on real payload files.
 // Usage: node tests/tools/render_smoke.js <page.html> <payload.json>...
-// Prints one JSON object; the pytest wrapper asserts on it.
+// Prints SMOKE_JSON / SMOKE_LABELS / SMOKE_ROUTE lines; the pytest wrapper
+// asserts on them.  This is deliberately not just a syntax check: a runtime
+// error in the renderer is what makes the page look "empty" in a browser.
 const fs = require("fs");
-const html = fs.readFileSync(process.argv[2], "utf8");
-const m = html.match(/window\.__PROFILE_META__ = ([\s\S]*?);<\/script><script>([\s\S]*?)<\/script><\/body>/);
-if (!m) { console.error("page shape changed: no meta/js pair"); process.exit(2); }
-const js = m[2];
+
+const page = fs.readFileSync(process.argv[2], "utf8");
+const scripts = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(
+  (m) => m[1]);
+if (scripts.length !== 2) {
+  console.error("page shape changed: expected 2 scripts, got " + scripts.length);
+  process.exit(2);
+}
+const prelude = scripts[0];      // window.__SERIES__ / __PAGES__ / __PROFILE_META__
+const renderer = scripts[1];
+
+const payloads = process.argv.slice(3).map((f) => ({
+  file: f.split("/").pop(), doc: JSON.parse(fs.readFileSync(f, "utf8")),
+}));
+
 const stub = { textContent: "", innerHTML: "", hidden: true, value: "",
                addEventListener() {} };
 globalThis.document = { addEventListener() {},
   getElementById() { return Object.assign({}, stub); },
   querySelectorAll() { return []; } };
-globalThis.window = { __PROFILE_META__: null };
-globalThis.location = { search: "" };
+globalThis.window = {};
+globalThis.location = { search: "", replace() {} };
 globalThis.fetch = async () => { throw new Error("no network"); };
-const meta = JSON.parse(m[1].trim().replace(/;\s*$/, ""));
-const payloads = process.argv.slice(3).map((f) => ({
-  file: f.split("/").pop(), doc: JSON.parse(fs.readFileSync(f, "utf8")),
-}));
+
+// the page assigns its globals in the prelude script; run it for real so a
+// broken injection is caught here too
+new Function("window", "document", prelude)(globalThis.window,
+                                            globalThis.document);
+
 const tail = `
 const P = PAYLOADS;
 P.forEach((p) => { p.series = seriesOf(p.doc); });
 const cap = P.filter((p) => p.series === "capacity");
 const ben = P.filter((p) => p.series === "benefit");
-let total = 0;
 const RESULT = {};
+let total = 0;
 function check(name, set, fn) {
   if (!set.length) return;
   const out = fn();
   const joined = out.join("");
   const svg = (joined.match(/<svg /g) || []).length;
-  const rows = (out.join("").match(/<tr>/g) || []).length;
+  const rows = (joined.match(/<tr>/g) || []).length;
   const notes = out.filter((x) => /^<li/.test(x)).length;
   const warn = out.filter((x) => /warn/.test(x)).length;
-  const chars = out.join("").length;
-  total += chars;
-  RESULT[name] = { runs: set.length, blocks: out.length, svg: svg,
-                  tr: rows, notes: notes, warn: warn, chars: chars,
-                  facets: out.filter((x) => x.indexOf("<h3") === 0).length };
-console.log(name + ": runs=" + set.length + " blocks=" + out.length +
-              " svg=" + svg + " tr=" + rows + " notes=" + notes +
-              " warn=" + warn + " chars=" + chars);
-  if (svg === 0 || chars < 800) { throw new Error(name + " rendered nothing"); }
+  RESULT[name] = { runs: set.length, blocks: out.length, svg: svg, tr: rows,
+                   notes: notes, warn: warn, chars: joined.length,
+                   facets: out.filter((x) => x.indexOf("<h3") === 0).length };
+  total += joined.length;
+  if (svg === 0 || joined.length < 800) {
+    throw new Error(name + " rendered nothing");
+  }
 }
 check("capacity", cap, () => capRender(cap));
 check("benefit", ben, () => benRender(ben));
 const sum = summaryTable(P);
-console.log("summary rows:", (sum.match(/<tr>/g) || []).length - 1);
-console.log("TOTAL chars:", total);
-console.log("SMOKE_JSON " + JSON.stringify(
-  { series: RESULT, summaryRows: (sum.match(/<tr>/g) || []).length - 1 }));
+console.log("SMOKE_JSON " + JSON.stringify({
+  series: RESULT,
+  summaryRows: (sum.match(/<tr>/g) || []).length - 1,
+}));
 console.log("SMOKE_LABELS " + JSON.stringify({
   device: profMeta("device").label,
   live: profMeta("live").label,
   liveLeak: capLeak({ measure: { tier_tokens:
     { device: 1, host: 2, storage: 3 } } }, "live"),
 }));
+console.log("SMOKE_ROUTE " + JSON.stringify({
+  capacity: routeTarget([{ series: "capacity" }]),
+  benefit: routeTarget([{ series: "benefit" }]),
+  mixed: routeTarget([{ series: "capacity" }, { series: "benefit" }]),
+}));
+// home list: default order is newest first, and every row links into the
+// page of its own series
+const SAMPLE = [
+  { file: "e2e-capacity-b.json", series: "capacity", mtime: "2026-12-01 10:00:00" },
+  { file: "e2e-cache-benefit-c.json", series: "benefit", mtime: "2026-12-09 09:00:00" },
+  { file: "e2e-capacity-a.json", series: "capacity", mtime: "2026-12-05 12:00:00" },
+];
+console.log("SMOKE_LIST " + JSON.stringify({
+  default_order: fileOrder(SAMPLE, "time_desc").map((r) => r.file),
+  oldest_first: fileOrder(SAMPLE, "time_asc").map((r) => r.file),
+  by_name: fileOrder(SAMPLE, "name").map((r) => r.file),
+  only_benefit: fileFilter(SAMPLE, { series: "benefit" }).map((r) => r.file),
+  search_a: fileFilter(SAMPLE, { q: "capacity-a" }).map((r) => r.file),
+  link_capacity: openURL(SAMPLE[0]),
+  link_benefit: openURL(SAMPLE[1]),
+}));
 `;
-window.__PROFILE_META__ = meta;
-new Function("META", "PAYLOADS", js + "\n" + tail)(
-  meta, payloads);
+new Function("PAYLOADS", renderer + "\n" + tail)(payloads);

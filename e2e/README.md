@@ -83,15 +83,18 @@ TPOT/总时延；不触引擎，JSON 为事实源不改写）。
 
 两个系列的 HTML 都不再内嵌任何一次运行的数据，页面一开始是空的：
 
-| 页面 | 由谁刷新 | 可加载的数据 |
+| 页面 | 由谁刷新 | 用法 |
 | --- | --- | --- |
-| `runs/capacity-index.html`（别名 `capacity-viewer.html`） | `capacity_sweep.py`（每次跑完 / `--render-only`） | `runs/e2e-capacity-*.json` |
-| `runs/cache-benefit.html`（别名 `benefit-viewer.html`） | `cache_benefit.py`（每次跑完） | `runs/e2e-cache-benefit-*.json` |
+| `runs/index.html`（`/`） | 两个脚本都会刷新 | **文件索引**：一行一个数据文件，默认最新在前；有排序按钮（最新/最早/文件名/按系列）、系列筛选和文本搜索。**点一行就进入该文件对应系列的页面**（`?run=` 预选），不需要先选"容量"还是"收益" |
+| `runs/capacity-index.html`（别名 `capacity-viewer.html`） | `capacity_sweep.py`（每次跑完 / `--render-only`） | 容量阶梯数据浏览器：勾选 `runs/e2e-capacity-*.json`（可多选对比） |
+| `runs/cache-benefit.html`（别名 `benefit-viewer.html`） | `cache_benefit.py`（每次跑完） | 缓存收益阶梯数据浏览器：勾选 `runs/e2e-cache-benefit-*.json`（可多选对比） |
 
 - 页面本体由 `e2e/viewer.py` 生成，**不含数据**；清单是
   `runs/report-catalogue.json`（每次运行后重写，`--compare` 产物不进去，
-  因为它是一组 facet 而不是 cells）。选中文件后由浏览器 `fetch()` 取 JSON
-  并就地画表/画图。
+  因为它是一组 facet 而不是 cells）。首页与系列页都在浏览器里 `fetch()`
+  这份清单；选中文件后再取对应的 JSON 就地画表/画图。
+- 首页是**单选**语义（点一行 = 打开一个文件，跳到它的系列页）；要多个
+  文件同图对比，就在落地的那一页继续勾选。
 - 一次可以选多个文件：不同运行用**虚线**区分，不同部署/层用**颜色**区分。
   所以「这次和上次比」「有 L2 和没 L2 比」不再需要 `--compare` 重新出报表。
 - 静态的 `e2e-capacity-<stamp>.html` 仍作为存档产物保留，页首有
