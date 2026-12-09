@@ -1020,40 +1020,45 @@ class Sample:
     # The ids the engine actually generated, accumulated across stream
     # events (--record-output-ids).  A later run can feed them back through
     # --prefix-ids as the second prompt stage -- the model's own answer, not
-    # the dataset's.  Two dialects
-    # are folded: /generate streams per-chunk DELTAS; /v1/completions with
-    # return_token_ids streams per-chunk lists whose mode (delta vs
-    # cumulative -- `incremental_streaming_output`) is server config and is
-    # detected online from the second chunk (cumulative chunks repeat their
-    # predecessor as a prefix).
+    # the dataset's.  Two dialects are folded: /generate streams per-chunk
+    # DELTAS (appended directly); /v1/completions with return_token_ids
+    # streams per-chunk lists whose mode (delta vs cumulative --
+    # `incremental_streaming_output`) is server config.  The mode is NOT
+    # guessable from the chunks: a repetition loop of identical single-token
+    # DELTAS is chunk-for-chunk prefix-equal to a cumulative stream (20261210
+    # live: a greedy row emitting one token over and over folded to 1 id).
+    # Both readings are therefore kept and the engine's own
+    # completion_tokens arbitrates at the end (finalize_output_ids).
     output_ids: List[int] = field(default_factory=list)
     # ids supplied by --prefix-ids for this row (stage 2 of the prompt);
     # 0 when the run is single-stage
     prefix2_tokens: int = 0
     _ids_last: List[int] = field(default_factory=list, repr=False)
-    _ids_mode: Optional[str] = field(default=None, repr=False)
+    _ids_appended: List[int] = field(default_factory=list, repr=False)
+    _ids_choice_seen: bool = field(default=False, repr=False)
 
     def record_delta_ids(self, cur: List[int]) -> None:
-        """Top-level output_ids: documented as per-chunk deltas."""
+        """Top-level output_ids (/generate): documented as per-chunk deltas."""
         self.output_ids.extend(cur)
 
     def record_choice_ids(self, cur: List[int]) -> None:
-        """choice.token_ids: mode unknown until the second chunk."""
-        if self._ids_mode == "cumulative":
-            self.output_ids = list(cur)
-        elif self._ids_mode == "delta":
-            self.output_ids.extend(cur)
-        elif not self.output_ids:
-            self.output_ids = list(cur)
-        else:
-            last = self._ids_last
-            if len(cur) >= len(last) and cur[:len(last)] == last:
-                self._ids_mode = "cumulative"
-                self.output_ids = list(cur)
-            else:
-                self._ids_mode = "delta"
-                self.output_ids.extend(cur)
+        """choice.token_ids: keep BOTH readings until the usage event says
+        how many tokens the engine actually generated."""
+        self._ids_choice_seen = True
+        self._ids_appended.extend(cur)
         self._ids_last = list(cur)
+
+    def finalize_output_ids(self) -> None:
+        """completion_tokens picks the candidate whose length matches; if
+        neither does, keep the delta reading (loud downstream -- never a
+        silently shortened answer)."""
+        if not self._ids_choice_seen:
+            return
+        want = self.completion_tokens
+        if want and len(self._ids_last) == int(want):
+            self.output_ids = list(self._ids_last)
+        else:
+            self.output_ids = list(self._ids_appended)
 
     # Only the engine-neutral total from the OpenAI-style usage block.
     # Per-tier attribution is deliberately NOT computed here.
@@ -1427,6 +1432,7 @@ async def execute_one(client: httpx.AsyncClient, url: str, raw: bytes,
     if sample.completion_tokens is None:
         sample.completion_tokens = sample.content_events
         sample.completion_tokens_estimated = True
+    sample.finalize_output_ids()
     last_content = sample.last_content_s
     if (first_content is not None and last_content is not None
             and sample.completion_tokens and sample.completion_tokens > 1):
