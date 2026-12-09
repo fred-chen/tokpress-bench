@@ -748,14 +748,26 @@ def build_parser(defaults: Dict[str, Any],
                         "tokpress dataset make)")
     p.add_argument("--dataset-offset", type=int, default=defaults["dataset_offset"],
                    help="start row for this run; request i uses row offset+i")
-    p.add_argument("--continuation", action="append", default=None,
-                   metavar="RESULT",
-                   help="replay a previous send's generated ids: request i "
-                        "prompts dataset row offset+i first --prompt-tokens "
-                        "ids PLUS the output_ids its ok sample recorded in "
-                        "RESULT (repeatable; maps merge by dataset row, every "
-                        "row of this window must be covered).  Requires "
-                        "--api generate, which streams output_ids")
+    p.add_argument("--prefix-ids", "--continuation", dest="prefix_ids",
+                   action="append", default=None, metavar="IDSFILE",
+                   help="second-stage prompt prefix (the prompt is "
+                        "dataset-slice + these ids; the engine's decode is "
+                        "the third stage).  Request i sends its dataset slice "
+                        "PLUS the ids this file supplies for its row "
+                        "(repeatable; later files override earlier ones, "
+                        "every row of the window must be covered).  Accepted "
+                        "shapes: a send-result JSON (matched by dataset_row, "
+                        "the output_ids of ok samples), a JSON object "
+                        "{row: [ids...]}, a JSON list of id-lists (order = "
+                        "request order), or a text file with one id list per "
+                        "line (line N = request N).  Omit the flag for a "
+                        "single-stage (dataset-only) prompt")
+    p.add_argument("--record-output-ids", action="store_true", default=None,
+                   help="record the ids the engine generated per sample "
+                        "(Sample.output_ids -- the natural material for a "
+                        "later --prefix-ids).  Over /v1/completions this "
+                        "asks the engine via return_token_ids, an sglang "
+                        "field; /generate streams output_ids regardless")
     p.add_argument("--prompt-tokens", type=int, default=defaults["prompt_tokens"],
                    help="number of prompt token ids per request; must fit in a row")
     p.add_argument("--num-requests", type=int, default=defaults["num_requests"],
@@ -1001,14 +1013,18 @@ class Sample:
     completion_tokens_estimated: bool = False
 
     # The ids the engine actually generated, accumulated across stream
-    # events.  This is what a continuation run replays as the next turn's
-    # prompt tail -- the model's own answer, not the dataset's.  Two dialects
+    # events (--record-output-ids).  A later run can feed them back through
+    # --prefix-ids as the second prompt stage -- the model's own answer, not
+    # the dataset's.  Two dialects
     # are folded: /generate streams per-chunk DELTAS; /v1/completions with
     # return_token_ids streams per-chunk lists whose mode (delta vs
     # cumulative -- `incremental_streaming_output`) is server config and is
     # detected online from the second chunk (cumulative chunks repeat their
     # predecessor as a prefix).
     output_ids: List[int] = field(default_factory=list)
+    # ids supplied by --prefix-ids for this row (stage 2 of the prompt);
+    # 0 when the run is single-stage
+    prefix2_tokens: int = 0
     _ids_last: List[int] = field(default_factory=list, repr=False)
     _ids_mode: Optional[str] = field(default=None, repr=False)
 
@@ -1072,6 +1088,7 @@ class Sample:
             "completion_tokens": self.completion_tokens,
             "completion_tokens_estimated": self.completion_tokens_estimated,
             "output_ids": list(self.output_ids) or None,
+            "prefix2_tokens": self.prefix2_tokens,
             "cached_tokens": self.cached_tokens,
             "extras": self.extras,
             "content_events": self.content_events,
@@ -1140,6 +1157,10 @@ def make_payload(ids: List[int], max_tokens: int, args: argparse.Namespace,
         body["model"] = model
     if max_tokens > 1 and args.ignore_eos:
         body["ignore_eos"] = True
+    if getattr(args, "record_output_ids", False):
+        # /generate streams output_ids regardless; the completions dialect
+        # needs to ask (sglang's return_token_ids)
+        body["return_token_ids"] = True
     extras = getattr(args, "request_extra", None) or {}
     if extras:
         forbidden = [key for key in ("prompt", "stream") if key in extras]
@@ -1172,36 +1193,84 @@ async def discover_model(client: httpx.AsyncClient, base: str,
     return "", "empty"
 
 
-def load_continuation_maps(paths: Sequence[str]) -> Dict[int, List[int]]:
-    """dataset_row -> the ids a previous send's model generated.
+def load_prefix_ids(paths: Sequence[str],
+                    base_row: int) -> Dict[int, List[int]]:
+    """dataset_row -> second-stage prefix ids, merged over --prefix-ids
+    files (later files override earlier ones).
 
-    Only ok samples with recorded output_ids count; a row present in two
-    files keeps the later file's answer (the caller orders files oldest
-    first).  Empty/failed rows are NOT dropped silently -- the send loop
-    requires full window coverage and dies with the missing rows listed.
+    A file carries ids either by ABSOLUTE dataset row (send-result JSONs and
+    {row: [ids]} maps, which know the rows) or by REQUEST ORDER (JSON lists
+    and line-per-request text, aligned to the window starting at base_row).
+    An empty entry contributes nothing; the send loop still requires full
+    window coverage and dies with the missing rows listed.
     """
-    cont: Dict[int, List[int]] = {}
+    def _ids(val, where: str) -> List[int]:
+        if not isinstance(val, list):
+            raise SystemExit("--prefix-ids: %s: expected a list of token "
+                             "ids, got %s" % (where, type(val).__name__))
+        try:
+            return [int(x) for x in val]
+        except (TypeError, ValueError):
+            raise SystemExit("--prefix-ids: %s: ids must be integers" % where)
+
+    out: Dict[int, List[int]] = {}
     for raw_path in paths:
         path = Path(raw_path)
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
         except Exception as exc:                       # noqa: BLE001
-            raise SystemExit("--continuation: cannot read %s: %s"
+            raise SystemExit("--prefix-ids: cannot read %s: %s"
                              % (raw_path, exc))
-        got = 0
-        for sample in doc.get("samples") or []:
-            oids = sample.get("output_ids")
-            if not sample.get("ok") or not isinstance(oids, list) or not oids:
-                continue
-            cont[int(sample["dataset_row"])] = [int(x) for x in oids]
-            got += 1
+        doc: object = None
+        if path.suffix == ".json":
+            try:
+                doc = json.loads(text)
+            except ValueError as exc:
+                raise SystemExit("--prefix-ids: %s is not valid JSON: %s"
+                                 % (raw_path, exc))
+        got: Dict[int, List[int]] = {}
+        if isinstance(doc, dict) and isinstance(doc.get("samples"), list):
+            # a send-result file: replay what the engine answered, per row
+            for i, sample in enumerate(doc["samples"]):
+                oids = sample.get("output_ids")
+                if (not sample.get("ok") or not isinstance(oids, list)
+                        or not oids):
+                    continue
+                got[int(sample["dataset_row"])] = _ids(
+                    oids, "%s samples[%d]" % (raw_path, i))
+        elif isinstance(doc, dict):
+            for key, val in doc.items():
+                try:
+                    row = int(key)
+                except ValueError:
+                    raise SystemExit("--prefix-ids: %s: map keys must be "
+                                     "dataset rows, found %r"
+                                     % (raw_path, key))
+                if val:
+                    got[row] = _ids(val, "%s[%s]" % (raw_path, key))
+        elif isinstance(doc, list):
+            for i, val in enumerate(doc):
+                if val:
+                    got[base_row + i] = _ids(val, "%s[%d]" % (raw_path, i))
+        else:
+            # plain text: one whitespace/comma-separated id list per line;
+            # line N (0-based, blanks included) feeds request N
+            for i, line in enumerate(text.splitlines()):
+                parts = [x for x in line.replace(",", " ").split() if x]
+                if parts:
+                    try:
+                        got[base_row + i] = [int(x) for x in parts]
+                    except ValueError:
+                        raise SystemExit("--prefix-ids: %s line %d: ids must "
+                                         "be integers" % (raw_path, i + 1))
         if not got:
             raise SystemExit(
-                "--continuation: %s has no recorded output_ids -- nothing "
-                "to replay. The generating run must have streamed its ids "
-                "back (kvpress --record-output-ids / return_token_ids, or "
-                "--api generate)" % raw_path)
-    return cont
+                "--prefix-ids: %s supplies no ids. A send-result file needs "
+                "ok samples with output_ids -- its generating run should "
+                "have used --record-output-ids (or --api generate, which "
+                "streams ids anyway)" % raw_path)
+        out.update(got)
+    return out
 
 
 async def execute_one(client: httpx.AsyncClient, url: str, raw: bytes,
@@ -1421,13 +1490,13 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
                                                        args.model)
             url = args.endpoint + ("/generate" if args.api == "generate"
                                    else "/v1/completions")
-            cont_map: Optional[Dict[int, List[int]]] = None
-            if args.continuation:
-                # the replayed ids come from the PREVIOUS run's result files
-                # (recorded via return_token_ids / /generate output_ids);
-                # this request's own API only has to accept id prompts,
-                # which both /v1/completions and /generate do
-                cont_map = load_continuation_maps(args.continuation)
+            prefix2: Optional[Dict[int, List[int]]] = None
+            if args.prefix_ids:
+                # stage 2 of every prompt: ids from the given files (a
+                # previous run's recorded --record-output-ids answers are the
+                # usual source, but any ids file works)
+                prefix2 = load_prefix_ids(args.prefix_ids,
+                                          dataset.dataset_offset)
             sem = asyncio.Semaphore(args.num_requests)
             started = time.perf_counter()
 
@@ -1440,24 +1509,26 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
                     try:
                         ids = dataset.row_prefix(index)
                         sent_target = args.prompt_tokens
-                        if cont_map is not None:
+                        stage2_len = 0
+                        if prefix2 is not None:
                             row = dataset.dataset_offset + index
-                            tail = cont_map.get(row)
-                            if not tail:
+                            extra = prefix2.get(row)
+                            if not extra:
                                 raise SystemExit(
-                                    "--continuation: no recorded output_ids "
-                                    "for dataset row %d (the window "
-                                    "%d..%d must be fully covered by the "
-                                    "given result files)"
+                                    "--prefix-ids: no prefix ids for dataset "
+                                    "row %d (the window %d..%d must be fully "
+                                    "covered by the given --prefix-ids files)"
                                     % (row, dataset.dataset_offset,
                                        dataset.dataset_offset
                                        + args.num_requests - 1))
-                            ids = ids + list(tail)
+                            ids = ids + list(extra)
+                            stage2_len = len(extra)
                             sent_target = len(ids)
                             ids_sha256 = sha256_bytes(
                                 np.asarray(ids, dtype=np.uint32).tobytes())
                         else:
                             ids_sha256 = dataset.row_prefix_sha256(index)
+                        sample.prefix2_tokens = stage2_len
                         raw = make_payload(
                             ids, args.decode_tokens,
                             args, model)
@@ -1467,6 +1538,7 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
                             sent_target, args,
                             raw_writer=raw_writer)
                         sample.ids_sha256 = ids_sha256
+                        sample.prefix2_tokens = stage2_len
                     except Exception as exc:
                         sample.error = "%s: %s" % (type(exc).__name__, exc)
                         sample.ok = False

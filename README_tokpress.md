@@ -74,6 +74,8 @@ tokpress **不知道**引擎是 SGLang 还是 vLLM，不做缓存分层判断，
 | `--num-requests` | 请求数 = 同时在途并发数（1..128） |
 | `--mode` | `prefill`（`max_tokens=1`）或 `decode` |
 | `--decode-tokens` | decode 的 `max_tokens` |
+| `--prefix-ids` | 第二段的 ids 文件，可重复（别名 `--continuation`）；见「三段式前缀」 |
+| `--record-output-ids` | 把引擎生成的 ids 记进结果（`output_ids`）；completions 协议下自动带 `return_token_ids`（sglang 字段） |
 | `--request-extra` | 附加请求体字段（JSON），可重复、深合并；引擎专属字段只走这里 |
 | `--capture-raw` | `none` / `first`（默认，存首尾事件+usage/sglext/meta_info）/ `all`（另写 `-events.jsonl.gz`） |
 | `--label` | 结果文件名标签 |
@@ -83,6 +85,50 @@ tokpress **不知道**引擎是 SGLang 还是 vLLM，不做缓存分层判断，
 
 `--request-extra` 不允许覆盖 `prompt` 和 `stream`：显式 token-id 输入与流式回执是
 这个工具的契约。
+
+## 三段式前缀（多轮对话回放）
+
+一次请求的 prompt 由三段构成，tokpress 只依赖这个模型本身，不认识任何上层脚本：
+
+```text
+prompt = [ 第一段 dataset 固定前缀 ] + [ 第二段 --prefix-ids 指定的 ids ] → 引擎 decode 出新 ids（第三段）
+```
+
+- 第一段：`--dataset` + `--dataset-offset` + `--prompt-tokens`，请求 *i* 取行
+  `offset+i` 的前 `prompt-tokens` 个 id；
+- 第二段：**可以整体缺失**（不给 `--prefix-ids` 就是单段 prompt，行为与从前完全
+  一致）；给了则窗口内每个请求都必须有自己的前缀 ids，缺一行直接报错（列出缺的
+  行号）——半途而废的对话不如不续；
+- 第三段：本轮 decode 的产物。加 `--record-output-ids` 后它被记进结果的
+  `output_ids`，正是下一轮第二段最自然的来源：「模型上一轮真正说了什么」，而不是
+  数据集里碰巧排在后面的 token。
+
+第二段 ids 文件的四种形态（自动识别，多个文件按给定顺序合并、后者覆盖前者）：
+
+| 形态 | 行的对应方式 |
+|---|---|
+| tokpress 结果 JSON（`samples[].output_ids`，只认 ok 且有 ids 的行） | 按 `dataset_row` 绝对行号 |
+| JSON 对象 `{"5": [123, 456], ...}` | 键 = 绝对行号 |
+| JSON 数组 `[[123], [456, 7], ...]` | 下标 = 请求序号（窗口从 `--dataset-offset` 起） |
+| 文本文件（每行一个 id 列表，空格/逗号分隔） | 行号 = 请求序号（同上） |
+
+两轮对话的完整例子（纯 tokpress，不经任何上层）：
+
+```bash
+# 第 1 轮：C 个请求，只发数据集前缀，同时把引擎的回吐记下来
+./tokpress send --dataset datasets/x.ids --prompt-tokens 16385 --decode-tokens 128 \
+    --num-requests 4 --endpoint http://ai4090:30000 --record-output-ids --label t1
+# 第 2 轮：同一窗口，第二段 = 第 1 轮各行自己的回答；实际发送 16385+128=16513
+./tokpress send --dataset datasets/x.ids --prompt-tokens 16385 --decode-tokens 128 \
+    --num-requests 4 --endpoint http://ai4090:30000 --record-output-ids --label t2 \
+    --prefix-ids runs/tokpress-t1-<stamp>.json
+```
+
+注意两段式的请求里 `--prompt-tokens` 仍然是**数据集那一段**的长度（记账单位不变），
+实发总长看每条样本的 `prompt_tokens_target`（= target + `prefix2_tokens`）。
+`--api generate` 的流本来就带 `output_ids`，`--record-output-ids` 在两个 API 下
+都可用；completions 协议下它靠 sglang 的 `return_token_ids` 取 ids（流式的
+delta 与 cumulative 两种形态都会正确折叠）。
 
 ## 输出
 
@@ -114,6 +160,7 @@ JSON 结构（`tokpress.result/1`）：
     "first_chunk_ms": 540.1, "first_content_ms": 543.2, "last_content_ms": 550.0,
     "latency_ms": 560.0, "tpot_ms": null,
     "completion_tokens": 1, "completion_tokens_estimated": false,
+    "prefix2_tokens": 0, "output_ids": [382, 2746],
     "cached_tokens": 4032,
     "extras": {"blocks": {"usage": {...}, "sglext": {...}},
                "first_event": {...}, "last_event": {...}}

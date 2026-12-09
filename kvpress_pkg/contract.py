@@ -79,11 +79,16 @@ def tokspress_argv(run_cfg: Dict[str, Any], target: Dict[str, Any],
         argv += ["--api-key", str(target["api_key"])]
     if run_cfg.get("request_api") == "generate":
         argv += ["--api", "generate"]
-    # repeatable: one --continuation per previous-round result file
-    cont = run_cfg.get("continuation") or None
-    if cont:
-        for path in (cont if isinstance(cont, (list, tuple)) else [cont]):
-            argv += ["--continuation", str(path)]
+    # stage-2 prompt prefixes: one --prefix-ids per ids file (a recorded
+    # run's result JSON is the usual source); pure passthrough, the file
+    # format is tokpress's business
+    prefix_ids = run_cfg.get("prefix_ids") or None
+    if prefix_ids:
+        for path in (prefix_ids if isinstance(prefix_ids, (list, tuple))
+                     else [prefix_ids]):
+            argv += ["--prefix-ids", str(path)]
+    if run_cfg.get("record_output_ids"):
+        argv += ["--record-output-ids"]
     for key, flag in (("prompt_tokens", "--prompt-tokens"),
                       ("num_requests", "--num-requests"),
                       ("decode_tokens", "--decode-tokens"),

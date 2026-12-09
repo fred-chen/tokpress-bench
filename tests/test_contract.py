@@ -88,16 +88,17 @@ def test_record_ids_then_continuation_extends_the_prefix(workdir, dataset,
     """Round 1 archives the engine's answer; round 2 sends dataset-prefix +
     exactly that answer, and the engine agrees on the length it received."""
     run_send(workdir, dataset, sglang_server, "--decode-tokens", "3",
-             "--request-extra", '{"return_token_ids": true}')
+             "--record-output-ids")          # a tokpress-only switch
     r1 = _result_of(workdir, "contract")
     d1 = json.loads(r1.read_text(encoding="utf-8"))
     assert all(len(s["output_ids"]) == 3 for s in d1["samples"])
+    assert all(s["prefix2_tokens"] == 0 for s in d1["samples"])
 
     argv = [str(TOKPRESS), "send", "--dataset", str(dataset),
             "--prompt-tokens", "32", "--num-requests", "2",
             "--endpoint", sglang_server.endpoint, "--model", "mock",
             "--label", "cont", "--no-verify-dataset",
-            "--continuation", str(r1), "--decode-tokens", "3"]
+            "--prefix-ids", str(r1), "--decode-tokens", "3"]
     proc = subprocess.run(argv, cwd=str(workdir), capture_output=True,
                           text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -106,23 +107,86 @@ def test_record_ids_then_continuation_extends_the_prefix(workdir, dataset,
     # wire is 32 + 3 replayed answer tokens
     assert d2["dataset"]["prompt_tokens"] == 32
     assert [s["prompt_tokens_target"] for s in d2["samples"]] == [35, 35]
-    assert (d2["config"]["continuation"]
-            == [str(r1)]), d2["config"]["continuation"]
+    assert [s["prefix2_tokens"] for s in d2["samples"]] == [3, 3]
+    assert (d2["config"]["prefix_ids"] == [str(r1)],
+            d2["config"]["prefix_ids"])
 
 
-def test_continuation_without_recorded_ids_dies(workdir, dataset,
-                                                sglang_server):
-    run_send(workdir, dataset, sglang_server)          # no return_token_ids
+def test_result_file_without_recorded_ids_is_not_a_source(workdir, dataset,
+                                                          sglang_server):
+    run_send(workdir, dataset, sglang_server)          # no --record-output-ids
     r1 = _result_of(workdir, "contract")
     proc = subprocess.run(
         [str(TOKPRESS), "send", "--dataset", str(dataset),
          "--prompt-tokens", "32", "--num-requests", "1",
          "--endpoint", sglang_server.endpoint, "--model", "mock",
          "--label", "bad", "--no-verify-dataset",
-         "--continuation", str(r1)],
+         "--prefix-ids", str(r1)],
         cwd=str(workdir), capture_output=True, text=True)
     assert proc.returncode != 0
-    assert "no recorded output_ids" in (proc.stdout + proc.stderr)
+    assert "supplies no ids" in (proc.stdout + proc.stderr)
+
+
+def test_alias_continuation_still_accepted(workdir, dataset, sglang_server):
+    run_send(workdir, dataset, sglang_server, "--decode-tokens", "2",
+             "--record-output-ids")
+    r1 = _result_of(workdir, "contract")
+    proc = subprocess.run(
+        [str(TOKPRESS), "send", "--dataset", str(dataset),
+         "--prompt-tokens", "32", "--num-requests", "2",
+         "--endpoint", sglang_server.endpoint, "--model", "mock",
+         "--label", "alias", "--no-verify-dataset",
+         "--continuation", str(r1)],
+        cwd=str(workdir), capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    d = json.loads(_result_of(workdir, "alias").read_text(encoding="utf-8"))
+    assert [s["prompt_tokens_target"] for s in d["samples"]] == [34, 34]
+
+
+def test_stage2_from_plain_text_and_json_files(workdir, dataset,
+                                               sglang_server):
+    """Stage 2 is any ids file -- plain text (one prefix per line, line N =
+    request N) or JSON {dataset_row: [ids]} -- not only send-result files."""
+    text = workdir / "tails.ids"
+    text.write_text("1 2 3\n4, 5\n", encoding="utf-8")
+    proc = subprocess.run(
+        [str(TOKPRESS), "send", "--dataset", str(dataset),
+         "--prompt-tokens", "32", "--num-requests", "2",
+         "--endpoint", sglang_server.endpoint, "--model", "mock",
+         "--label", "txt", "--no-verify-dataset",
+         "--prefix-ids", str(text)],
+        cwd=str(workdir), capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    d = json.loads(_result_of(workdir, "txt").read_text(encoding="utf-8"))
+    assert [s["prompt_tokens_target"] for s in d["samples"]] == [35, 34]
+    assert [s["prefix2_tokens"] for s in d["samples"]] == [3, 2]
+
+    rows = workdir / "tails.json"
+    rows.write_text(json.dumps({"0": [9], "1": [8, 8, 8]}), encoding="utf-8")
+    proc = subprocess.run(
+        [str(TOKPRESS), "send", "--dataset", str(dataset),
+         "--prompt-tokens", "32", "--num-requests", "2",
+         "--endpoint", sglang_server.endpoint, "--model", "mock",
+         "--label", "jmap", "--no-verify-dataset",
+         "--prefix-ids", str(rows)],
+        cwd=str(workdir), capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    d = json.loads(_result_of(workdir, "jmap").read_text(encoding="utf-8"))
+    assert [s["prompt_tokens_target"] for s in d["samples"]] == [33, 35]
+
+
+def test_stage2_missing_row_dies(workdir, dataset, sglang_server):
+    rows = workdir / "tails.json"
+    rows.write_text(json.dumps({"0": [9]}), encoding="utf-8")
+    proc = subprocess.run(
+        [str(TOKPRESS), "send", "--dataset", str(dataset),
+         "--prompt-tokens", "32", "--num-requests", "2",
+         "--endpoint", sglang_server.endpoint, "--model", "mock",
+         "--label", "hole", "--no-verify-dataset",
+         "--prefix-ids", str(rows)],
+        cwd=str(workdir), capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert "no prefix ids for dataset row 1" in (proc.stdout + proc.stderr)
 
 
 def test_cumulative_id_streaming_folds_to_one_answer(workdir, dataset):

@@ -549,3 +549,7 @@ BenchError（预留大页是管理员动作，工具只消费不配置）。
 - 网关/混合后端只能给出低置信度并显式警告，不承诺“引擎均一”。
 - 控制动作改变服务端状态，只在显式授权下执行。
 - vLLM 的 `prompt_tokens_details` 是否出现取决于部署参数，报告会明确标注 unknown。
+
+## run 的两段式前缀透传
+
+`kvpress run --record-output-ids` 与 `--prefix-ids FILE`（可重复）是 tokpress 同名功能的开关：前者把引擎生成的 ids 记进结果，后者把 ids 文件里的前缀拼到每条数据集切片之后（详见 README_tokpress.md「三段式前缀」）。两者都要求 sglang 引擎（ids 的流式回吐靠它的 `return_token_ids`）。

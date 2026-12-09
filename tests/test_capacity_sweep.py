@@ -3155,7 +3155,7 @@ def test_flat_two_turn_run_end_to_end(tmp_path, monkeypatch):
             return {"cleared": True}
         seen.append((step["kind"], step.get("turn"),
                      step.get("prompt_tokens"),
-                     bool(step.get("continuation"))))
+                     bool(step.get("prefix_ids"))))
         if step["kind"] == "measure":
             return _mk_meas(step["n"], tiers=["device"] * step["n"])
         return _mk_replay_meas(step)

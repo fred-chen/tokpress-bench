@@ -543,7 +543,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 - **续写口径 `--continuation`（两种）**。**`replay`（直跑多轮的默认）**：每轮新增
   的 N 个 token 是**引擎上一轮实际回吐的那 N 个**——tokpress 用 sglang 的
   `return_token_ids` 把流式 ids 收进结果文件，下一轮把「数据集前缀 + 这段回吐」
-  原样发回去（`kvpress run --continuation <上一轮结果.json>`，逐行按 offset 配对；
+  原样发回去（`kvpress run --prefix-ids <上一轮结果.json>`，逐行按绝对行号配对；
   引擎必须恰好回吐 N 个，`ignore_eos` 保证）。于是记录轮请求的前缀**正是它的预热
   轮刚写进树的内容**，命中深度 = 整个请求前缀（减去最后一个不完整 chunk），与
   真实多轮对话一致；也正因此直跑整条梯子**只需要一次冷重置**：记录轮对每个请求

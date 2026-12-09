@@ -97,14 +97,15 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--capture-raw", choices=("none", "first", "all"),
                      default=None, help="raw reply capture mode")
     run.add_argument("--record-output-ids", action="store_true", default=None,
-                     help="ask the engine to stream the generated token ids "
-                          "and archive them per sample -- the material a "
-                          "later --continuation replays (sglang dialect)")
-    run.add_argument("--continuation", action="append", default=None,
-                     metavar="RESULT",
-                     help="replay the listed tokpress result files' "
-                          "output_ids as each request's prompt tail (pass "
-                          "once per file; requires the generate API)")
+                     help="forward tokpress --record-output-ids: archive the "
+                          "ids the engine generates for every sample (the "
+                          "material --prefix-ids later replays; needs the "
+                          "sglang dialect)")
+    run.add_argument("--prefix-ids", "--continuation", dest="prefix_ids",
+                     action="append", default=None, metavar="IDSFILE",
+                     help="forward tokpress --prefix-ids: a file of token ids "
+                          "appended to each request's dataset slice (stage 2 "
+                          "of the prompt); repeatable, later files override")
     run.add_argument("--cache-layer", choices=("device", "host", "storage"),
                      default=None,
                      help="after the run, place its KV in the given tier; "
@@ -377,7 +378,7 @@ _RUN_OVERRIDES = {
     "decode_tokens": "decode_tokens",
     "label": "label",
     "capture_raw": "capture_raw",
-    "continuation": "continuation",
+    "prefix_ids": "prefix_ids",
     "record_output_ids": "record_output_ids",
     "request_extra": "request_extra",
     "verify_dataset": "verify_dataset",

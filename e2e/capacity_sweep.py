@@ -1154,8 +1154,8 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
              "--dataset-offset", str(step.get("offset", 0)),
              "--num-requests", str(step["n"]),
              "--decode-tokens", str(dec)]
-    for cf in step.get("continuation") or []:
-        extra += ["--continuation", str(cf)]
+    for cf in step.get("prefix_ids") or []:
+        extra += ["--prefix-ids", str(cf)]
     if step.get("record_output_ids"):
         extra += ["--record-output-ids"]
     argv = _kvpress_argv(args, extra)
@@ -1304,7 +1304,10 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
         # which engine this wave actually ran against: a salvage needs it to
         # prove the files belong to this run's endpoint
         "endpoint": cfg.get("endpoint"),
-        "continuation": bool(cfg.get("continuation")),
+        # did this wave's requests carry stage-2 prefixes? (older waves
+        # echoed the request under --continuation, the same flag alias)
+        "continuation": bool(cfg.get("prefix_ids")
+                             or cfg.get("continuation")),
         "prompt_tokens": sent_max or cfg.get("prompt_tokens"),
         "requests": len(tiers) or summary.get("requests"),
         "ok": summary.get("ok"),
@@ -4519,7 +4522,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             if src is None:
                                 _die("internal：续写链第 %d 轮 offset %d 没有"
                                      "上游结果可接" % (t, ws["offset"]))
-                            ws["continuation"] = [src]
+                            ws["prefix_ids"] = [src]
                         else:
                             ws.pop("continuation", None)
                         meas = run_step(args, ws)
@@ -4555,7 +4558,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if dirty:
                         break
                 w = entry["wave"]
-                w["step"]["continuation"] = list(prev.values())
+                w["step"]["prefix_ids"] = list(prev.values())
                 for cell in w["cells"]:
                     _bucket(cell)["warm_runs"] = list(sink)
                 if dirty:
