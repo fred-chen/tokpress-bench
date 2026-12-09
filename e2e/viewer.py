@@ -257,7 +257,6 @@ const LAYER_COLORS = { miss: "#6a737d", device: "#d1495b",
                        storage: "#2ea043", "device+storage": "#2ea043",
                        "device+host+storage": "#8250df", mixed: "#8250df",
                        live: "#6a737d" };
-const DASHES = ["", "6,4", "2,3", "10,3,2,3"];
 // categorical fallback for series that would otherwise share a colour (two
 // runs of the same deployment): a chart must be readable by colour, not only
 // by decoding dash patterns
@@ -326,8 +325,9 @@ function labelOf(run) {
   return d.label || run.label || d.stamp || run.file;
 }
 function dashStyle(color, dash) {
-  return dash ? "background:repeating-linear-gradient(90deg," + color +
-    " 0 6px,transparent 6px 10px)" : "background:" + color;
+  /* dashes are gone: every series is identified by its colour, so the swatch
+     is a plain solid bar (the `dash` argument stays for old call sites) */
+  return "background:" + color;
 }
 
 /* ---- generic line chart -------------------------------------------------- */
@@ -592,7 +592,7 @@ function renderPicker(runs) {
   });
   h += "</tbody></table>";
   h += '<p class="hint">同一张图里可以选多个文件：<b>每个系列一种颜色</b>（同一' +
-    "部署的不同运行也会分到不同颜色，虚线只作辅助），曲线都是浏览器现在就从" +
+    "部署的不同运行也会分到不同颜色），曲线都是浏览器现在就从" +
     "这些 JSON 画出来的。</p>";
   $("picker").innerHTML = h;
 }
@@ -654,7 +654,7 @@ async function loadFiles(files) {
       return;
     }
     if (STATE.runs.length > 1) {
-      setStatus("两类数据混选：在本页一起显示（每个系列一种颜色，虚线只作辅助）");
+      setStatus("两类数据混选：在本页一起显示（每个系列一种颜色）");
     }
   }
   render();
@@ -763,7 +763,6 @@ function capSeries(runs, xs, profs, wid, key) {
     if (!pts.some((p) => p && p.y != null)) return;
     out.push({ name: labelOf(r) + " · " + profMeta(pf).label,
       color: LAYER_COLORS[pf] || "#555", doc: r.doc,
-      dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
       points: pts });
   }));
   return out;
@@ -824,8 +823,7 @@ function capRender(runs) {
       if (pts.some((p) => p && p.y != null)) {
         hs.push({ name: labelOf(r) + " · " + profMeta(pf).label,
           color: LAYER_COLORS[pf] || "#555",
-          dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
-          points: pts });
+              points: pts });
       }
     }));
     let hits = "";
@@ -966,8 +964,7 @@ function benRender(runs) {
       if (one.some((p) => p && p.y != null)) {
         ttft.push({ name: labelOf(r) + " · " + l,
           color: LAYER_COLORS[l] || "#555",
-          dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
-          points: one });
+              points: one });
       }
       const two = uniq.map((c) => {
         const key = Object.keys(r.doc.cells || {}).find((k) => {
@@ -983,8 +980,7 @@ function benRender(runs) {
       if (two.some((p) => p && p.y != null)) {
         tps.push({ name: labelOf(r) + " · " + l,
           color: LAYER_COLORS[l] || "#555",
-          dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
-          points: two });
+              points: two });
       }
     }));
     if (!ttft.length) return;
@@ -1167,7 +1163,7 @@ def render_page(*, series: Optional[str], css: str, switcher: str = "",
             "<p class=hint>本页<b>不含数据</b>：一开始是空的。选中 "
             "<code>runs/</code> 下的数据文件后，表格与曲线全部由浏览器现在就"
             "地从 JSON 画出来；可同时选多个运行做对比（每个系列一种颜色，"
-            "同一部署的不同运行也会分到不同颜色，虚线只作辅助）。</p>"
+            "同一部署的不同运行也会分到不同颜色）。</p>"
             "<div class=bar>"
             "<button id=refresh>刷新清单</button>"
             "<button id=load class=primary>加载选中</button>"
