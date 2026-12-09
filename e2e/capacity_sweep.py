@@ -30,7 +30,8 @@
 
 Default coverage: coding scenario, concurrency 1/2/4/8/16/32/64, three
 profiles.  Report is a separate artefact from e2e/cache_benefit.py:
-runs/e2e-capacity-<stamp>.{md,html,json} + runs/charts-capacity/<stamp>/,
+runs/e2e-capacity-<stamp>[-<run-label>].{md,html,json} and
+runs/charts-capacity/<stamp>/,
 with its own centre page runs/capacity-index.html.
 
 Usage:
@@ -1058,7 +1059,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     multi = len(args.workloads) > 1
     wlist = "、".join(
         "%s（前缀 %d + decode %d ⇒ 每请求 KV %d tok）"
-        % (w["label"], w["prompt"], w["decode"], w["prompt"] + w["decode"])
+        % (w["label"], w["prompt"], w["decode"], row_footprint(w))
         for w in args.workloads.values())
     flat_mode = bool(getattr(args, "flat", False))
     A(lines, "# %s" % ("直跑曲线：场景 × 并发（未分层）" if flat_mode else
@@ -1135,7 +1136,10 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     A(lines, head)
     A(lines, "|---" * (7 if multi else 6) + "|")
     for wid, wl in args.workloads.items():
-        pr = wl["prompt"] + wl["decode"]
+        # same number the plan divides capacity by (a conversation holds its
+        # prompt plus every round's decode), or this table would advertise a
+        # warm cap the run never used
+        pr = row_footprint(wl)
         for profile in args.profiles:
             if getattr(args, "flat", False):
                 ktxt, full = "—（不分层，不预热）", None
@@ -1471,7 +1475,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     A(lines, "- 图表：`runs/charts-capacity/%s/*.svg` 由本报告数据确定性生成"
       "（纯 SVG，暗色自适应）；每工作负载一个分面，分面内各档部署各一条线。"
       % stamp)
-    A(lines, "- 数据文件：同戳 `.json`（结构化全量）与逐轮 `kvpress-*.analysis.json`"
+    A(lines, "- 数据文件：同名 `.json`（结构化全量，文件名带 `--run-label`）与逐轮 `kvpress-*.analysis.json`"
       "（逐请求明细 + tier 证据）。")
     A(lines, "")
 
@@ -1566,7 +1570,7 @@ def _wl(args, wid: str) -> Dict[str, Any]:
 
 def _wl_pr(args, wid: str) -> int:
     wl = _wl(args, wid)
-    pr = int(wl.get("prompt") or 0) + int(wl.get("decode") or 0)
+    pr = row_footprint(wl) if wl else 0
     return pr or int(args.per_request_tokens or 0)
 
 
@@ -1694,6 +1698,27 @@ def _verdict(cells, args) -> List[str]:
         if parts:
             out.append(("结论（%s）：" % wl["label"] if multi else "结论：")
                        + "；".join(parts) + "。")
+        # The single most common misreading of this report: the lines look
+        # "not measured" because they lie exactly on top of each other.  Below
+        # the smallest deployment's warm cap the (K, C) of every line coincide,
+        # so the engine runs ONE wave and each line is a different ledger over
+        # the same requests -- identical TTFT is arithmetic, not a gap.
+        shared = sorted({int(c["conc"]) for c in cells
+                         if c.get("workload") == wid
+                         and int(c.get("shared_by") or 1) > 1})
+        apart = sorted(set(args.concurrency) - set(shared))
+        if len(args.profiles) > 1 and shared:
+            out.append(
+                "读图提醒：%s 这些并发档上，各档部署是**同一次实测**（预热行数与"
+                "并发都相同 ⇒ 引擎只跑一波），按各自口径记账后 TTFT 必然一模一样，"
+                "曲线重合不是没测到。%s两条线的实际差别在命中/越界（§4）以及 %s。"
+                % ("、".join("c%d" % x for x in shared),
+                   "共用上限 %d 行，超过才分波。"
+                   % max(int(c.get("warm_target") or 0) for c in cells
+                         if int(c["conc"]) == max(shared))
+                   if apart else "本次所有并发都在上限之内，所以全程共用实测。",
+                   "、".join("c%d" % x for x in apart) if apart
+                   else "没有更高的档"))
     return out
 
 
@@ -2163,10 +2188,12 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "charts": list(charts),
         "cells": {c["cell"]: c for c in cells},
     }
-    out_json = RUNS / ("e2e-capacity-%s.json" % stamp)
+    stem = run_stem(stamp, getattr(args, "run_label", None),
+                    getattr(args, "out_stem", None))
+    out_json = RUNS / (stem + ".json")
     out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2)
                         + "\n", encoding="utf-8")
-    out_md = RUNS / ("e2e-capacity-%s.md" % stamp)
+    out_md = RUNS / (stem + ".md")
     out_md.write_text(md, encoding="utf-8")
     emit_html(stamp, md, out_md, out_json)
     index = write_index(stamp)
@@ -2361,6 +2388,14 @@ def load_resume(args) -> None:
         log("NOTE: %d 个沿用格的重复波少于本次要求的 %d 次，不补测重复波；"
             "要重测请开新运行" % (len(thin), reps))
 
+    # merging into an existing run must not spawn a second file next to it:
+    # the file being resumed is the run's identity (--compare points at it)
+    args.out_stem = path.stem
+    _slug = run_slug(getattr(args, "run_label", None))
+    if _slug and not path.stem.endswith("-" + _slug):
+        log("NOTE: 本次 --run-label=%s 与文件名后缀不一致 —— 合并后的报告仍写回 "
+            "%s（运行身份不变），新名字只进报表标题与 JSON 的 label 字段"
+            % (args.run_label, path.name))
     args.resume_stamp = str(doc.get("stamp") or path.stem.replace(
         "e2e-capacity-", ""))
     args.resume_rows = old_rows
@@ -2458,12 +2493,28 @@ def render_only(json_path: Path) -> int:
     stamp = doc.get("stamp") or json_path.stem.replace("e2e-capacity-", "")
     normalise_doc_profiles(doc)
     args = _args_from_doc(doc)
+    # re-rendering rewrites THIS report, not a parallel unlabeled copy of it
+    args.out_stem = json_path.stem
+    stale = 0
+    for w in (doc.get("workloads") or {}).values():
+        # a payload written before the round count reached the display name
+        # still records `turns`; the reader needs to know which round the curve
+        # is, so the label is recomputed exactly like a fresh run would
+        want = workload_label(w.get("scenario"), int(w.get("prompt") or 0),
+                              int(w.get("decode") or 0), turns_of(w))
+        if want and w.get("label") != want:
+            w["label"] = want
+            stale += 1
     recounted = backfill_evidence(doc)
-    if recounted:
-        # the payload stored the counts of its own day; keep JSON and report
-        # consistent rather than silently disagreeing with each other
+    if stale or recounted:
+        # the payload stores what its own build believed; --compare and --resume
+        # read it back, so a report that disagrees with its own JSON is a trap
         json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2)
                              + "\n", encoding="utf-8")
+    if stale:
+        log("[capacity] 按当前口径重写负载标签并存回：%d 个（补上轮数与被记录的"
+            "那一轮）" % stale)
+    if recounted:
         log("[capacity] 按逐请求证据重算命中数：%d 格（mixed 行此前被算作未命中）"
             % recounted)
     cells = list((doc.get("cells") or {}).values())
@@ -2556,7 +2607,7 @@ def resolve_coverage(args) -> None:
                           "prompt": pr, "decode": dec, "turns": rounds}
     args.workloads = workloads
     # the longest workload drives the dry-plan cost and the default K line
-    args.per_request_tokens = max(w["prompt"] + w["decode"]
+    args.per_request_tokens = max(row_footprint(w)
                                   for w in workloads.values())
     first = next(iter(workloads.values()))
     args.scenario_prompt = first["prompt"]
@@ -2754,12 +2805,48 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
            _thousands(cost["hit_tokens"]), cost["purges"], cost["waves"]))
 
 
+LABEL_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def run_slug(label: Optional[str]) -> str:
+    """File-name-safe form of --run-label ("a100 l1", "hicache-on/2" ->
+    a100-l1, hicache-on-2)."""
+    if not label:
+        return ""
+    return LABEL_SAFE_RE.sub("-", str(label)).strip("-.")[:48].strip("-.")
+
+
+def run_stem(stamp: str, label: Optional[str] = None,
+             base: Optional[str] = None) -> str:
+    """`runs/<stem>.{json,md,html}` for one run.
+
+    The label belongs in the FILE NAME, not only in the payload: a run is
+    identified by what it measured ("a100-l1+l2"), and stamp-only names leave a
+    folder of a dozen `e2e-capacity-2026*.json` files that nothing but `--compare`
+    can tell apart.  A resume or --render-only passes `base` (the file it is
+    continuing), so one run stays exactly one file even when the label changes.
+    """
+    stem = base or ("e2e-capacity-%s" % stamp)
+    slug = run_slug(label)
+    if base:
+        # a resume or --render-only continues an EXISTING file, and that name is
+        # the run's identity (--compare, --resume and the report server all
+        # point at it).  A different --run-label then updates the report's series
+        # name but must not move the file, or one run ends up as two copies.
+        return base
+    if slug:
+        stem = "%s-%s" % (stem, slug)
+    return stem
+
+
 def serve_report(stamp: str, args) -> Optional[int]:
     """Same detached http.server as the cache-benefit series: its probe
     page answers from the shared runs/ root, so an already-running report
     server is reused and both centres come up on one port."""
-    return cb.serve_report(RUNS, "e2e-capacity-%s.html" % stamp,
-                           args.serve_port, not args.no_serve)
+    stem = run_stem(stamp, getattr(args, "run_label", None),
+                    getattr(args, "out_stem", None))
+    return cb.serve_report(RUNS, stem + ".html", args.serve_port,
+                           not args.no_serve)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

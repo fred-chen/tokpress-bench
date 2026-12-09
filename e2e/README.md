@@ -284,7 +284,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 ./e2e/capacity_sweep.py --config ... --tiers device,device+host,device+host+storage \
     --capacity device=10,host=31                                      # 手算 K
 ./e2e/capacity_sweep.py --config ... --warm-cap 32                     # 给 L3 档封顶，省时间
-./e2e/capacity_sweep.py --render-only runs/e2e-capacity-<stamp>.json   # 离线重渲染
+./e2e/capacity_sweep.py --render-only runs/e2e-capacity-<stamp>[-label].json  # 离线重渲染
 ```
 
 规则与注意：
@@ -394,6 +394,11 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 ```
 
 
+**两条线什么时候"必然重合"**：并发没有超过较小那档的预热上限时，几档部署需要的
+`(K, C)` 完全相同，引擎**只跑一波**，报表按各自口径记账 ⇒ TTFT 一模一样（差别只在
+命中/越界那一列）。这是分层设计的算术，不是漏测；§0 会直接写出哪些并发档共用实测、
+从哪一档开始分波。想让 TTFT 分开，并发必须越过那档的上限。
+
 ### 每格是一场多轮对话（`--turns`，默认 2）
 
 并发 C = **C 个用户**，每人一格内进行 K 轮对话：
@@ -496,9 +501,15 @@ NOTE: 未指定但将沿用的部署：device —— 只带入已有格子，不
 ./e2e/capacity_sweep.py --endpoint http://ai4090:30000 \
     --scenario coding --run-label after
 # 3) 合并成一张对比报表（只读 JSON，不发引擎请求，可与实跑并行）
-./e2e/capacity_sweep.py --compare runs/e2e-capacity-<T1>.json \
-    runs/e2e-capacity-<T2>.json --baseline before --run-label "hicache-size 对照"
+./e2e/capacity_sweep.py --compare runs/e2e-capacity-<T1>-before.json \
+    runs/e2e-capacity-<T2>-after.json --baseline before --run-label "hicache-size 对照"
 ```
+
+**产出文件名带 `--run-label`**（`runs/e2e-capacity-<stamp>-<label>.{json,md,html}`）：
+label 里的非法字符转成 `-` 并截到 48 字符。`--resume` 与 `--render-only` **写回原
+文件、不改名**——文件就是这场运行的身份（`--compare`/报表服务器都指着它），resume
+时换了 `--run-label` 只改报表标题与 JSON 里的 `label` 字段，并会打一行 NOTE 说明。
+`--turns ≥ 2` 的运行标签本身也带轮数（`×2 轮（记录第 2 轮，前缀 8321）`）。
 
 产出 `runs/e2e-capacity-cmp-<stamp>.{md,html,json}`，登记在容量系列中心页（历史
 行标「对比 N 次运行 · 基准 X」）。内容：§0 运行清单（端点/引擎版本/形态/并发档/

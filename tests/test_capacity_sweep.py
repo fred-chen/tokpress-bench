@@ -2441,3 +2441,96 @@ def test_payload_turns_falls_back_to_one_never_zero(tmp_path):
     p3.write_text(json.dumps({"turns": 2, "workloads": {"w": {"turns": 3}}}),
                   encoding="utf-8")
     assert cs._payload_turns(str(p3)) == 2      # the run's own field wins
+
+
+# -------------------------------------------------- file naming by label --
+def _fake_engine(monkeypatch, hits=True):
+    def fake(args, step):
+        if step["kind"] == "control":
+            return {"cleared": True}
+        if step["kind"] == "measure":
+            n = step["n"]
+            return _mk_meas(n, tiers=(["device"] * n if hits else ["miss"] * n))
+        return _mk_meas(step["n"])
+    monkeypatch.setattr(cs, "run_step", fake)
+
+
+def test_run_label_is_part_of_every_output_file(tmp_path, monkeypatch):
+    """A folder of `e2e-capacity-2026*.json` is unusable once you have run a
+    dozen configurations; the label says what each file measured."""
+    _fake_main_args(tmp_path, monkeypatch)
+    _fake_engine(monkeypatch)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
+                    "8193+128", "--concurrency", "1", "--run-label",
+                    "a100 l1/2"]) == 0
+    got = sorted(tmp_path.glob("e2e-capacity-*.json"))
+    assert len(got) == 1 and got[0].stem.endswith("-a100-l1-2")
+    stem = got[0].stem
+    for ext in (".md", ".html"):
+        assert (tmp_path / (stem + ext)).is_file(), stem + ext
+
+
+def test_resume_updates_the_same_file_even_under_a_new_label(tmp_path,
+                                                             monkeypatch,
+                                                             capsys):
+    _fake_main_args(tmp_path, monkeypatch)
+    _fake_engine(monkeypatch)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
+                    "8193+128", "--concurrency", "1", "--run-label",
+                    "first"]) == 0
+    before = sorted(tmp_path.glob("e2e-capacity-*.json"))
+    assert len(before) == 1 and before[0].stem.endswith("-first")
+    capsys.readouterr()
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
+                    "8193+128", "--concurrency", "1,4", "--resume",
+                    str(before[0]), "--run-label", "renamed"]) == 0
+    after = sorted(tmp_path.glob("e2e-capacity-*.json"))
+    # merging into a run must not spawn a second copy of it under the new name
+    assert [p.name for p in after] == [before[0].name]
+    got = capsys.readouterr()
+    assert "仍写回" in (got.out + got.err)      # and it says so out loud
+    doc = json.loads(before[0].read_text(encoding="utf-8"))
+    assert sorted(int(c["conc"]) for c in doc["cells"].values()) == [1, 4]
+
+
+def test_render_only_keeps_the_name_and_refreshes_the_label(tmp_path,
+                                                            monkeypatch,
+                                                            capsys):
+    _fake_main_args(tmp_path, monkeypatch)
+    _fake_engine(monkeypatch)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
+                    "8193+128", "--concurrency", "1", "--run-label",
+                    "keep"]) == 0
+    js = next(tmp_path.glob("e2e-capacity-*.json"))
+    doc = json.loads(js.read_text(encoding="utf-8"))
+    for w in doc["workloads"].values():
+        w["label"] = "自定义 8193×128 tok"      # what a mid-change build wrote
+    js.write_text(json.dumps(doc), encoding="utf-8")
+    capsys.readouterr()
+    assert cs.main(["--render-only", str(js)]) == 0
+    got = capsys.readouterr()
+    assert "重写负载标签" in (got.out + got.err)
+    assert js.with_suffix(".md").read_text(encoding="utf-8").count(
+        "×2 轮（记录第 2 轮，前缀 8321）") > 0
+    # no parallel unlabeled copy was created
+    assert sorted(p.name for p in tmp_path.glob("e2e-capacity-*.json")) == [
+        js.name]
+
+
+def test_section0_says_shared_waves_are_one_measurement(tmp_path, monkeypatch):
+    """Two lines lying on top of each other reads as "the other one was never
+    measured"; below the warm cap they ARE the same wave, so say it."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    args.profiles = ["device", "device+host"]
+    args.concurrency = [1, 8, 64]
+    cells = [c for c in _cells() if c["profile"] in args.profiles]
+    for c in cells:
+        # c1 and c8 sit below the HBM line's warm cap (same wave for both
+        # lines); c64 exceeds it, so there each line got its own wave
+        c["shared_by"] = 2 if c["conc"] in (1, 8) else 1
+    md = cs.render_markdown(args, "S", cells, {})
+    assert "同一次实测" in md and "不是没测到" in md
+    assert "c1、c8" in md
+    assert "c64" in md                       # and it names where they diverge
