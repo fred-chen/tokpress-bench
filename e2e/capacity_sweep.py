@@ -1864,9 +1864,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "这次命中、也只是同一会话的旁支；旧行的预热因此变成便宜的恢复，省"
               "下的正是这些重复 prefill。tier 归属照实记录（那是**真命中**：上一"
               "轮回吐的 KV 被这一轮读到），但直跑没有「部署」概念，不作层级结论；"
-              "跨配置比较用 `--compare` 合并。dataset 续写的旧口径（逐格冷重置）"
-              "仍可用 `--continuation dataset` 复现，`--resume` 会自动沿用自己的"
-              "口径。"
+              "跨配置比较用 `--compare` 合并。dataset 口径仍是分层模式与历史"
+              "运行的口径：`--resume` 按运行记录自动沿用，不是也不是可选项。"
               if conv else
               "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、**格间不复"
               "用**——每格自己 `drop_cache --include-storage` → grace →（多轮"
@@ -3991,20 +3990,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "still be resident to be a hit.  Use --turns 1 for "
                          "the single-shot shape (warm the exact prefix, then "
                          "measure it)")
-    ap.add_argument("--continuation", choices=("replay", "dataset"),
-                    default=None, metavar="MODE",
-                    help="what a conversation round's prompt continues from "
-                         "(flat: default replay; tiered: fixed dataset).  "
-                         "replay appends the ENGINE'S OWN reply of the "
-                         "previous round (tokpress records the streamed "
-                         "output ids per row) -- the flat curve then means "
-                         "what a real conversation means, and because every "
-                         "cell measures a first pass through content its own "
-                         "warm wave wrote, cells chain on ONE cold reset "
-                         "instead of purging per cell.  dataset slices the "
-                         "next M+N tokens from the row instead (tiered mode: "
-                         "the K boundary maths is that regime; old flat runs "
-                         "keep it via --resume)")
     ap.add_argument("--strict", action="store_true",
                     help="exit 3 when a cell hit a tier deeper than its "
                          "profile allows")
@@ -4129,22 +4114,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.safety != DEFAULT_SAFETY or args.warm_chunk != DEFAULT_WARM_CHUNK:
             log("NOTE: 直跑模式不按容量折算，--safety / --warm-chunk 不起作用"
                 "（预热波仍按 --warm-chunk 分批发送，但不受容量上限约束）")
-    # continuation source (flat/tiered decided above).  A resumed run keeps
-    # the regime its waves were actually written under (mixing replay and
-    # dataset rounds into one ladder would stitch two hit depths into one
-    # curve); a fresh flat conversation run gets the mode matching its
-    # original requirement (每轮回放引擎自己的回应).
-    if args.continuation is None and args.resume:
+    # continuation regime -- not a knob, a property of the mode.  Flat
+    # conversation runs chain the engine's own answers (replay): every cell
+    # measures a first pass through content its own warm wave wrote, so the
+    # whole ladder rides ONE cold reset.  Tiered runs keep the dataset
+    # geometry the K-boundary maths is built on.  A resumed run inherits the
+    # regime its cells were measured under (bundles carry it; salvaged waves
+    # derive it from their run configs) -- one curve never mixes depths.
+    if args.resume:
         args.continuation = (_resume_doc(args.resume)
                              or {}).get("continuation") or "dataset"
-    if args.continuation is None:
+    else:
         args.continuation = "replay" if args.flat else "dataset"
-    if args.continuation == "replay" and not args.flat:
-        _die("--continuation replay 只适用于直跑：分层模式的 K 边界折算与"
-             "冷尾对照建立在数据集续写口径上，replay 会把命中深度整体加深"
-             "一轮，等这套折算跟上再放开")
-    if args.continuation == "replay" and args.turns < 2:
-        log("NOTE: --turns 1 没有上一轮可续；replay 对单轮直跑等同 dataset")
 
     args.capacity = _parse_capacity(args.capacity)
     resolve_coverage(args)          # scenarios vs manual lengths (see above)
@@ -4521,8 +4502,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 _die("internal：续写链第 %d 轮 offset %d 没有"
                                      "上游结果可接" % (t, ws["offset"]))
                             ws["prefix_ids"] = [src]
-                        else:
-                            ws.pop("continuation", None)
                         meas = run_step(args, ws)
                         prog.done(True)
                         log(_pline())
