@@ -865,7 +865,7 @@ def test_dry_run_previews_ladder_and_bands_and_sends_nothing(tmp_path,
     # coding x2 rounds => footprint 57,400 (M+N + N); CAPS edges:
     # floor(.9*656768/57400)=10, floor(.9*1970368/57400)=30 -> each band
     # sampled to its edges, the pair (10,11)/(30,31) included
-    assert "并发采样点（9 档）：1/5/10/11/20/30/31/38/76" in out
+    assert "并发采样点（9 档）：1,5,10,11,20,30,31,38,76" in out
     assert "HBM 全命中 c1..c10 → 1/5/10" in out
     assert "HBM+L2 覆盖 c11..c30 → 11/20/30" in out
     assert "开放区 c31.." in out and "31/38/76" in out
@@ -891,7 +891,7 @@ def test_dry_run_names_the_finite_collapse_tail(tmp_path, monkeypatch,
                   "--scenario", "coding", "--dry-run"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "并发采样点（9 档）：1/5/10/11/20/30/31/38/76" in out
+    assert "并发采样点（9 档）：1,5,10,11,20,30,31,38,76" in out
     assert "退化区 c31.." in out and "全部重算" in out
     assert "开放区" not in out
 

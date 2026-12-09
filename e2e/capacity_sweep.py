@@ -680,8 +680,9 @@ def _ladder_report(args) -> None:
                                else "有这一层但未报总量"))
     log("[capacity] 各层容量：" + (" · ".join(bits) or "未探到"))
     ladder = list(args.concurrency or [])
+    # comma-separated: the line pastes straight into --concurrency
     log("[capacity] 并发采样点（%d 档）：%s"
-        % (len(ladder), "/".join(map(str, ladder)) or "—"))
+        % (len(ladder), ",".join(map(str, ladder)) or "—"))
     if not ladder:
         return
     if args.unmatchable and len(args.unmatchable) >= len(args.workloads or {}):
@@ -3716,7 +3717,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             log("[capacity] 并发采样点由 detect 容量与负载 footprint 折算"
                 "（%d 档，每个命中区间 2~3 点、区间边界成对；唯一上限是"
                 "数据集行数）：%s"
-                % (len(auto), "/".join(map(str, auto))))
+                % (len(auto), ",".join(map(str, auto))))
         else:
             args.concurrency = list(DEFAULT_CONCURRENCY)
             log("[capacity] detect 没给出可折算的容量，并发退回固定 %d 档：%s"
