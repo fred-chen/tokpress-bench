@@ -254,7 +254,7 @@ def test_the_renderers_actually_draw_payloads(runs):
                   if ln.startswith("SMOKE_LABELS ")]
     labels = json.loads(label_line[0][len("SMOKE_LABELS "):])
     assert labels["device"] == "仅 HBM（device）"
-    assert labels["live"] == "当前部署（未分层）"
+    assert labels["live"] == ""           # flat: no deployment to name
     assert labels["liveLeak"] == 0        # a line with every tier leaks nothing
 
 

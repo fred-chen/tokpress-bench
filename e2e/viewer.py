@@ -62,7 +62,8 @@ DEFAULT_PROFILE_META: Dict[str, Dict[str, Any]] = {
     "device+host+storage": {"label": "HBM + L2 + L3（全开）",
                             "tiers": ["device", "host", "storage"],
                             "missing": []},
-    "live": {"label": "当前部署（未分层）",
+    # flat runs are one deployment measured as-is: no name to show
+    "live": {"label": "",
              "tiers": ["device", "host", "storage"], "missing": []},
 }
 
@@ -762,7 +763,7 @@ function summaryTable(runs) {
       esc(r.file) + "</code></td><td>" + esc(d.stamp || "") + "</td><td>" +
       esc(d.endpoint || "") + "</td><td>" +
       (r.series === "benefit" ? "收益阶梯（" + ((d.layers || []).join(" → ") ||
-        "?") + "）" : (d.flat ? "直跑（未分层）" : "分层 --tiers") +
+        "?") + "）" : (d.flat ? "直跑" : "分层 --tiers") +
         ((d.turns || 1) > 1 ? " · " + d.turns + " 轮" : "")) +
       "</td><td>" + esc(wl) + "</td><td>" +
       [...new Set(Object.keys(d.cells || {}).map((k) => {
@@ -838,6 +839,11 @@ function capValue(cell, key) {
   const v = m[key];
   return (v == null || !isFinite(Number(v))) ? null : Number(v);
 }
+function seriesName(r, pf) {
+  /* a flat run's profile has no label: the series is just the run */
+  const l = profMeta(pf).label;
+  return l ? labelOf(r) + " · " + l : labelOf(r);
+}
 function capSeries(runs, xs, profs, wid, key) {
   const out = [];
   runs.forEach((r, ri) => profs.forEach((pf) => {
@@ -848,7 +854,7 @@ function capSeries(runs, xs, profs, wid, key) {
                  ? Math.round(Number((cell.measure || {}).wall_s)) : null };
     });
     if (!pts.some((p) => p && p.y != null)) return;
-    out.push({ name: labelOf(r) + " · " + profMeta(pf).label,
+    out.push({ name: seriesName(r, pf),
       color: LAYER_COLORS[pf] || "#555", doc: r.doc,
       points: pts });
   }));
@@ -859,7 +865,7 @@ function capTable(runs, xs, wid, key, fmt, markLeak) {
     xs.map((c) => "<th>c" + c + "</th>").join("") + "</tr></thead><tbody>";
   runs.forEach((r) => (r.doc.profiles || []).forEach((pf) => {
     if (!xs.some((c) => capAt(r, wid, pf, c))) return;
-    h += "<tr><td>" + esc(labelOf(r)) + " · " + esc(profMeta(pf).label) +
+    h += "<tr><td>" + esc(seriesName(r, pf)) +
       "</td>" + xs.map((c) => {
         const cell = capAt(r, wid, pf, c);
         if (!cell) return '<td class="num">—</td>';
@@ -908,7 +914,7 @@ function capRender(runs) {
         return { y: req ? 100 * Number(cell.hits || 0) / req : null };
       });
       if (pts.some((p) => p && p.y != null)) {
-        hs.push({ name: labelOf(r) + " · " + profMeta(pf).label,
+        hs.push({ name: seriesName(r, pf),
           color: LAYER_COLORS[pf] || "#555",
               points: pts });
       }
@@ -923,8 +929,8 @@ function capRender(runs) {
         "</tr></thead><tbody>" +
         runs.map((r) => (r.doc.profiles || []).map((pf) => {
           if (!xs.some((c) => capAt(r, wid, pf, c))) return "";
-          return "<tr><td>" + esc(labelOf(r)) + " · " +
-            esc(profMeta(pf).label) + "</td>" + xs.map((c) => {
+          return "<tr><td>" + esc(seriesName(r, pf)) +
+            "</td>" + xs.map((c) => {
               const cell = capAt(r, wid, pf, c);
               if (!cell) return '<td class="num">—</td>';
               return '<td class="num">' + (cell.hits || 0) + "/" +

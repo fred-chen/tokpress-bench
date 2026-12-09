@@ -135,7 +135,10 @@ PROFILES: Dict[str, Dict[str, Any]] = {
     # run makes no claim about WHICH level served it -- it only reports what
     # the engine said, which is exactly what a manual A/B of engine settings
     # needs.  Not in PROFILE_ORDER, so ordinary sweeps never pick it up.
-    "live": {"label": "当前部署（未分层）",
+    # flat mode is a single deployment measured as-is; it has no name to show,
+    # so its label is empty and every table/chart drops the deployment column
+    # (a report that repeats "当前部署（未分层）" 20 times says nothing).
+    "live": {"label": "",
              "tiers": ("device", "host", "storage"),
              "budget": ("device", "host", "storage"), "color": "#8250df"},
 }
@@ -982,8 +985,13 @@ def _sorted_tiers(counts: Dict[str, int]) -> List[Tuple[str, int]]:
 
 def plabel(profile: str, args=None) -> str:
     """Deployment label.  One accessor so tables, charts and §9 all read the
-    same wording."""
+    same wording.  Empty for the flat single-deployment run."""
     return PROFILES[profile]["label"]
+
+
+def dlab(profile: str, args=None, fallback: str = "实测") -> str:
+    """Non-empty label for a column header / chart legend."""
+    return plabel(profile, args) or fallback
 
 
 def _served_sets(measure: Dict[str, Any], profile: str
@@ -1111,16 +1119,22 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         % (w["label"], w["prompt"], w["decode"], row_footprint(w))
         for w in args.workloads.values())
     flat_mode = bool(getattr(args, "flat", False))
-    A(lines, "# %s" % ("直跑曲线：场景 × 并发（未分层）" if flat_mode else
+    A(lines, "# %s" % ("直跑曲线：场景 × 并发" if flat_mode else
                        "缓存扩容性能：每加一层缓存，能多撑多少并发、"
                        "性能掉多少（场景 × 并发）"))
     A(lines, "")
-    A(lines, "- 目标：同一份工作集（每请求一个**不同**前缀）在并发 "
-      "%s 下，%s（共 %d 种部署）各能撑住多少并发；越界之后每请求平均 "
-      "TTFT / decode 速度 / 端到端时间怎么变。"
-      % ("/".join(str(c) for c in args.concurrency),
-         "、".join("**%s**" % plabel(p, args) for p in args.profiles),
-         len(args.profiles)))
+    if flat_mode:
+        A(lines, "- 目标：同一份工作集（每请求一个**不同**前缀）在并发 "
+          "%s 下，这台引擎各能撑住多少并发；越界之后每请求平均 TTFT / "
+          "decode 速度 / 端到端时间怎么变。"
+          % "/".join(str(c) for c in args.concurrency))
+    else:
+        A(lines, "- 目标：同一份工作集（每请求一个**不同**前缀）在并发 "
+          "%s 下，%s（共 %d 种部署）各能撑住多少并发；越界之后每请求平均 "
+          "TTFT / decode 速度 / 端到端时间怎么变。"
+          % ("/".join(str(c) for c in args.concurrency),
+             "、".join("**%s**" % plabel(p, args) for p in args.profiles),
+             len(args.profiles)))
     A(lines, "- 工作负载（%s）：%s" % ("场景模式" if args.mode == "scenario"
                                     else "手动模式", wlist))
     A(lines, "- 端点：%s · 引擎：%s %s · 配置：`%s`"
@@ -1179,15 +1193,22 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               % (w["label"], "—" if d_rows is None else d_rows,
                  "—" if h_rows is None else h_rows, top, verdict))
         A(lines, "")
-    A(lines, "## 0. 速览：%s" % ("实测汇总（未分层）" if flat_mode else
+    A(lines, "## 0. 速览：%s" % ("实测汇总" if flat_mode else
                                 "每一档能撑住多少并发"))
     A(lines, "")
-    head = "| 工作负载 | 部署 | 预热上限 K | 可全服务的并发 | 最大命中/请求 |" \
-        " 最大并发格 TTFT | 端到端 |" if multi else \
-        "| 部署 | 预热上限 K | 可全服务的并发 | 最大命中/请求 | " \
-        "最大并发格 TTFT | 端到端 |"
-    A(lines, head)
-    A(lines, "|---" * (7 if multi else 6) + "|")
+    if flat_mode:
+        head = ("| 工作负载 | 可全服务的并发 | 最大命中/请求 | 最大并发格 TTFT "
+                "| 端到端 |" if multi else
+                "| 可全服务的并发 | 最大命中/请求 | 最大并发格 TTFT | 端到端 |")
+        A(lines, head)
+        A(lines, "|---" * (5 if multi else 4) + "|")
+    else:
+        head = "| 工作负载 | 部署 | 预热上限 K | 可全服务的并发 | 最大命中/请求 |" \
+            " 最大并发格 TTFT | 端到端 |" if multi else \
+            "| 部署 | 预热上限 K | 可全服务的并发 | 最大命中/请求 | " \
+            "最大并发格 TTFT | 端到端 |"
+        A(lines, head)
+        A(lines, "|---" * (7 if multi else 6) + "|")
     for wid, wl in args.workloads.items():
         # same number the plan divides capacity by (a conversation holds its
         # prompt plus every round's decode), or this table would advertise a
@@ -1209,8 +1230,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
             top = _find_any(cells, wid, profile)
             hits = top["hits"] if top else None
             reqs = top["measure"].get("requests") if top else None
-            row = ([wl["label"]] if multi else []) + [
-                plabel(profile, args), ktxt,
+            row = ([wl["label"]] if multi else []) + (
+                [] if flat_mode else [plabel(profile, args), ktxt]) + [
                 ("≤ %d" % full) if full else "—",
                 "%d/%s" % (hits, reqs) if top else "—",
                 # ⚠ = this wave was fed by a tier the line lacks, so this TTFT
@@ -1368,8 +1389,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
             A(lines, "#### %s" % wl["label"])
             A(lines, "")
         A(lines, "| 并发 | %s |"
-          % " | ".join("%s 命中 | 整请求 tok/s | 整波完成"
-                       % plabel(pp, args)
+          % " | ".join("%s | 整请求 tok/s | 整波完成"
+                       % ("%s（命中）" % dlab(pp, args))
                        for pp in args.profiles))
         A(lines, "|---" + "|---" * (3 * len(args.profiles)) + "|")
         for conc in args.concurrency:
@@ -1590,55 +1611,62 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     # ---- 6. evidence ------------------------------------------------------
     A(lines, "## 9. 九、证据链（每格测量轮）")
     A(lines, "")
-    A(lines, "| %s部署 | 并发 | K(预热) | 波次来源 | 命中/请求 | TTFT ms | "
+    # a flat run has no deployment column: naming the one line everywhere was
+    # pure noise (the ⚠ marker then rides on the concurrency cell)
+    flat_col = bool(getattr(args, "flat", False))
+    A(lines, "| %s%s并发 | K(预热) | 波次来源 | 命中/请求 | TTFT ms | "
       "TTFT p95 | decode tok/s | 端到端 ms | tier 归属 | 文件 |"
-      % ("工作负载 | " if multi else ""))
-    A(lines, "|" + "---|" * (12 if multi else 11))
+      % ("工作负载 | " if multi else "", "" if flat_col else "部署 | "))
+    A(lines, "|" + "---|" * ((10 if flat_col else 11) + (1 if multi else 0)))
     for cell in sorted(cells, key=lambda c: (c.get("workload") or "",
                                              c["profile"], c["conc"])):
-        A(lines, "| %s%s%s | %d | %s | %s | %d/%d | %s | %s | %s | %s "
-              "| %s | `%s` |"
-          % ("%s | " % args.workloads[cell["workload"]]["label"] if multi
-             else "",
-             PROFILES[cell["profile"]]["label"],
-             " ⚠" if cell["beyond"] or cell.get("false_hits") else "",
-             cell["conc"],
-             "—" if cell["warm_target"] is None else cell["warm_target"],
-             _reuse_tag(cell),
-             cell["hits"], cell["measure"].get("requests") or 0,
-             _f1(cell["measure"].get("ttft_mean_ms")),
-             _f1(cell["measure"].get("ttft_p95_ms")),
-             _f1(cell["measure"].get("decode_tps_mean")),
-             _f1(cell["measure"].get("wall_mean_ms")),
-             (",".join("%s×%d" % (k, v) for k, v in
-                       _sorted_tiers(cell["measure"].get("tier_counts") or {}))
-              or "-") + (" ⟵ %d 行跨层拼页" % _multi_tier_rows(cell["measure"])
-                         if _multi_tier_rows(cell["measure"]) else "")
-             + (" ⟵ %d 行由本部署没有的层代劳" % cell["beyond"]
-                if cell.get("beyond") else ""),
-             Path(cell["measure"]["analysis_path"]).name))
+        bad_mark = " ⚠" if cell["beyond"] or cell.get("false_hits") else ""
+        tiers = (",".join("%s×%d" % (k, v) for k, v in
+                          _sorted_tiers(cell["measure"].get("tier_counts")
+                                        or {})) or "-")
+        if _multi_tier_rows(cell["measure"]):
+            tiers += " ⟵ %d 行跨层拼页" % _multi_tier_rows(cell["measure"])
+        if cell.get("beyond"):
+            tiers += " ⟵ %d 行由本部署没有的层代劳" % cell["beyond"]
+        row = [args.workloads[cell["workload"]]["label"]] if multi else []
+        if not flat_col:
+            row.append(PROFILES[cell["profile"]]["label"] + bad_mark)
+        row += [str(cell["conc"]) + (bad_mark if flat_col else ""),
+                "—" if cell["warm_target"] is None else str(cell["warm_target"]),
+                _reuse_tag(cell),
+                "%d/%d" % (cell["hits"], cell["measure"].get("requests") or 0),
+                _f1(cell["measure"].get("ttft_mean_ms")),
+                _f1(cell["measure"].get("ttft_p95_ms")),
+                _f1(cell["measure"].get("decode_tps_mean")),
+                _f1(cell["measure"].get("wall_mean_ms")),
+                tiers,
+                "`%s`" % Path(cell["measure"]["analysis_path"]).name]
+        A(lines, "| %s |" % " | ".join(row))
     A(lines, "")
     unknown = [c for c in cells if c.get("unproven")]
     if unknown:
         A(lines, "◌ **无法证明归属**：%s —— 引擎未回传缓存字段"
           "（`capture_raw` 必须为 first，见 §8）；这些格的命中数只计"
           "**已证明**的副本，unavailable 请求按未命中处理，指标偏保守。"
-          % "、".join("%s/c%d（%d 请求）" % (PROFILES[c["profile"]]["label"],
-                                            c["conc"], c["unproven"])
+          % "、".join("%s/c%d（%d 请求）" % (
+              PROFILES[c["profile"]]["label"] or "直跑",
+              c["conc"], c["unproven"])
                       for c in unknown))
         A(lines, "")
     bad = [c for c in cells if c["beyond"]]
     if bad:
         A(lines, "⚠ **越界命中**：%s —— 相应格的 K 超过该档真实容量，"
           "指标偏乐观，勿直接引用（--strict 下脚本退出 3）。"
-          % "、".join("%s/c%d" % (PROFILES[c["profile"]]["label"], c["conc"])
+          % "、".join("%s/c%d" % (PROFILES[c["profile"]]["label"] or "直跑",
+                                 c["conc"])
                       for c in bad))
         A(lines, "")
     dirty = [c for c in cells if c.get("false_hits")]
     if dirty:
         A(lines, "⚠ **假命中（冷重置不彻底）**：%s —— 第 K 行之后仍出现"
           "命中，自愈重试后依旧；这些格的重算占比被低估，勿直接引用。"
-          % "、".join("%s/c%d（行 %s）" % (PROFILES[c["profile"]]["label"],
+          % "、".join("%s/c%d（行 %s）" % (
+              PROFILES[c["profile"]]["label"] or "直跑",
                                           c["conc"],
                                           ",".join(map(str,
                                                       c["false_hits"][:4])))
@@ -1711,7 +1739,7 @@ def _metric_block(lines: List[str], args, cells, charts: Dict[str, str],
             A(lines, "#### %s" % wl["label"])
             A(lines, "")
         A(lines, "| 并发 | %s |"
-          % " | ".join("%s（命中/请求）" % plabel(pp, args)
+          % " | ".join("%s（命中/请求）" % dlab(pp, args)
                        for pp in args.profiles))
         A(lines, "|---" + "|---" * len(args.profiles) + "|")
         for conc in args.concurrency:
@@ -1823,7 +1851,7 @@ def _caveats(cells, args) -> List[str]:
             "%s 的引擎），不能当作去掉 %s 之后的性能。工作集一旦超过 HBM，无 %s 的"
             "配置必须整段重算，差别就在这里产生 —— 要真实差值只能在**两种引擎配置**"
             "上各跑一场再 `--compare`（`--tiers` 单台引擎给不出这一项）。"
-            % (plabel(profile, args), "+".join(lack), "+".join(lack),
+            % (dlab(profile, args), "+".join(lack), "+".join(lack),
                _thousands(worst[1]), worst[0], int(round(share)),
                "+".join(lack), "+".join(lack), "+".join(lack),
                "+".join(lack)))
@@ -1844,13 +1872,12 @@ def _verdict(cells, args) -> List[str]:
             hit = sum(int(c["hits"] or 0) for c in got)
             req = sum(int((c["measure"] or {}).get("requests") or 0)
                       for c in got)
-            out.append("%s**%s**（不分层直跑）：%d 个并发档全部实测；总命中 "
+            out.append("%s**直跑**：%d 个并发档全部实测；总命中 "
                        "%d/%d 请求%s。曲线是「当前引擎配置下 场景×并发」的"
                        "绝对值，层级归因不适用；换引擎参数再跑一次，用 "
                        "`--compare` 合并对比。"
                        % ("%s：" % wl["label"] if multi else "",
-                          PROFILES[top["profile"]]["label"], len(got), hit,
-                          req,
+                          len(got), hit, req,
                           "" if hit == 0 else
                           "（非 0：说明冷重置后仍有副本，比较时注意）"
                           if req else ""))
@@ -1865,7 +1892,7 @@ def _verdict(cells, args) -> List[str]:
             top = _find(cells, wid, profile, max(args.concurrency))
             if full and full >= max(args.concurrency):
                 parts.append("**%s** 在全部并发下都命中（c%d 仍有 %d/%d）"
-                             % (plabel(profile, args),
+                             % (dlab(profile, args),
                                 max(args.concurrency), cell["hits"],
                                 cell["measure"].get("requests") or 0))
             elif full:
@@ -1876,10 +1903,10 @@ def _verdict(cells, args) -> List[str]:
                         top["measure"].get("requests") or 0,
                         cb._fmt_s(top["measure"].get("ttft_mean_ms")))
                 parts.append("**%s** 可全服务到 c%d%s"
-                             % (plabel(profile, args), full, tail))
+                             % (dlab(profile, args), full, tail))
             else:
                 parts.append("**%s** 没有任何并发档全部命中"
-                             % plabel(profile, args))
+                             % dlab(profile, args))
         if parts:
             out.append(("结论（%s）：" % wl["label"] if multi else "结论：")
                        + "；".join(parts) + "。")
@@ -1934,7 +1961,7 @@ def _series_for(cells, args, key: str, wid: str,
         for conc in concs:
             cell = _find(cells, wid, profile, conc)
             vals.append(None if not cell else _metric_value(cell, key))
-        out.append((plabel(profile, args), vals))
+        out.append((dlab(profile, args), vals))
     return out
 
 
@@ -1946,7 +1973,7 @@ def _hits_series(cells, args, wid: str,
         for conc in concs:
             cell = _find(cells, wid, profile, conc)
             vals.append(None if not cell else cell["hits"])
-        sers.append((plabel(profile, args), vals))
+        sers.append((dlab(profile, args), vals))
     sers.append((IDEAL_LABEL, [float(c) for c in concs]))
     return sers
 
@@ -2179,7 +2206,8 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
                     cell.get("scenario"),
                     int((cell.get("measure") or {}).get("prompt_tokens") or 0),
                     0)) + ("" if prof is None
-                           else " · %s" % plabel(prof)),
+                           else (" · %s" % plabel(prof) if plabel(prof)
+                                 else "")),
                 "runs": {}})
             f["runs"].setdefault(r["name"], {})[int(cell["conc"])] = cell
     # same workload id with different lengths across runs = different grid
@@ -2225,14 +2253,18 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
     A(lines, "|" + "---|" * 10)
     for r in runs:
         doc = r["doc"]
+        det = rs.find_detection(doc) or {}
+        caps = doc.get("capacities") or {}
+        eng = det.get("engine") or caps.get("engine") or doc.get("engine")
+        ver = det.get("version") or caps.get("version") or doc.get("version")
         cs = list((doc.get("cells") or {}).values())
         concs = sorted({int(c["conc"]) for c in cs})
         A(lines, "| %s%s | %s | %s | %s/%s | %s | %d | %s | %d | %d | %d |"
           % ("**" + r["name"] + "**" if r is base else r["name"],
              "（基准）" if r is base else "",
              doc.get("stamp") or "—", doc.get("endpoint") or "—",
-             doc.get("engine") or "—", doc.get("version") or "—",
-             "直跑（未分层）" if doc.get("flat") else "分层",
+             eng or "—", ver or "—",
+             "直跑" if doc.get("flat") else "分层",
              len(doc.get("workloads") or {}),
              "/".join(map(str, concs)), len(cs),
              sum(1 for c in cs if c.get("false_hits")),
@@ -3066,10 +3098,10 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         ks = []
         for profile in asked:          # K only matters for what gets measured
             if profile == "nocache":   # nothing is ever warmed
-                ks.append("%s K=0（不预热）" % plabel(profile, args))
+                ks.append("%s K=0（不预热）" % dlab(profile, args))
                 continue
             k = None if pr <= 0 else _profile_k(args, profile, top_c, pr)
-            ks.append("%s K=%s" % (plabel(profile, args),
+            ks.append("%s K=%s" % (dlab(profile, args),
                                    ("0（不预热）" if profile == "nocache"
                     else ("unbounded" if k is None else k))))
         log("#   %-22s prompt %-6d decode %-5d KV %-6d | %s"

@@ -1505,7 +1505,7 @@ def test_compare_merges_runs_with_deltas(tmp_path, monkeypatch):
     assert "# hicache 对照" in md
     assert "| on（基准） | off |" in md          # named series, baseline first
     assert "`+100%`" in md                       # TTFT doubled vs baseline
-    assert "运行清单" in md and "直跑（未分层）" in md
+    assert "运行清单" in md and "| 直跑 |" in md
     assert "每请求平均 TTFT" in md and "命中缓存的请求数" in md
     assert "0/1" in md                           # hits column
     payload = json.loads(next(tmp_path.glob("e2e-capacity-cmp-*.json")
@@ -1606,9 +1606,12 @@ def test_flat_run_reports_without_tier_claims(tmp_path, monkeypatch):
     assert rc == 0
     md = next(tmp_path.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
     assert "直跑模式（默认，不加 `--tiers`）" in md
-    assert "—（不分层，不预热）" in md
+    # flat = one deployment: no 部署 / K columns, no repeated label
+    assert "—（不分层，不预热）" not in md
+    assert "| 并发 | 实测（命中/请求） |" in md
+    assert "当前部署" not in md
     assert "引擎现状（仅作记录" in md
-    assert "不分层直跑" in md                      # flat verdict
+    assert "**直跑**" in md                        # flat verdict
     assert "容量推算依据" not in md               # no tier claim made
     assert "执行策略：**逐格冷重置**" in md        # nothing could be reused
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json")
