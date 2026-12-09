@@ -296,7 +296,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 
 | 命令行 | 模式 | 结果 |
 |---|---|---|
-| 什么都不给 | 场景 | `coding` × 并发 1/2/4/8/16/32/64 |
+| 什么都不给 | 场景 | `coding` × 并发 1/4/8/16/24/…/128（18 档） |
 | `--scenario coding,agent` | 场景 | 两个工作负载，各自长度、各自 K |
 | `--scenario all` | 场景 | 六场景（math/chat 见下方结构性提示） |
 | `--scenario coding,56001+700` | 场景 | 命名场景 + 自定义负载（`prompt+decode`），与 #1 同语法；旧的 `56001-700` 连字符写法仍能解析，但不再作为文档写法 |
@@ -313,7 +313,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
 ./e2e/capacity_sweep.py --config experiments/ttft-benefit-ai4090.toml   # 缺省
 ./e2e/capacity_sweep.py --config ... --serve                            # 跑完起/复用 8388 报表服务器
 ./e2e/capacity_sweep.py --config ... --dry-plan                        # 只打印计划（离线、无引擎流量）
-./e2e/capacity_sweep.py --config ... --concurrency 1,2,4,8,16,32,64    # 显式并发梯
+./e2e/capacity_sweep.py --config ... --concurrency 1,8,32,64,128  # 显式并发梯（细/粗自选）
 ./e2e/capacity_sweep.py --config ... --prompt-tokens 20000,56000 --decode-tokens 700  # 手动长度扫描
 ./e2e/capacity_sweep.py --config ... --tiers device,device+host       # 只跑两条线
 ./e2e/capacity_sweep.py --config ... --tiers device,device+host,device+host+storage \
@@ -334,11 +334,14 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
   也一样」本身就是答案。想看拐点用 ≥ 2×chunk（16384+）的前缀；另注意短
   前缀（如 chat 3000）在 HBM 里能装 ~176 个，64 并发内同样看不到拐点。
 - **缺省覆盖**：`--scenario coding`（前缀 56,000 tok + decode 700 tok），
-  并发 **1/2/4/8/16/32/64**，三档部署全跑 ⇒ 21 格。数据集行数必须 ≥ 最大
-  并发（当前 `rows128` 数据集足够到 64；要更大得先 `tokspress dataset make`）。
+  并发 **1/4/8/16/24/32/40/48/56/64/72/80/88/96/104/112/120/128**（18 档），
+  三档部署全跑 ⇒ 54 格。阶梯在 16–128 之间每 8 一档，是为了不把拐点扫丢
+  （粗的 16/32/64/128 会直接跨过去）。数据集行数必须 ≥ 最大并发（`rows128`
+  正好够 128；要更大得先 `tokspress dataset make`）。
 - **运行时长**：容量阶梯的代价主要在预热（每格 K 个全新前缀的冷 prefill）。
-  缺省满跑约 **1 小时量级**（`--dry-plan` 会给出 token 估算与步数）；先
-  `--concurrency 1,4,16,64` 或 `--warm-cap` 收敛，再做全量。
+  18 档 + 三档部署的缺省满跑约 **8 小时量级**（`--dry-plan` 实测 ≈8:07；旧的
+  7 档 ≈40 分钟），主要花在多出来的冷重置与波次上。先
+  `--concurrency 1,8,16,32,64,128`（6 档）或 `--warm-cap` 收敛，再做全量。
 - **`--repeats N` 是整格重复**（重复冷重置 → 预热 → 测量，不是复用暖态），
   多轮取中位；复用暖态的重复会把「冷请求」变成命中，结果不可用。
 - **三层导航，缺省自动起服务器**：`runs/` 由同一台 http.server 服务

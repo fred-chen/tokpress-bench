@@ -703,7 +703,8 @@ def test_coverage_defaults_to_coding_scenario():
     a = _cov()
     assert a.mode == "scenario"
     assert list(a.workloads) == ["coding"]
-    assert a.concurrency == [1, 2, 4, 8, 16, 32, 64]
+    assert a.concurrency == [1, 4, 8, 16, 24, 32, 40, 48, 56, 64,
+                            72, 80, 88, 96, 104, 112, 120, 128]
     assert a.per_request_tokens == PER_REQ
 
 

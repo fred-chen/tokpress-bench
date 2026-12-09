@@ -85,7 +85,10 @@ KVPRESS = cb.KVPRESS
 
 SCHEMA = "kvpress.e2e.capacity-sweep/1"
 
-DEFAULT_CONCURRENCY = [1, 2, 4, 8, 16, 32, 64]
+# dense ladder: the interesting knee for a long prefix sits somewhere
+# between 16 and 128, and a coarse 16/32/64/128 grid can miss it
+DEFAULT_CONCURRENCY = [1, 4, 8, 16, 24, 32, 40, 48, 56, 64,
+                       72, 80, 88, 96, 104, 112, 120, 128]
 DEFAULT_SCENARIO = "coding"
 
 # profile -> (label, tiers it may legitimately hit, tiers whose tokens count
