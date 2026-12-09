@@ -51,7 +51,9 @@ function check(name, set, fn) {
   const warn = out.filter((x) => /warn/.test(x)).length;
   RESULT[name] = { runs: set.length, blocks: out.length, svg: svg, tr: rows,
                    notes: notes, warn: warn, chars: joined.length,
-                   facets: out.filter((x) => x.indexOf("<h3") === 0).length };
+                   facets: out.filter((x) => x.indexOf("<h3") === 0).length,
+                   span: joined.indexOf("完成所有请求的时间") >= 0,
+                   daggers: (joined.match(/†/g) || []).length };
   total += joined.length;
   if (svg === 0 || joined.length < 800) {
     throw new Error(name + " rendered nothing");

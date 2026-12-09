@@ -276,6 +276,19 @@ const fmtDur = (ms) => {
   if (s >= 1) return s.toFixed(2) + "s";
   return Math.round(ms) + "ms";
 };
+const fmtSpan = (s) => {
+  /* `measure.wall_s` is a wall SPAN in seconds, not a latency in ms */
+  if (s == null || !isFinite(s)) return "—";
+  if (s >= 3600) return (s / 3600).toFixed(1) + "h";
+  if (s >= 120) return (s / 60).toFixed(1) + "m";
+  if (s >= 10) return Math.round(s) + "s";
+  if (s >= 1) return s.toFixed(1) + "s";
+  return Math.round(s * 1000) + "ms";
+};
+const fmtTps = (v) => (v == null || !isFinite(v)) ? "—"
+  : Math.round(v).toLocaleString("en-US");
+const fmtMs = (v) => (v == null || !isFinite(v)) ? "—"
+  : (v >= 100 ? Math.round(v) + "ms" : v.toFixed(1) + "ms");
 const fmtPct = (v, sign) => (v == null || !isFinite(v)) ? "—"
   : (sign && v > 0 ? "+" : "") + Number(v).toFixed(1) + "%";
 async function jget(url) {
@@ -323,6 +336,30 @@ function niceTicks(lo, hi) {
   }
   return out;
 }
+function logBound(v, dir) {
+  /* round a log axis bound to 1/2/5 x 10^k instead of a full decade: a TPOT
+     curve topping out at 175 ms should end at 200, not 1000 */
+  const e = Math.floor(Math.log10(v));
+  const mant = v / Math.pow(10, e);
+  const steps = [1, 2, 2.5, 5, 10];
+  if (dir > 0) {
+    const s = steps.find((x) => x >= mant - 1e-9) || 10;
+    return Number((s * Math.pow(10, e)).toPrecision(12));
+  }
+  const s = steps.slice().reverse().find((x) => x <= mant + 1e-9) || 1;
+  return Number((s * Math.pow(10, e)).toPrecision(12));
+}
+function logTicks(lo, hi) {
+  const t = [];
+  for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi));
+       e += 1) {
+    [1, 2, 5].forEach((m) => {
+      const v = Number((m * Math.pow(10, e)).toPrecision(12));
+      if (v >= lo - 1e-9 && v <= hi + 1e-9) t.push(v);
+    });
+  }
+  return t;
+}
 function lineChart(opts) {
   const W = opts.width || 880, H = opts.height || 340;
   const m = { l: 70, r: 18, t: 14, b: 46 };
@@ -334,8 +371,8 @@ function lineChart(opts) {
   if (!all.length) return '<p class="empty">没有可画的数据点</p>';
   let lo = Math.min.apply(null, all), hi = Math.max.apply(null, all);
   if (opts.log) {
-    lo = Math.pow(10, Math.floor(Math.log10(Math.max(lo, 1e-3))));
-    hi = Math.pow(10, Math.ceil(Math.log10(hi)));
+    lo = logBound(Math.max(lo, 1e-3), -1);
+    hi = logBound(hi, +1);
     if (hi === lo) hi = lo * 10;
   } else {
     lo = opts.floor == null ? 0 : opts.floor;
@@ -351,11 +388,7 @@ function lineChart(opts) {
   const xOf = (i) => xs.length <= 1
     ? m.l + (W - m.l - m.r) / 2
     : m.l + i * (W - m.l - m.r) / (xs.length - 1);
-  const ticks = opts.log ? (() => {
-    const t = [];
-    for (let v = lo; v <= hi + 1e-9; v *= 10) t.push(Number(v.toFixed(10)));
-    return t;
-  })() : niceTicks(lo, hi);
+  const ticks = opts.log ? logTicks(lo, hi) : niceTicks(lo, hi);
   let out = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
             '" height="' + H + '">';
   ticks.forEach((v) => {
@@ -654,6 +687,65 @@ function capLeak(cell, prof) {
   });
   return n;
 }
+const CAP_METRICS = [
+  { key: "agg_tps", head: "1. 总 tokens/s（prefill + decode，wall 口径）",
+    fmt: fmtTps, log: false, height: 300 },
+  { key: "prefill_tps_wall", head: "2. prefill tokens/s（wall 口径）",
+    fmt: fmtTps, log: false, height: 300 },
+  { key: "decode_tps_wall", head: "3. decode tokens/s（wall 口径，整波合计）",
+    fmt: fmtTps, log: false, height: 300 },
+  { key: "ttft_mean_ms", head: "4. 每请求 TTFT（首 token 时延，对数轴）",
+    fmt: fmtDur, log: true, height: 320 },
+  { key: "tpot_mean_ms", head: "5. 每请求 TPOT（ms/token，对数轴）",
+    fmt: fmtMs, log: true, height: 300 },
+  { key: "wall_s", head: "6. 完成所有请求的时间（该轮派发 → 全部结束，对数轴）",
+    fmt: fmtSpan, log: true, height: 300 },
+];
+
+const CLIENT_TIMEOUT_S = 600;
+function capTimeout(cell) {
+  /* the request hit tokpress's --timeout: the wave ran until the client gave
+     up, so wall-normalised rates for this cell are floors, not measurements */
+  const m = (cell && cell.measure) || {};
+  const ok = m.ok, req = m.requests;
+  if (ok == null || req == null || Number(ok) >= Number(req)) return false;
+  return (m.warnings || []).some((w) =>
+    String(w).toLowerCase().indexOf("timeout") >= 0);
+}
+function capValue(cell, key) {
+  const m = (cell && cell.measure) || {};
+  const v = m[key];
+  return (v == null || !isFinite(Number(v))) ? null : Number(v);
+}
+function capSeries(runs, xs, profs, wid, key) {
+  const out = [];
+  runs.forEach((r, ri) => profs.forEach((pf) => {
+    const pts = xs.map((c) => ({ y: capValue(capAt(r, wid, pf, c), key) }));
+    if (!pts.some((p) => p && p.y != null)) return;
+    out.push({ name: labelOf(r) + " · " + profMeta(pf).label,
+      color: LAYER_COLORS[pf] || "#555",
+      dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
+      points: pts });
+  }));
+  return out;
+}
+function capTable(runs, xs, wid, key, fmt, markLeak) {
+  let h = "<table><thead><tr><th>系列</th>" +
+    xs.map((c) => "<th>c" + c + "</th>").join("") + "</tr></thead><tbody>";
+  runs.forEach((r) => (r.doc.profiles || []).forEach((pf) => {
+    if (!xs.some((c) => capAt(r, wid, pf, c))) return;
+    h += "<tr><td>" + esc(labelOf(r)) + " · " + esc(profMeta(pf).label) +
+      "</td>" + xs.map((c) => {
+        const cell = capAt(r, wid, pf, c);
+        if (!cell) return '<td class="num">—</td>';
+        return '<td class="num">' + fmt(capValue(cell, key)) +
+          (markLeak && capLeak(cell, pf) ? " ⚠" : "") +
+          (capTimeout(cell) ? " †" : "") + "</td>";
+      }).join("") + "</tr>";
+  }));
+  return h + "</tbody></table>";
+}
+
 function capRender(runs) {
   const out = [];
   const wids = [];
@@ -669,67 +761,54 @@ function capRender(runs) {
       if (profs.indexOf(c.profile) < 0) profs.push(c.profile);
     }));
     const xs = [...new Set(xset)].sort((a, b) => a - b);
-    const series = [];
-    runs.forEach((r, ri) => profs.forEach((p) => {
-      const ttft = xs.map((c) => {
-        const cell = capAt(r, wid, p, c);
-        const m = (cell && cell.measure) || {};
-        return cell ? { y: m.per_req_ttft_mean == null ? null
-          : Number(m.per_req_ttft_mean) } : null;
-      });
-      if (ttft.some((p2) => p2 && p2.y != null)) {
-        series.push({ name: labelOf(r) + " · " + profMeta(p).label,
-          color: LAYER_COLORS[p] || "#555",
-          dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
-          points: ttft });
-      }
-    }));
-    if (!series.length) return;
-    out.push("<h3>" + esc(wid) + "</h3>" +
-      chartBlock(xs, series, { log: true, yFmt: fmtDur, height: 330 }));
-
+    // the six trends, in the order the report presents them
+    const charts = [];
+    CAP_METRICS.forEach((met) => {
+      const series = capSeries(runs, xs, profs, wid, met.key);
+      if (!series.length) return;
+      charts.push("<h4>" + esc(met.head) + "</h4>" +
+        chartBlock(xs, series, { log: met.log, yFmt: met.fmt,
+                                 height: met.height }) +
+        capTable(runs, xs, wid, met.key, met.fmt,
+                 met.key === "ttft_mean_ms"));
+    });
+    if (!charts.length) return;
+    // hits + how much of the ladder was fully served, then the hit table
     const hs = [];
-    runs.forEach((r, ri) => profs.forEach((p) => {
+    runs.forEach((r, ri) => profs.forEach((pf) => {
       const pts = xs.map((c) => {
-        const cell = capAt(r, wid, p, c);
+        const cell = capAt(r, wid, pf, c);
         if (!cell) return null;
         const req = Number(((cell.measure || {}).requests) || 0);
         return { y: req ? 100 * Number(cell.hits || 0) / req : null };
       });
-      if (pts.some((p2) => p2 && p2.y != null)) {
-        hs.push({ name: labelOf(r) + " · " + profMeta(p).label,
-          color: LAYER_COLORS[p] || "#555",
+      if (pts.some((p) => p && p.y != null)) {
+        hs.push({ name: labelOf(r) + " · " + profMeta(pf).label,
+          color: LAYER_COLORS[pf] || "#555",
           dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
           points: pts });
       }
     }));
-    out.push("<h4>全命中请求占比</h4>" +
-      chartBlock(xs, hs, { floor: 0, yFmt: (v) => v.toFixed(0) + "%",
-                           height: 250 }));
-
-    ["ttft", "hits"].forEach((kind) => {
-      out.push("<h4>" + (kind === "ttft" ? "每请求平均 TTFT"
-        : "全命中请求 / 请求") + "</h4>");
-      let h = "<table><thead><tr><th>系列</th>" +
+    let hits = "";
+    if (hs.length) {
+      hits = "<h4>7. 全命中请求占比</h4>" +
+        chartBlock(xs, hs, { floor: 0, yFmt: (v) => v.toFixed(0) + "%",
+                             height: 250 }) +
+        "<h4>全命中请求 / 请求</h4><table><thead><tr><th>系列</th>" +
         xs.map((c) => "<th>c" + c + "</th>").join("") +
-        "</tr></thead><tbody>";
-      runs.forEach((r) => (r.doc.profiles || []).forEach((p) => {
-        if (!xs.some((c) => capAt(r, wid, p, c))) return;
-        h += "<tr><td>" + esc(labelOf(r)) + " · " + esc(profMeta(p).label) +
-          "</td>" + xs.map((c) => {
-            const cell = capAt(r, wid, p, c);
-            if (!cell) return '<td class="num">—</td>';
-            const m = cell.measure || {};
-            if (kind === "ttft") {
-              return '<td class="num">' + fmtDur(m.per_req_ttft_mean) +
-                (capLeak(cell, p) ? " ⚠" : "") + "</td>";
-            }
-            return '<td class="num">' + (cell.hits || 0) + "/" +
-              (((m.requests) || 0)) + "</td>";
-          }).join("") + "</tr>";
-      }));
-      out.push(h + "</tbody></table>");
-    });
+        "</tr></thead><tbody>" +
+        runs.map((r) => (r.doc.profiles || []).map((pf) => {
+          if (!xs.some((c) => capAt(r, wid, pf, c))) return "";
+          return "<tr><td>" + esc(labelOf(r)) + " · " +
+            esc(profMeta(pf).label) + "</td>" + xs.map((c) => {
+              const cell = capAt(r, wid, pf, c);
+              if (!cell) return '<td class="num">—</td>';
+              return '<td class="num">' + (cell.hits || 0) + "/" +
+                (((cell.measure || {}).requests) || 0) + "</td>";
+            }).join("") + "</tr>";
+        }).join("")).join("") + "</tbody></table>";
+    }
+    out.push("<h3>" + esc(wid) + "</h3>" + charts.join("") + hits);
   });
 
   runs.forEach((r) => {
@@ -737,6 +816,16 @@ function capRender(runs) {
     if ((d.turns || 1) > 1) {
       out.push("<li><b>" + esc(labelOf(r)) + "</b>：每格是 " + d.turns +
         " 轮对话，只记录第 " + d.turns + " 轮，能命中的是上一轮前缀。</li>");
+    }
+    const cut = capCells(r).filter(capTimeout)
+      .map((c) => Number(c.conc)).sort((a, b) => a - b);
+    if (cut.length) {
+      out.push('<li class="warn"><b>' + esc(labelOf(r)) + "</b>：c" +
+        cut.join("、c") + " 有请求撞上 tokpress 的 " + CLIENT_TIMEOUT_S +
+        "s ReadTimeout（`ok < requests`）：整波 wall 停在 ≈" +
+        CLIENT_TIMEOUT_S + "s，所以这些格的各 tokens/s 与整波完成时间都被" +
+        "空等窗口除过一次，是**下限**而不是真实吞吐/完成时间（表里标 †）。" +
+        "命中还满的格说明瓶颈在单请求或客户端，不是缓存容量。</li>");
     }
     const shared = [...new Set(capCells(r)
       .filter((c) => Number(c.shared_by || 1) > 1)
@@ -938,7 +1027,7 @@ function render() {
       '<span class="chip"><b>' + esc(labelOf(r)) + "</b> · " +
       esc(r.file) + "</span>").join("") + "</div>" + summaryTable(STATE.runs);
   if (cap.length) {
-    h += "<h2>2. 容量阶梯（每请求指标随并发）</h2>" + capRender(cap).join("");
+    h += "<h2>2. 容量阶梯（吞吐 / 时延 / 完成时间随并发）</h2>" + capRender(cap).join("");
   }
   if (ben.length) {
     h += "<h2>" + (cap.length ? 3 : 2) +

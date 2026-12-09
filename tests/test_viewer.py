@@ -41,12 +41,18 @@ def _capacity_payload(stamp="C1", label="a100-l1-l2"):
                     "profile": "device", "workload": "len8193xd128-t2",
                     "hits": 0, "beyond": 1, "shared_by": 2,
                     "measure": {"requests": 1, "per_req_ttft_mean": 200.0,
+                                "ttft_mean_ms": 200.0, "tpot_mean_ms": 12.0,
+                                "agg_tps": 5000.0, "prefill_tps_wall": 4800.0,
+                                "decode_tps_wall": 74.0, "wall_s": 1.7,
                                 "tier_tokens": {"device": 0, "host": 8192}}},
                 "device+host-len8193xc1xd128t2": {
                     "cell": "device+host-len8193xc1xd128t2", "conc": 1,
                     "profile": "device+host", "workload": "len8193xd128-t2",
                     "hits": 1, "beyond": 0, "shared_by": 2,
                     "measure": {"requests": 1, "per_req_ttft_mean": 200.0,
+                                "ttft_mean_ms": 200.0, "tpot_mean_ms": 12.0,
+                                "agg_tps": 5000.0, "prefill_tps_wall": 4800.0,
+                                "decode_tps_wall": 74.0, "wall_s": 1.7,
                                 "tier_tokens": {"device": 0, "host": 8192}}}}}
 
 
@@ -109,7 +115,7 @@ def test_both_pages_ship_without_data(runs):
         # the page itself carries no run: no endpoint, no cell payload
         assert "http://10.128.58.20:19000" not in html
         assert "http://ai4090:30000" not in html
-        assert "per_req_ttft_mean" in html      # ... but the renderer knows it
+        assert "ttft_mean_ms" in html           # ... but the renderer knows it
         assert "report-catalogue.json" in html  # it reads the catalogue
         assert 'class="series"' in html
         assert html.count("<script>") == 2
@@ -235,7 +241,8 @@ def test_the_renderers_actually_draw_payloads(runs):
     assert line, got.stdout[-500:]
     smoke = json.loads(line[0][len("SMOKE_JSON "):])
     cap, ben = smoke["series"]["capacity"], smoke["series"]["benefit"]
-    assert cap["svg"] >= 2 and cap["tr"] >= 2        # TTFT + hits chart + tables
+    assert cap["svg"] >= 3 and cap["tr"] >= 2   # TTFT + hits + span chart, tables
+    assert cap["span"] is True                  # 完成所有请求的时间
     assert ben["svg"] >= 2 and ben["tr"] >= 2        # TTFT + decode speed
     assert smoke["summaryRows"] == 2                 # both loaded runs listed
     # the capacity line missing host is flagged, not silently published
@@ -281,6 +288,30 @@ def test_home_list_sorts_filters_and_links_into_the_right_page(runs):
         "cache-benefit.html?run=e2e-cache-benefit-c.json")
     # and the home page really renders rows from a catalogue file
     assert "renderHomeList" in str(page.read_text(encoding="utf-8"))
+
+
+def test_timeout_cut_cells_are_marked_in_the_browser_page(tmp_path):
+    """The chart draws a 600 s plateau when a request hits the client timeout;
+    the page must mark that point (†) and explain that the rate is a floor."""
+    doc = _capacity_payload("C1", "a100-l1")
+    cell = doc["cells"]["device-len8193xc1xd128t2"]
+    cell["measure"] = dict(cell["measure"], requests=4, ok=3,
+                           warnings=["request 2 failed: timeout: "
+                                     "ReadTimeout('')"])
+    (tmp_path / "e2e-capacity-C1.json").write_text(json.dumps(doc),
+                                                   encoding="utf-8")
+    page = vw.write_page(tmp_path, "capacity", css="body{}")[
+        "capacity-index.html"]
+    got = subprocess.run(
+        ["node", str(ROOT / "tests" / "tools" / "render_smoke.js"), str(page),
+         str(tmp_path / "e2e-capacity-C1.json")],
+        capture_output=True, text=True, timeout=120)
+    assert got.returncode == 0, got.stderr[-1200:]
+    smoke = json.loads([ln for ln in got.stdout.splitlines()
+                        if ln.startswith("SMOKE_JSON ")][0][11:])
+    cap = smoke["series"]["capacity"]
+    assert cap["daggers"] >= 1
+    assert cap["warn"] >= 1          # the note says why the point is a floor
 
 
 def test_same_scenario_wins_over_a_changed_workload_id(tmp_path):

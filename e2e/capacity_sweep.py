@@ -136,7 +136,7 @@ DEFAULT_WARM_CHUNK = 8
 PROFILE_ORDER = ("device", "device+host", "device+storage",
                  "device+host+storage")
 # what the run-time isolation of each line can and cannot guarantee, in one
-# sentence each -- printed in §5 so a reader knows what "device+host" means
+# sentence each -- printed in §8 so a reader knows what "device+host" means
 # physically here
 # the lines a sweep can run today (device+storage needs a host-tier drop the
 # engine does not expose); used by the report, the docs and the test fixtures
@@ -145,7 +145,7 @@ AVAILABLE_PROFILES = [x for x in PROFILE_ORDER
 ISOLATION_NOTE = {
     "device": "链开头 flush device+host 并清空 L3，然后只预热 HBM 装得下的 K 行；"
               "但 L2 无法在运行时摘除，波内被挤进 host 的行仍会被 host 兜住，"
-              "这些行由 §6 的「越界」逐格计入。",
+              "这些行由 §9 的「越界」逐格计入。",
     "device+host": "链开头 flush + 清空 L3；越界（storage 代劳）行数逐格计入。",
     "device+host+storage": "引擎原样，无需隔离；这是所有线的上界参照。",
 }
@@ -722,7 +722,7 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
         if proc.returncode != 0:
             if action != "drop_cache":
                 # an engine without the route, or a busy backend: the wave is
-                # still a measurement of this engine, and §5/§6 count how much
+                # still a measurement of this engine, and §8/§9 count how much
                 # of it came from a tier the deployment should not have
                 log("  WARN %s failed (rc=%d) —— 本波可能仍有 storage 兜底"
                     % (action, proc.returncode))
@@ -906,6 +906,10 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
         "per_req_wall_mean": _mean(per_req_wall),
         "per_req_ttft_mean": _mean(per_req_ttft),
         "wall_s": summary.get("wall_s"),
+        # millisecond twin of wall_s: the shared SVG builder labels log ticks in
+        # ms, so a plain-seconds series would be drawn against "1ms..1s" labels
+        "wall_span_ms": (None if summary.get("wall_s") is None
+                         else summary.get("wall_s") * 1000.0),
         "rps": summary.get("rps"),
         "prompt_tokens_total": summary.get("prompt_tokens_total"),
         "cached_tokens_total": summary.get("cached_tokens_total"),
@@ -939,7 +943,7 @@ def _sorted_tiers(counts: Dict[str, int]) -> List[Tuple[str, int]]:
 
 
 def plabel(profile: str, args=None) -> str:
-    """Deployment label.  One accessor so tables, charts and §6 all read the
+    """Deployment label.  One accessor so tables, charts and §9 all read the
     same wording."""
     return PROFILES[profile]["label"]
 
@@ -1089,7 +1093,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     if runs_hist and kept:
         A(lines, "- **本运行含补跑合并**：沿用 %s 的 %d 格 + 本次新测 %d 格。"
           "沿用格的证据文件（`*.analysis.json`）时间戳属于原运行；两次运行的容"
-          "量口径、端点与形态完全一致才允许合并（不一致会直接拒跑）。§6 的"
+          "量口径、端点与形态完全一致才允许合并（不一致会直接拒跑）。§9 的"
           "「波次来源」列把沿用格标成 `沿用 <stamp>`。"
           % ("、".join("%s（%s，%d 格）" % (r["stamp"], r.get("at") or "—",
                                         r.get("cells") or 0)
@@ -1236,7 +1240,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               % (label, ttxt, " | ".join(ks), src))
         A(lines, "")
         A(lines, "安全系数 %.2f（留出引擎自身开销与在飞 KV 的余量）。K 是**"
-          "预热目标**；实测命中数见 §4，越界即标 ⚠。" % args.safety)
+          "预热目标**；实测命中数见 §7，越界即标 ⚠。" % args.safety)
         # K answers "how many prefixes can this deployment KEEP".  It is NOT
         # the concurrency it can SERVE: a wave of C conversations needs C
         # working sets resident in HBM at the same instant, and with a
@@ -1256,7 +1260,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                   "轮那条分支也还在树里占位 ⇒ 每场对话约 **%d tok** ⇒ 这台引擎**同时约"
                   " %d 路**（HBM 共 %s tok）。C 超过它，必然有请求重算，**L2 开到多大都"
                   "救不了**：L2 决定「存不存得住」，而 attention 只能在 HBM 上跑，host 的"
-                  "命中必须先搬回 HBM 才算数。实测拐点见 §4。"
+                  "命中必须先搬回 HBM 才算数。实测拐点见 §7。"
                   % (conv_tk, int(dev // conv_tk), _thousands(int(dev))))
         A(lines, "")
     unm = getattr(args, "unmatchable", None) or {}
@@ -1277,38 +1281,36 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         A(lines, "")
 
 
-    # ---- 1..3 per-request metrics ----------------------------------------
-    _metric_block(lines, args, cells, charts, stamp,
-                  key="ttft_mean_ms", chart="ttft-vs-conc.svg",
-                  chart_alt="图：每请求平均 TTFT 随并发（对数轴，各档部署）",
-                  title="1. 一、TTFT 随并发",
-                  fmt=cb._fmt_s,
-                  note="TTFT = 首 token 时延（`ttft_ms.mean`，逐请求平均）。"
-                       "超出 K 的请求没有副本可读，只能整段重算 ⇒ 曲线陡升。")
-    _metric_block(lines, args, cells, charts, stamp,
-                  key="decode_tps_mean", chart="decode-tps-vs-conc.svg",
-                  chart_alt="图：每请求 decode 速度随并发（completion tok/s）",
-                  title="2. 二、decode 速度随并发",
-                  fmt=cb._fmt_i,
-                  note="decode 速度 = 每请求 `output_tokens_per_s` 的平均"
-                       "（= 1000 ÷ TPOT）。并发越高、批内 decode 越挤，速度"
-                       "下降与缓存层级无关；重算把队列拖长会进一步压低它。")
-    _metric_block(lines, args, cells, charts, stamp,
-                  key="wall_mean_ms", chart="wall-vs-conc.svg",
-                  chart_alt="图：每请求端到端完成时间随并发（对数轴）",
-                  title="3. 三、端到端完成时间随并发",
-                  fmt=cb._fmt_s,
-                  note="端到端 = `latency_ms.mean`（发送 → 流结束，含 prefill "
-                       "+ decode）。命中与否的差别在这里最直观。")
+    cut = [c for c in cells if _timeout_cut(c)]
+    if cut:
+        lost = sum(int((c["measure"].get("requests") or 0))
+                   - int(c["measure"].get("ok") or 0) for c in cut)
+        A(lines, "**† 客户端超时截断（不是完成时间）**：%s 共 %d 格有请求撞上"
+          " tokpress 的 %.0fs ReadTimeout（合计 %d 个请求没返回）。这些格会一直"
+          "等到客户端放弃，整波 wall 停在 ≈%.0fs、`ok < requests`，于是由 wall"
+          " 归一化的指标（各 tokens/s、整波完成时间）都被**按分钟级的空等窗口**"
+          "除过一次——它们是下限，不是这一档的真实吞吐/完成时间。看这些点时"
+          "请同时看命中列：命中已掉下来的格，说明确实撑不住；命中还满、只是"
+          "个别请求挂死的格，说明瓶颈在单请求（或客户端），而不是缓存容量。"
+          % ("、".join("c%s" % c["conc"] for c in
+                       sorted(cut, key=lambda x: x["conc"])), len(cut),
+             CLIENT_TIMEOUT_S, lost, CLIENT_TIMEOUT_S))
+        A(lines, "")
 
-    # ---- 4. throughput / servable concurrency -----------------------------
-    A(lines, "## 4. 四、可服务并发与吞吐")
+    # ---- 1..6 the six trend charts, in this order ------------------------
+    for n, (key, chart, _ylog, fmt, ttl) in enumerate(CHART_SPECS, start=1):
+        _metric_block(lines, args, cells, charts, stamp,
+                      key=key, chart=chart,
+                      chart_alt="图：%s" % ttl,
+                      title="%d. %s、%s" % (n, _NUMERALS[n - 1],
+                                            METRIC_TITLES[key]),
+                      fmt=fmt, note=METRIC_NOTES[key])
+
+    # ---- 7. servable concurrency / hits -----------------------------------
+    A(lines, "## 7. 七、可服务并发与命中")
     A(lines, "")
     for chart, alt in (("hits-vs-conc.svg",
-                        "图：命中缓存的请求数随并发（与理想全命中对比）"),
-                       ("agg-tps-vs-conc.svg",
-                        "图：整请求吞吐随并发（prompt+completion tok/s，"
-                        "wall 口径）")):
+                        "图：命中缓存的请求数随并发（与理想全命中对比）"),):
         rp = "charts-capacity/%s/%s" % (stamp, chart)
         if rp in charts:
             A(lines, "![%s](%s)" % (alt, rp))
@@ -1318,32 +1320,40 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
             A(lines, "#### %s" % wl["label"])
             A(lines, "")
         A(lines, "| 并发 | %s |"
-          % " | ".join("%s 命中 | 整请求 tok/s" % plabel(pp, args)
+          % " | ".join("%s 命中 | 整请求 tok/s | 整波完成"
+                       % plabel(pp, args)
                        for pp in args.profiles))
-        A(lines, "|---" + "|---" * (2 * len(args.profiles)) + "|")
+        A(lines, "|---" + "|---" * (3 * len(args.profiles)) + "|")
         for conc in args.concurrency:
             row = [str(conc)]
             for profile in args.profiles:
                 cell = _find(cells, wid, profile, conc)
                 if not cell:
-                    row += ["—", "—"]
+                    row += ["—", "—", "—"]
                     continue
                 m = cell["measure"]
-                row.append("%d/%d%s" % (cell["hits"],
-                                        m.get("requests") or 0,
-                                        " ⚠" if cell["beyond"] else ""))
+                row.append("%d/%d%s%s" % (cell["hits"],
+                                          m.get("requests") or 0,
+                                          " ⚠" if cell["beyond"] else "",
+                                          " †" if _timeout_cut(cell) else ""))
                 row.append(cb._fmt_i(m.get("agg_tps")))
+                row.append(cb._fmt_s(m.get("wall_span_ms")))
             A(lines, "| %s |" % " | ".join(row))
         A(lines, "")
+    A(lines, "**「整波完成」= `wall_s`**：这一轮从派发第一个请求到最后一个"
+      "请求结束的墙钟秒数（含排队与互相争用），**不是每请求时延**。并发越高"
+      "它随「最后一个排队的请求」增长；和「每请求端到端」一起看，才知道是"
+      "单个请求变慢，还是整体被排队拖住。")
+    A(lines, "")
     A(lines, "「命中」= 逐请求 tier 归属落在该档允许层内的请求数。**⚠ 的两种"
       "含义**：(a) 越界命中——hbm 档却报 host 等，说明预热数超出容量推算；"
       "(b) 假命中——第 K 行之后本应无副本的请求报了命中（或预热轮命中），"
       "说明冷重置不彻底，自愈重试后仍污染。两类都会使该格指标偏乐观，"
-      "详见 §6 的 false_hits。")
+      "详见 §9 的 false_hits。")
     A(lines, "")
 
     # ---- 5. method --------------------------------------------------------
-    A(lines, "## 5. 五、方法与口径")
+    A(lines, "## 8. 八、方法与口径")
     A(lines, "")
     A(lines, "- 不可命中不是错误：前缀（页对齐后）不超过 "
       "`chunked_prefill_size` 时读侧匹配覆盖恒为 0，三档部署曲线重合；脚本"
@@ -1453,7 +1463,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         A(lines, "  - 运行时**没有**只清 host 层的路由（`/flush_cache` 把 device"
               " 与 host 一起清；`tree_cache.evict_host` 存在但未暴露），所以 L2 "
               "无法在跑动中摘除。本场共 **%d 行**由本部署不该有的层代劳，逐格见 "
-              "§6 的「越界」列与注记——这些行的时延比该档部署的真实值**偏乐观**。"
+              "§9 的「越界」列与注记——这些行的时延比该档部署的真实值**偏乐观**。"
               % spilled)
         layers = (getattr(args, "caps", None) or {}).get("cache_layers")
         if layers is not None and "storage" not in layers:
@@ -1475,7 +1485,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     if reused:
         A(lines, "- 同一 `(K,C)` 的格子是**同一个实验**：引擎不认识「部署」，"
           "部署只决定哪些层算命中、哪些算越界。因此一次共享波同时测量它们，"
-          "§6 的「波次来源」列标 `共享×n`，各档的命中/越界仍从同一份 tier "
+          "§9 的「波次来源」列标 `共享×n`，各档的命中/越界仍从同一份 tier "
           "证据分别归属。")
     A(lines, "- grace **%ss 不缩短**：12-04 实测 purge 返回 200 后 2s 与 20s "
       "的探测轮仍报 storage 命中（20s 是假冷点），≥30s 才真冷。省时间的办法是"
@@ -1513,7 +1523,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     A(lines, "")
 
     # ---- 6. evidence ------------------------------------------------------
-    A(lines, "## 6. 六、证据链（每格测量轮）")
+    A(lines, "## 9. 九、证据链（每格测量轮）")
     A(lines, "")
     A(lines, "| %s部署 | 并发 | K(预热) | 波次来源 | 命中/请求 | TTFT ms | "
       "TTFT p95 | decode tok/s | 端到端 ms | tier 归属 | 文件 |"
@@ -1546,7 +1556,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     unknown = [c for c in cells if c.get("unproven")]
     if unknown:
         A(lines, "◌ **无法证明归属**：%s —— 引擎未回传缓存字段"
-          "（`capture_raw` 必须为 first，见 §5）；这些格的命中数只计"
+          "（`capture_raw` 必须为 first，见 §8）；这些格的命中数只计"
           "**已证明**的副本，unavailable 请求按未命中处理，指标偏保守。"
           % "、".join("%s/c%d（%d 请求）" % (PROFILES[c["profile"]]["label"],
                                             c["conc"], c["unproven"])
@@ -1647,11 +1657,12 @@ def _metric_block(lines: List[str], args, cells, charts: Dict[str, str],
                     row.append("—")
                     continue
                 m = cell["measure"]
-                val = m.get(key)
+                val = _metric_value(cell, key)
                 shown = "—" if val is None else fmt(val)
-                row.append("%s（%d/%d%s）"
+                row.append("%s（%d/%d%s%s）"
                            % (shown, cell["hits"], m.get("requests") or 0,
-                              " ⚠" if cell["beyond"] else ""))
+                              " ⚠" if cell["beyond"] else "",
+                              " †" if _timeout_cut(cell) else ""))
             A(lines, "| %s |" % " | ".join(row))
         A(lines, "")
     A(lines, note)
@@ -1820,7 +1831,7 @@ def _verdict(cells, args) -> List[str]:
             out.append(
                 "读图提醒：%s 这些并发档上，各档部署是**同一次实测**（预热行数与"
                 "并发都相同 ⇒ 引擎只跑一波），按各自口径记账后 TTFT 必然一模一样，"
-                "曲线重合不是没测到。%s两条线的实际差别在命中/越界（§4）以及 %s。"
+                "曲线重合不是没测到。%s两条线的实际差别在命中/越界（§7）以及 %s。"
                 % ("、".join("c%d" % x for x in shared),
                    "共用上限 %d 行，超过才分波。"
                    % max(int(c.get("warm_target") or 0) for c in cells
@@ -1832,6 +1843,24 @@ def _verdict(cells, args) -> List[str]:
 
 
 # ------------------------------------------------------------------ charts --
+def _measure_value(measure: Optional[Dict[str, Any]], key: str):
+    """Metric from a `measure` dict, deriving what old payloads lack.
+
+    `wall_span_ms` is a millisecond twin of `wall_s` (the shared SVG builder
+    labels log ticks in ms).  Payloads written before it existed still carry
+    `wall_s`, so the span chart works for them instead of silently vanishing.
+    """
+    v = (measure or {}).get(key)
+    if v is None and key == "wall_span_ms":
+        ws = (measure or {}).get("wall_s")
+        v = None if ws is None else ws * 1000.0
+    return v
+
+
+def _metric_value(cell: Optional[Dict[str, Any]], key: str):
+    return _measure_value((cell or {}).get("measure"), key)
+
+
 def _series_for(cells, args, key: str, wid: str,
                 concs: Sequence[int]) -> List[Tuple[str, List]]:
     out = []
@@ -1839,7 +1868,7 @@ def _series_for(cells, args, key: str, wid: str,
         vals = []
         for conc in concs:
             cell = _find(cells, wid, profile, conc)
-            vals.append(None if not cell else cell["measure"].get(key))
+            vals.append(None if not cell else _metric_value(cell, key))
         out.append((plabel(profile, args), vals))
     return out
 
@@ -1857,15 +1886,76 @@ def _hits_series(cells, args, wid: str,
     return sers
 
 
+# tokpress's per-request timeout (`--timeout`, default 600 s).  A cell that had
+# a request hit it keeps running until the client gives up, so its `wall_s` is
+# ~600 s and every wall-normalised rate for that cell is truncated, not measured.
+CLIENT_TIMEOUT_S = 600.0
+
+
+def _timeout_cut(cell: Dict[str, Any]) -> bool:
+    """Was this cell cut short by the client timeout?  Then its wall span (and
+    every tok/s derived from it) is a floor, not a completion time."""
+    m = cell.get("measure") or {}
+    ok, req = m.get("ok"), m.get("requests")
+    if ok is None or req is None or int(ok) >= int(req):
+        return False
+    return any("timeout" in str(w).lower()
+               for w in (m.get("warnings") or []))
+
+
+def _fmt_ms(v: Optional[float]) -> str:
+    """One token's worth of time in ms (TPOT is ~10-50 ms, not seconds)."""
+    if v is None:
+        return "—"
+    return ("%.0fms" % v) if v >= 100 else ("%.1fms" % v)
+
+
+_NUMERALS = "一二三四五六七八九十"
+
+METRIC_TITLES = {
+    "agg_tps": "总 tokens/s 随并发",
+    "prefill_tps_wall": "prefill tokens/s 随并发",
+    "decode_tps_wall": "decode tokens/s 随并发",
+    "ttft_mean_ms": "TTFT 随并发",
+    "tpot_mean_ms": "TPOT 随并发",
+    "wall_span_ms": "完成所有请求的时间随并发",
+}
+
+METRIC_NOTES = {
+    "agg_tps": "总 tokens/s = `agg_tps`（prefill + decode，wall 口径）。并发"
+               "越高总量越大，直到引擎被占满；曲线走平或下垂就是天花板。",
+    "prefill_tps_wall": "prefill tok/s = `prompt_tokens_per_s`（wall 口径）。"
+               "命中越多，真正要算的 token 越少、这条越高；超出 K 后重算把"
+               "大量 token 塞回 prefill，曲线会反过来抬升。",
+    "decode_tps_wall": "decode tok/s = `completion_tokens_per_s`（wall 口径，"
+               "整波合计）。注意它不是「每请求 decode 速度」：并发越高，"
+               "合起来通常还在涨，而每个请求各自在变慢（看 TPOT）。",
+    "ttft_mean_ms": "TTFT = 首 token 时延（`ttft_ms.mean`，逐请求平均）。"
+               "超出 K 的请求没有副本可读，只能整段重算 ⇒ 曲线陡升。",
+    "tpot_mean_ms": "TPOT = 每输出 token 的时间（`tpot_ms.mean`，ms/token）。"
+               "并发越高批内越挤，TPOT 越大——它是 decode 被摊薄的直接证据。",
+    "wall_span_ms": "完成所有请求的时间 = `wall_s`（这一轮从派发到最后一个请求"
+               "结束，含排队与互相争用）。它随「最后一个排队的请求」增长；"
+               "和每请求时延一起看，才知道是单个请求变慢，还是整体被排队拖住。"
+               "带 † 的格是被客户端 600s 超时截断的，曲线在这里封顶而不是"
+               "真的只用了 600s。",
+}
+
 CHART_SPECS = (
+    ("agg_tps", "agg-tps-vs-conc.svg", False, cb._fmt_i,
+     "总 tokens/s 随并发（prefill+decode，wall 口径）"),
+    ("prefill_tps_wall", "prefill-tps-vs-conc.svg", False, cb._fmt_i,
+     "prefill tokens/s 随并发（wall 口径）"),
+    ("decode_tps_wall", "decode-wall-tps-vs-conc.svg", False, cb._fmt_i,
+     "decode tokens/s 随并发（wall 口径）"),
     ("ttft_mean_ms", "ttft-vs-conc.svg", True, cb._fmt_s,
      "每请求平均 TTFT 随并发（对数轴）"),
-    ("decode_tps_mean", "decode-tps-vs-conc.svg", False, cb._fmt_i,
-     "每请求 decode 速度随并发（completion tok/s）"),
-    ("wall_mean_ms", "wall-vs-conc.svg", True, cb._fmt_s,
-     "每请求端到端完成时间随并发（对数轴）"),
-    ("agg_tps", "agg-tps-vs-conc.svg", False, cb._fmt_i,
-     "整请求吞吐随并发（prompt+completion tok/s，wall 口径）"))
+    ("tpot_mean_ms", "tpot-vs-conc.svg", True, _fmt_ms,
+     "每请求 TPOT 随并发（ms/token，对数轴）"),
+    # how long the whole wave takes, not one request: this is the curve that
+    # answers "at what concurrency does finishing everybody stop being cheap"
+    ("wall_span_ms", "span-vs-conc.svg", True, cb._fmt_s,
+     "完成所有请求的时间随并发（该轮从派发到全部结束，对数轴）"))
 
 
 def write_charts(args, stamp: str, cells: List[Dict[str, Any]]
@@ -1927,6 +2017,8 @@ CMP_METRICS = (
      "decode-vs-conc.svg"),
     ("wall_mean_ms", "端到端完成时间", "low", cb._fmt_s, True,
      "wall-vs-conc.svg"),
+    ("wall_span_ms", "整波完成时间（完成所有请求）", "low", cb._fmt_s, True,
+     "span-vs-conc.svg"),
     ("agg_tps", "整请求吞吐（prompt+completion）", "high", cb._fmt_i, False,
      "agg-vs-conc.svg"),
 )
@@ -1985,7 +2077,7 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
                         "两边曲线并列展示但不作层级结论")
     if any(int((c or {}).get("false_hits") and 1 or 0)
            for r in runs for c in (r["doc"].get("cells") or {}).values()):
-        warnings.append("有运行存在假命中（冷重置不彻底）记录，见各自 §6")
+        warnings.append("有运行存在假命中（冷重置不彻底）记录，见各自 §9")
 
     # facets: workload x (deployment when any run is tiered)
     facets: "OrderedDict[Tuple[str, Optional[str]], Dict[str, Any]]" \
@@ -2099,9 +2191,9 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
                 vals = []
                 for r in here:
                     cell = f["runs"].get(r["name"], {}).get(conc)
-                    v = (cell or {}).get("measure", {}).get(mkey)
-                    bv = (f["runs"].get(base["name"], {}).get(conc)
-                          or {}).get("measure", {}).get(mkey)
+                    v = _metric_value(cell, mkey)
+                    bv = _metric_value(
+                        f["runs"].get(base["name"], {}).get(conc), mkey)
                     vals.append(_cmp_cell(v, bv, fmt, direction,
                                           r["name"] == base["name"]))
                 A(lines, "| %d | %s |" % (conc, " | ".join(vals)))
@@ -2132,7 +2224,7 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
     A(lines, "## %d. 口径" % n)
     A(lines, "")
     A(lines, "- 本报告只读已有的运行 JSON，不发引擎请求；每个系列内部的口径"
-          "（链式复用或直跑、探针、自愈重跑）见各自原报表 §5。")
+          "（链式复用或直跑、探针、自愈重跑）见各自原报表 §8。")
     A(lines, "- 直跑系列（未加 `--tiers`）没有**部署**口径：它的「命中」是引擎"
           "当前挂着的层给出来的，不区分该不该由这一层代劳。多轮形态（`--turns ≥ "
           "2`）下这些命中是真的（记录轮读到上一轮写进去的 KV），单轮形态下它们只"
@@ -2203,8 +2295,8 @@ def _compare_charts(stamp: str, facets: "OrderedDict", runs: List[Dict],
                 continue
             series = []
             for r in runs:
-                vals = [(f["runs"].get(r["name"], {}).get(c) or {}).get(
-                    "measure", {}).get(mkey) for c in concs]
+                vals = [_metric_value(f["runs"].get(r["name"], {}).get(c),
+                                      mkey) for c in concs]
                 series.append(("%s%s" % (r["name"], "（基准）"
                                         if r["name"] == base_name else ""),
                               vals))
@@ -3535,7 +3627,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ordered.append(row)
     carried: List[Dict[str, Any]] = []
     if getattr(args, "resume_rows", None):
-        # rows from the earlier run, tagged so §6 can say where each number
+        # rows from the earlier run, tagged so §9 can say where each number
         # came from; a cell measured twice (should not happen: the planner
         # skipped them) is won by this run's fresher measurement
         fresh = {r["cell"] for r in ordered}

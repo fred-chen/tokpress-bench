@@ -684,6 +684,33 @@ def test_manual_cells_have_no_scenario_prefix_and_own_K():
     assert cs.parse_cell("coding-device-len56000xc8xd700")[0] == "coding"
 
 
+def test_a_client_timeout_marks_the_cell_instead_of_reading_as_throughput(
+        tmp_path, monkeypatch):
+    """c72+ on the flat run hit tokpress's 600 s ReadTimeout: the wave ran until
+    the client gave up, so its wall span (and every tok/s derived from it) is a
+    floor. The report must mark those cells (†) and say so, because otherwise
+    the throughput curve plunges ~30x and looks like a capacity cliff."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    cells = _cells()
+    victim = cells[0]
+    victim["measure"] = dict(victim["measure"], requests=4, ok=3,
+                             warnings=["request 2 failed: timeout: "
+                                       "ReadTimeout('')"])
+    assert cs._timeout_cut(victim)
+    assert not cs._timeout_cut(cells[1])
+    charts = cs.write_charts(args, "S", cells)
+    md = cs.render_markdown(args, "S", cells, charts)
+    assert "†" in md
+    assert "客户端超时截断" in md
+    assert "ReadTimeout" in md
+    # a fully-served cell is never marked
+    clean = [c for c in cells if c is not victim]
+    md2 = cs.render_markdown(args, "S", clean, charts)
+    assert "客户端超时截断" not in md2
+
+
 def test_charts_facet_every_workload_into_one_svg(tmp_path, monkeypatch):
     """Regression: each metric's SVG used to be rewritten per scenario, so a
     multi-scenario run only showed the LAST workload's curve."""
@@ -702,7 +729,8 @@ def test_charts_facet_every_workload_into_one_svg(tmp_path, monkeypatch):
     svg = (tmp_path / "charts-capacity" / "S" / "ttft-vs-conc.svg").read_text(
         encoding="utf-8")
     assert "编程 (Coding)" in svg and "智能体 (Agent)" in svg
-    assert len(charts) == 5                 # one file per metric, all present
+    # 总 / prefill / decode / TTFT / TPOT / 整波完成 + 命中
+    assert len(charts) == 7
 
 
 def test_report_tables_are_faceted_per_workload(tmp_path, monkeypatch):
@@ -846,7 +874,15 @@ def test_report_annotates_unmatchable_without_hiding_data(tmp_path,
     md = cs.render_markdown(args, "S", _cells(), {})
     assert "注意（不可命中负载）" in md
     assert "三层皆不可命中" in md
-    assert "## 1. 一、TTFT 随并发" in md      # the tables are still there
+    # the six trends are numbered in the order the report presents them
+    heads = ["## 1. 一、总 tokens/s 随并发",
+             "## 2. 二、prefill tokens/s 随并发",
+             "## 3. 三、decode tokens/s 随并发",
+             "## 4. 四、TTFT 随并发",
+             "## 5. 五、TPOT 随并发",
+             "## 6. 六、完成所有请求的时间随并发"]
+    pos = [md.index(h) for h in heads]
+    assert pos == sorted(pos)                 # exactly this order
     # absent the condition, no note is printed
     args.unmatchable = {}
     assert "注意（不可命中负载）" not in cs.render_markdown(args, "S",
@@ -915,7 +951,13 @@ def _cells():
                             "ttft_mean_ms": 220.0 if hits >= conc else 21000.0,
                             "ttft_p95_ms": 260.0 if hits >= conc else 40000.0,
                             "wall_mean_ms": 8000.0 if hits >= conc else 50000.0,
+                            "wall_s": 12.0 if hits >= conc else 300.0,
+                            "wall_span_ms": (12000.0 if hits >= conc
+                                             else 300000.0),
                             "decode_tps_mean": 80.0, "agg_tps": 150.0,
+                            "prefill_tps_wall": 4000.0,
+                            "decode_tps_wall": 900.0,
+                            "tpot_mean_ms": 12.0 if hits >= conc else 30.0,
                             "tier_counts": {"device": hits}
                             if hits else {},
                             "analysis_path": "runs/x.analysis.json"},
@@ -947,15 +989,20 @@ def test_render_markdown_has_verdict_and_tables(tmp_path, monkeypatch):
     cells = _cells()
     charts = cs.write_charts(args, "S", cells)
     assert "charts-capacity/S/ttft-vs-conc.svg" in charts
+    # whole-wave makespan: a different curve from per-request end-to-end
+    assert "charts-capacity/S/span-vs-conc.svg" in charts
     assert (tmp_path / "charts-capacity" / "S" / "hits-vs-conc.svg").is_file()
     md = cs.render_markdown(args, "S", cells, charts)
     assert "## 0. 速览" in md
     assert "结论：" in md
     assert "仅 HBM" in md and "HBM + L2 + L3（全开）" in md
-    assert "## 1. 一、TTFT 随并发" in md
-    assert "## 3. 三、端到端完成时间随并发" in md
-    assert "## 6. 六、证据链" in md
+    assert "## 1. 一、总 tokens/s 随并发" in md
+    assert "## 6. 六、完成所有请求的时间随并发" in md
+    assert "## 7. 七、可服务并发与命中" in md
+    assert "## 9. 九、证据链" in md
     assert "charts-capacity/S/ttft-vs-conc.svg" in md
+    assert "charts-capacity/S/span-vs-conc.svg" in md
+    assert "整波完成" in md and "完成所有请求的时间" in md
     # the verdict names the largest fully-served concurrency per profile
     assert "c8" in md and "c64" in md
 
