@@ -714,7 +714,6 @@ def _ladder(caps, pr, **over):
     a.caps = caps
     a.capacity = over.get("capacity")
     a.safety = over.get("safety", 0.9)
-    a.conc_cap = over.get("conc_cap")
     a.conc_per_band = over.get("conc_per_band")
     a.conc_min_points = over.get("conc_min_points")
     a.dataset_rows = over.get("dataset_rows")
@@ -739,37 +738,44 @@ def test_auto_ladder_samples_every_hit_band_edges_first():
     # every band edge has both sides present (2|3 and 4|5)
     assert {2, 3} <= set(got) and {4, 5} <= set(got)
     assert len(got) >= 8 and got == sorted(set(got))
-    # the cap is a ceiling, never a target: nothing reaches for 128 here
+    # no upper-limit knob, and none needed: small edges => small ladder,
+    # nothing reaches for 128 just because it is round
     assert max(got) <= 32
 
 
 def test_auto_ladder_on_real_numbers_brackets_the_real_knee():
     """a100 run 20261209: 798,848 HBM / 1,110,624 host / footprint 8321 =>
-    edges at 86 (HBM full) and 206 (L2 full, past the cap).  The ladder must
-    contain 86 AND 87 -- the manual 64/68 sweep missed the edge itself -- and
-    never exceed the cap."""
+    edges at 86 (HBM full) and 206 (L2 full).  The ladder must contain BOTH
+    pairs 86|87 and 206|207 -- the manual 64/68 sweep missed the edge itself
+    -- plus the open band's 3 points and nothing more.  No upper-limit knob:
+    516 is the 3rd open point, and rows512 clips it honestly."""
     a = _ladder({"device_tokens": 798848, "host_tokens": 1110624,
                  "cache_layers": ["device", "host", "storage"]}, 8321)
     got = cs.auto_concurrency(a)
-    assert {86, 87} <= set(got)
-    assert len(got) >= 8 and max(got) <= 128
+    assert got == [1, 43, 86, 87, 146, 206, 207, 258, 516]
+    assert len(got) >= 8
+    got_r = cs.auto_concurrency(_ladder(
+        {"device_tokens": 798848, "host_tokens": 1110624,
+         "cache_layers": ["device", "host", "storage"]}, 8321,
+        dataset_rows=512))
+    assert got_r == [1, 43, 86, 87, 146, 206, 207, 258]
 
 
-def test_finite_tail_samples_the_collapse_even_past_the_cap():
+def test_finite_tail_samples_the_collapse_however_large_c_gets():
     """l1 / l1+l2 engines (no storage): everything past the last hit edge is
     RECOMPUTE -- and "how badly does it degrade" is the report's whole point
-    there.  --conc-cap bounds only the OPEN tail (an unbounded storage tier
-    never degrades); the collapse section is sampled past the cap, with the
-    dataset row count as the single hard wall."""
+    there.  There is no upper-limit knob anymore: the collapse section is
+    sampled however large C gets, with the dataset row count as the single
+    hard wall (no prefixes, no wave)."""
     caps = {"device_tokens": 798848, "cache_layers": ["device"]}
     got = cs.auto_concurrency(_ladder(caps, 8321))
     assert {86, 87} <= set(got)            # the pair around the HBM edge
     assert {108, 216} <= set(got)          # ~1.25x and ~2.5x: degradation
-    assert max(got) > 128                  # deliberately past --conc-cap
+    assert max(got) > 128                  # no upper-limit knob exists
     # the rows512 dataset cannot serve a 516-row wave: clip, do not fail
     got_r = cs.auto_concurrency(_ladder(caps, 8321, dataset_rows=512))
     assert max(got_r) <= 512 and {86, 87, 108} <= set(got_r)
-    # l1+l2: the L2 band is sampled to its TRUE edge (cap does not chop a
+    # l1+l2: the L2 band is sampled to its TRUE edge (nothing chops a
     # finite band), and the pair (206, 207) straddles the last cliff
     got2 = cs.auto_concurrency(_ladder(
         {"device_tokens": 798848, "host_tokens": 1110624,
@@ -779,12 +785,14 @@ def test_finite_tail_samples_the_collapse_even_past_the_cap():
         {"device_tokens": 798848, "host_tokens": 1110624,
          "cache_layers": ["device", "host"]}, 8321, dataset_rows=512))
     assert {206, 207} <= set(got2b) and 516 not in got2b
-    # an unbounded storage tier keeps the cap absolute -- no fake collapse:
-    # past K_cum the engine still hits, so 3 capped points are enough
+    # an unbounded storage tier: no fake collapse either -- past K_dev the
+    # engine still hits from space that never runs out, so the tail is the
+    # same 3 geometric points (87/108/216), no dense walk upward
     got3 = cs.auto_concurrency(_ladder(
         {"device_tokens": 798848, "host_tokens": None,
          "cache_layers": ["device", "host", "storage"]}, 8321))
-    assert max(got3) <= 128
+    assert {87, 108, 216} <= set(got3) and max(got3) == 216
+    assert len([c for c in got3 if c > 86]) == 3
 
 
 def test_auto_ladder_degenerate_and_edge_cases():
@@ -806,12 +814,13 @@ def test_auto_ladder_degenerate_and_edge_cases():
     # no knee exists, so the ladder stays CHEAP: 8 low points (52 warm rows
     # total in flat mode), not a 1..128 walk costing 255
     assert cs.auto_concurrency(a) == [1, 2, 3, 4, 6, 8, 12, 16]
-    # the cap holds the OPEN tail even when the edge sits past it
+    # the dataset row count holds everything: when the HBM edge (691) sits
+    # past rows512, the whole ladder shrinks to what the prefixes can
+    # actually serve, with the final point AT the wall
     got = cs.auto_concurrency(_ladder(
-        {"device_tokens": 798848, "host_tokens": 1110624,
-         "cache_layers": ["device", "host", "storage"]}, 8321,
-        conc_cap=64))
-    assert max(got) <= 64 and 64 in got
+        {"device_tokens": 798848 * 8, "cache_layers": ["device"]}, 8321,
+        dataset_rows=512))
+    assert max(got) <= 512 and 512 in got and len(got) >= 8
 
 
 def test_auto_ladder_is_the_union_over_workloads():
@@ -866,7 +875,7 @@ def test_dry_run_previews_ladder_and_bands_and_sends_nothing(tmp_path,
 def test_dry_run_names_the_finite_collapse_tail(tmp_path, monkeypatch,
                                                 capsys):
     """Same preview on a NO-STORAGE engine: the tail must be labeled 退化区
-    (recompute, past-cap allowed), not the open-band excuse."""
+    (recompute, any depth), not the open-band excuse."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     finite = dict(CAPS)

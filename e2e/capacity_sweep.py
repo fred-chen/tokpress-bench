@@ -487,14 +487,15 @@ def row_footprint(wl: Dict[str, Any]) -> int:
 # So: 2-3 samples per hit band INCLUDING both sides of every edge (the knee
 # lives between K and K+1), the open band starts just past the last edge and
 # steps ~1.25x / 2x outward (3 points say as much there as 30), the grid is
-# the union over workloads, capped at CONC_AUTO_CAP, never below
-# CONC_MIN_POINTS in total -- and every extra point is placed as cheaply as
-# possible: warm rows and wall time grow with C, so padding densifies the
-# low end (biggest RATIO gap) and the open band stops at 3 points long
-# before the cap.  The cap is a ceiling, never a target.  This reuses exactly the capacity math that the
+# the union over workloads, never below CONC_MIN_POINTS in total -- and
+# every point stays as SMALL as the bands allow: warm rows and wall time
+# grow with C, padding densifies the low end (biggest RATIO gap), and no
+# point exists merely to reach some round concurrency.  There is
+# deliberately NO upper-limit knob: small cache => cheap ladder; the only
+# wall is the dataset's row count (no prefixes, no wave).  This reuses
+# exactly the capacity math that the
 # warm budget K uses (warm_target), so the sampled pair (K, K+1) is provably
 # the last full-hit wave and the first spilling wave.
-CONC_AUTO_CAP = 128         # the auto ladder never plans past this
 CONC_MIN_POINTS = 8         # even when every band is already "full"
 CONC_PER_BAND = 3           # samples per band when the band is wide enough
 # cost grows with concurrency (warm rows, wall time), so the no-band ladder
@@ -513,12 +514,13 @@ def _band_edges(args, per_request: int
     and they deserve opposite sampling:
       * an unbounded storage tier (attached, total not reported): whatever
         spills is served from TB-scale space; there IS no knee to chase, so
-        3 points past the edge are plenty and --conc-cap holds them down;
+        3 points past the edge are plenty, and none of them is there to
+        reach a round concurrency;
       * no storage (or storage with a known total, which just adds a third
         finite edge): whatever spills is RECOMPUTED.  That degradation
         section is the report's whole point for l1 / l1+l2 engines, so it
-        must be sampled even past --conc-cap (the dataset's row count is the
-        only hard wall -- no prefixes, no wave)."""
+        must be sampled however large C gets (the dataset's row count is
+        the only hard wall -- no prefixes, no wave)."""
     caps = args.caps or {}
     dev = caps.get("device_tokens")
     if per_request <= 0 or not dev:
@@ -598,8 +600,6 @@ def auto_concurrency(args) -> Optional[List[int]]:
     """Default ladder: band edges from detect + footprint, every band sampled,
     union over workloads.  None => no capacity basis; caller keeps a fixed
     ladder.  A --concurrency the user typed bypasses this entirely."""
-    cap = max(1, int(getattr(args, "conc_cap", CONC_AUTO_CAP)
-                     or CONC_AUTO_CAP))
     want = max(2, int(getattr(args, "conc_per_band", CONC_PER_BAND)
                       or CONC_PER_BAND))
     min_pts = max(2, int(getattr(args, "conc_min_points", CONC_MIN_POINTS)
@@ -611,19 +611,17 @@ def auto_concurrency(args) -> Optional[List[int]]:
     # no band can ever be entered -- "加 L2/L3 也一样" -- a plain geometric
     # ladder is all the answer needs
     if len(degenerate_workloads(args.caps or {}, workloads)) == len(workloads):
-        return [c for c in CONC_GEOM_FALLBACK if c <= cap] or [1]
-    # the ceiling past which the ladder may not grow: an unbounded storage
-    # tail stops at --conc-cap (further points prove nothing); a FINITE tail
-    # (no storage) has its degradation section as the report's payload, so
-    # only the dataset's row count can stop it (no prefixes, no wave).
+        rows0 = getattr(args, "dataset_rows", None)
+        return [c for c in CONC_GEOM_FALLBACK
+                if c <= (rows0 or 10 ** 12)] or [1]
+    # the only wall is the dataset's row count (no prefixes, no wave): a
+    # small-capacity engine gets a SMALL, cheap ladder -- nothing walks to
+    # 128 for the round number's sake, and an unbounded storage tail still
+    # takes exactly its 3 geometric points.
     rows = getattr(args, "dataset_rows", None)
-    probe = _band_edges(args, row_footprint(next(iter(workloads.values()))))
-    if probe is None:
+    if _band_edges(args, row_footprint(next(iter(workloads.values())))) is None:
         return None                            # no capacity basis at all
-    unbounded = probe[1]                       # engine-level, not per workload
-    lim = cap if unbounded else (rows or 10 ** 12)
-    if unbounded and rows:
-        lim = min(cap, rows)
+    lim = rows or 10 ** 12
     pts: set = set()
     for wl in workloads.values():
         edges, _unb = _band_edges(args, row_footprint(wl))
@@ -665,7 +663,6 @@ def _ladder_report(args) -> None:
     sanity-checked in a second.  Console only; the report itself never
     labels auto vs manual."""
     caps = args.caps or {}
-    cap = max(1, int(getattr(args, "conc_cap", CONC_AUTO_CAP) or CONC_AUTO_CAP))
     log("[capacity] 引擎 %s %s · 容量来源：%s"
         % (caps.get("engine") or "-", caps.get("version") or "",
            args.capacity_source))
@@ -696,10 +693,9 @@ def _ladder_report(args) -> None:
     if not got:
         return
     unbounded = got[1]
-    lim = (min(cap, rows) if rows else cap) if unbounded else (rows
-                                                               or 10 ** 12)
-    if not unbounded and rows and max(ladder) >= rows:
-        log("[capacity]   （数据集 rows%d 截住了退化段更深处）" % rows)
+    lim = rows or 10 ** 12                 # the row count is the only wall
+    if rows and max(ladder) >= rows:
+        log("[capacity]   （数据集 rows%d 截住了更深的采样）" % rows)
     for wl in (args.workloads or {}).values():
         pr = row_footprint(wl)
         got_w = _band_edges(args, pr)
@@ -722,13 +718,12 @@ def _ladder_report(args) -> None:
             pts = [p for p in ladder if p > prev]
             if unbounded:
                 log("    开放区 c%d..（%s 之后：storage 空间不限，性能不再"
-                    "塌，只采 3 点、受 --conc-cap 约束） → %s"
+                    "塌，只采 3 点即止） → %s"
                     % (prev + 1, names.get(edges[-1][0], edges[-1][0]),
                        "/".join(map(str, pts)) or "—"))
             else:
                 log("    退化区 c%d..（%s 之后无任何缓存层：全部重算。这是"
-                    "拐点后的真实曲线，最多 3 点、可越过 --conc-cap，上限是"
-                    "数据集行数） → %s"
+                    "拐点后的真实曲线，最多 3 点，上限是数据集行数） → %s"
                     % (prev + 1, names.get(edges[-1][0], edges[-1][0]),
                        "/".join(map(str, pts)) or "—"))
 
@@ -3515,16 +3510,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "total never drops below --conc-min-points.  "
                          "Without any capacity basis the fallback is %s"
                          % ",".join(str(c) for c in DEFAULT_CONCURRENCY))
-    ap.add_argument("--conc-cap", type=int, default=CONC_AUTO_CAP,
-                    metavar="N",
-                    help="highest concurrency point the auto ladder may "
-                         "plan in the OPEN tail (engine has an unbounded "
-                         "storage tier; default %d; ignored when "
-                         "--concurrency is given).  On an engine WITHOUT "
-                         "storage the recompute-degradation points past the "
-                         "last hit edge are always sampled -- that section "
-                         "is the report's point -- bounded only by the "
-                         "dataset row count" % CONC_AUTO_CAP)
     ap.add_argument("--conc-min-points", type=int, default=CONC_MIN_POINTS,
                     metavar="N",
                     help="minimum total points of the auto ladder; the "
@@ -3724,17 +3709,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if auto:
             args.concurrency = auto
             log("[capacity] 并发采样点由 detect 容量与负载 footprint 折算"
-                "（%d 档，每个命中区间 2~3 点、区间边界成对）：%s"
+                "（%d 档，每个命中区间 2~3 点、区间边界成对；唯一上限是"
+                "数据集行数）：%s"
                 % (len(auto), "/".join(map(str, auto))))
-            if max(auto) > int(args.conc_cap or CONC_AUTO_CAP):
-                log("[capacity]   其中 c%d 起越过 --conc-cap：这台引擎没有"
-                    "storage 层，命中区间之外是重算退化段——它正是本报表的"
-                    "结论所在，唯一上限是数据集行数（%s）"
-                    % (min(c for c in auto
-                           if c > int(args.conc_cap or CONC_AUTO_CAP)),
-                       ("rows%d" % args.dataset_rows)
-                       if getattr(args, "dataset_rows", None)
-                       else "未从文件名识别"))
         else:
             args.concurrency = list(DEFAULT_CONCURRENCY)
             log("[capacity] detect 没给出可折算的容量，并发退回固定 %d 档：%s"
