@@ -2569,3 +2569,49 @@ def test_section0_separates_keeping_prefixes_from_serving_concurrency(
     # one round costs prefix + its own decode: 8193 + 128 = 8321 -> 96 rows
     assert "每场对话约 **8321 tok**" in md1
     assert "同时约 96 路" in md1
+
+
+def test_a_line_missing_a_tier_is_not_a_measurement_of_lacking_it(
+        tmp_path, monkeypatch):
+    """On ONE engine --tiers cannot withhold a tier: a `device` line still gets
+    its KV from the host tier and merely declines to count it as a hit.  The
+    report must call that TTFT optimistic instead of publishing it as "HBM
+    only", and must point at the two-configuration A/B that can measure it."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    args.profiles = ["device", "device+host"]
+    args.caps = dict(caps := {"device_tokens": 798848.0,
+                              "host_tokens": 1597728.0,
+                              "storage_tokens": None,
+                              "cache_layers": ("device", "host")})
+    wl = _convo(turns=2, prompt=8193, decode=128)
+    wl.update({"id": "len8193xd128-t2", "scenario": None,
+               "label": "自定义 8193×128 tok ×2 轮（记录第 2 轮，前缀 8321）"})
+    args.workloads = {"len8193xd128-t2": wl}
+    args.per_request_tokens = cs.row_footprint(wl)
+    cells = [c for c in _cells() if c["profile"] in args.profiles]
+    for c in cells:
+        c["workload"] = "len8193xd128-t2"
+        c["shared_by"] = 2
+        # every wave here was fed by host, including the device line's
+        c["measure"]["tier_tokens"] = {"device": 1000, "host": 40000,
+                                       "storage": 0}
+    assert cs._missing_tier_tokens(cells[0]["measure"], "device") == 40000
+    assert cs._missing_tier_tokens(cells[0]["measure"], "device+host") == 0
+    md = cs.render_markdown(args, "S", cells, {})
+    assert "线的 TTFT 不是「没有 host+storage」的时延" in md
+    assert "由 host+storage 供给了" in md
+    assert "乐观值" in md
+    assert "两种引擎配置" in md and "--compare" in md
+    # one engine cannot answer "with vs without L2" -- said explicitly
+    assert "`--tiers` 单台引擎给不出这一项" in md
+    # the overview table marks the affected TTFT rather than hiding it, and
+    # only the line that actually leaked gets the mark
+    dev_row = next(l for l in md.splitlines()
+                   if l.startswith("| 仅 HBM（device） |"))
+    both_row = next(l for l in md.splitlines()
+                    if l.startswith("| HBM + L2（device+host） |"))
+    assert "⚠" in dev_row and "⚠" not in both_row
+    # the line that HAS both tiers is not accused of leaking
+    assert "device+host 线的 TTFT 不是" not in md

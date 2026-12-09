@@ -1158,7 +1158,12 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                 plabel(profile, args), ktxt,
                 ("≤ %d" % full) if full else "—",
                 "%d/%s" % (hits, reqs) if top else "—",
-                cb._fmt_s(top["measure"].get("ttft_mean_ms")) if top else "—",
+                # ⚠ = this wave was fed by a tier the line lacks, so this TTFT
+                # is an optimistic number, not "what it costs without that tier"
+                ("%s%s" % (cb._fmt_s(top["measure"].get("ttft_mean_ms")),
+                           " ⚠" if _missing_tier_tokens(top["measure"],
+                                                        profile) else ""))
+                if top else "—",
                 cb._fmt_s(top["measure"].get("wall_mean_ms")) if top else "—"]
             A(lines, "| %s |" % " | ".join(row))
     A(lines, "")
@@ -1167,6 +1172,9 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         for v in verdict:
             A(lines, v)
             A(lines, "")
+    for c in _caveats(cells, args):
+        A(lines, c)
+        A(lines, "")
     flat = getattr(args, "flat", False)
     if flat:
         A(lines, "**引擎现状（仅作记录：直跑模式不按容量折算 K%s）**"
@@ -1664,6 +1672,82 @@ def _full_served_upto(cells, workload: Optional[str], profile: str,
         elif cell:
             break
     return best
+
+
+def _missing_tier_tokens(measure: Optional[Dict[str, Any]],
+                         profile: str) -> int:
+    """Tokens of a measured wave that a tier this deployment LACKS supplied.
+
+    A `device` line measured on an engine that has L2 is not an HBM-only
+    measurement: the KV still came out of host, just cheaper than recomputing
+    it.  The row counts (`beyond`) already say "a row the deployment should not
+    have served"; this is the same leak in TOKENS, which is what the latency is
+    made of.
+    """
+    if not measure or profile not in PROFILES:
+        return 0
+    have = set(PROFILES[profile]["tiers"])
+    toks = measure.get("tier_tokens") or {}
+    return int(sum(v or 0 for t, v in toks.items() if t not in have))
+
+
+def _caveats(cells, args) -> List[str]:
+    """Say out loud that a line's TTFT was measured WITH the other tiers.
+
+    On one engine `--tiers` cannot withhold a tier: it can only decline to
+    count its hits.  So a deployment missing L2 still gets its KV from L2 --
+    and, below the point where the working set exceeds HBM, that is also the
+    only honest answer (both configurations keep everything resident and both
+    curves SHOULD coincide).  The difference between "with L2" and "without"
+    appears where a wave no longer fits in HBM, and only two engine
+    configurations can measure it.
+    """
+    if getattr(args, "flat", False):
+        return []
+
+    def prompt_total(conc: int) -> float:
+        """Prompt tokens the wave actually sent: one row_footprint per request,
+        counted ONCE even though two sibling cells share the same wave."""
+        seen, total = set(), 0
+        for c in cells:
+            if int(c["conc"]) != conc:
+                continue
+            wid = c.get("workload") or ""
+            if wid in seen:
+                continue
+            wl = args.workloads.get(wid) or {}
+            if wl:
+                seen.add(wid)
+                total += int(conc) * row_footprint(wl)
+        return float(total or conc)
+
+    lines: List[str] = []
+    for profile in args.profiles:
+        rows = []
+        for c in cells:
+            if c["profile"] != profile:
+                continue
+            tok = _missing_tier_tokens(c["measure"], profile)
+            if tok:
+                rows.append((int(c["conc"]), tok))
+        if not rows:
+            continue
+        worst = max(rows, key=lambda kv: kv[1])
+        share = 100.0 * worst[1] / max(1.0, prompt_total(worst[0]))
+        lack = [t for t in ("host", "storage")
+                if t not in set(PROFILES[profile]["tiers"])]
+        lines.append(
+            "- **%s 线的 TTFT 不是「没有 %s」的时延**：本场它缺 %s，但引擎上有，"
+            "测量波里最多有 **%s tok**（c%d，占该波 prompt 的 %d%%）由 %s 供给了，"
+            "这些行被记成「越界」。所以这条线的时延是**乐观值**（它测的是一台挂着 "
+            "%s 的引擎），不能当作去掉 %s 之后的性能。工作集一旦超过 HBM，无 %s 的"
+            "配置必须整段重算，差别就在这里产生 —— 要真实差值只能在**两种引擎配置**"
+            "上各跑一场再 `--compare`（`--tiers` 单台引擎给不出这一项）。"
+            % (plabel(profile, args), "+".join(lack), "+".join(lack),
+               _thousands(worst[1]), worst[0], int(round(share)),
+               "+".join(lack), "+".join(lack), "+".join(lack),
+               "+".join(lack)))
+    return lines
 
 
 def _verdict(cells, args) -> List[str]:
