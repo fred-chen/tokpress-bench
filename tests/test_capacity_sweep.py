@@ -196,6 +196,27 @@ def test_only_the_measured_round_reaches_the_report():
     assert "只统计测量波（预热之后的那一轮）" in md
 
 
+def test_request_timeout_is_passed_through_and_named_in_the_report():
+    """A hung request costs the whole run 10 minutes per cell (kvpress's own
+    default 600 s).  `--request-timeout 180` fails it fast, and the report then
+    names 180 s everywhere it marks the truncation -- not a hard-coded 600."""
+    args = _render_args()
+    args.request_timeout = 180.0
+    argv = cs._kvpress_argv(args, ["--x"])
+    assert "--timeout" in argv
+    assert argv[argv.index("--timeout") + 1] == "180"
+    plain = _render_args()
+    assert "--timeout" not in cs._kvpress_argv(plain, [])
+    cells = _cells()
+    victim = cells[0]
+    victim["measure"] = dict(victim["measure"], requests=4, ok=3,
+                             warnings=["request 2 failed: timeout: "
+                                       "ReadTimeout('')"])
+    md = cs.render_markdown(args, "S", cells, cs.write_charts(args, "S", cells))
+    assert "单请求超时 180s" in md
+    assert "≈180s" in md
+
+
 def test_plan_chains_splits_at_the_capacity_crossing():
     """A cell whose K sits between two concurrency levels cannot inherit: the
     previous wave already computed rows it needs cold.  Ascending K inside one
@@ -777,12 +798,12 @@ def test_a_client_timeout_marks_the_cell_instead_of_reading_as_throughput(
     charts = cs.write_charts(args, "S", cells)
     md = cs.render_markdown(args, "S", cells, charts)
     assert "†" in md
-    assert "客户端超时截断" in md
+    assert "† 客户端超时截断（不是完成时间）" in md
     assert "ReadTimeout" in md
     # a fully-served cell is never marked
     clean = [c for c in cells if c is not victim]
     md2 = cs.render_markdown(args, "S", clean, charts)
-    assert "客户端超时截断" not in md2
+    assert "† 客户端超时截断（不是完成时间）" not in md2
 
 
 def test_charts_facet_every_workload_into_one_svg(tmp_path, monkeypatch):

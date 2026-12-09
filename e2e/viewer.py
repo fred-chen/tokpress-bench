@@ -426,7 +426,7 @@ function lineChart(opts) {
         ser.color + '" stroke-width="' + (p.cut ? 2 : 0) + '"><title>' +
         esc(ser.name + " · c" + xs[i] + " · " +
             (opts.yFmt ? opts.yFmt(p.y) : fmtTok(p.y)) +
-            (p.cut ? "（客户端超时截断：≥" + CLIENT_TIMEOUT_S +
+            (p.cut ? "（客户端超时截断：≥" + timeoutS(ser.doc || {}) +
                      "s，不是真实完成时间）" : "")) +
         "</title></circle>";
     });
@@ -709,7 +709,11 @@ const CAP_METRICS = [
     fmt: fmtSpan, log: true, height: 300 },
 ];
 
-const CLIENT_TIMEOUT_S = 600;
+const CLIENT_TIMEOUT_S = 600;   // kvpress's default; payload may override
+function timeoutS(doc) {
+  const t = Number((doc || {}).request_timeout);
+  return t > 0 ? t : CLIENT_TIMEOUT_S;
+}
 function capTimeout(cell) {
   /* the request hit tokpress's --timeout: the wave ran until the client gave
      up, so wall-normalised rates for this cell are floors, not measurements */
@@ -733,7 +737,7 @@ function capSeries(runs, xs, profs, wid, key) {
     });
     if (!pts.some((p) => p && p.y != null)) return;
     out.push({ name: labelOf(r) + " · " + profMeta(pf).label,
-      color: LAYER_COLORS[pf] || "#555",
+      color: LAYER_COLORS[pf] || "#555", doc: r.doc,
       dash: runs.length > 1 ? DASHES[ri % DASHES.length] : "",
       points: pts });
   }));
@@ -831,9 +835,9 @@ function capRender(runs) {
       .map((c) => Number(c.conc)).sort((a, b) => a - b);
     if (cut.length) {
       out.push('<li class="warn"><b>' + esc(labelOf(r)) + "</b>：c" +
-        cut.join("、c") + " 有请求撞上 tokpress 的 " + CLIENT_TIMEOUT_S +
+        cut.join("、c") + " 有请求撞上 tokpress 的 " + timeoutS(r.doc) +
         "s ReadTimeout（`ok < requests`）：整波 wall 停在 ≈" +
-        CLIENT_TIMEOUT_S + "s，所以这些格的各 tokens/s 与整波完成时间都被" +
+        timeoutS(r.doc) + "s，所以这些格的各 tokens/s 与整波完成时间都被" +
         "空等窗口除过一次，是**下限**而不是真实吞吐/完成时间（表里标 †）。" +
         "命中还满的格说明瓶颈在单请求或客户端，不是缓存容量。</li>");
     }

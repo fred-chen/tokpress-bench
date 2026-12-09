@@ -712,6 +712,10 @@ def _kvpress_argv(args, extra: Sequence[str]) -> List[str]:
         argv += ["--config", str(args.config)]
     if args.endpoint:
         argv += ["--endpoint", args.endpoint]
+    if getattr(args, "request_timeout", None):
+        # kvpress's own default is 600 s; a lower value turns a starved request
+        # into a fast, visible failure instead of a 10-minute stall
+        argv += ["--timeout", "%g" % float(args.request_timeout)]
     for key in ("model", "dataset", "api_key"):
         val = getattr(args, key, None)
         if val:
@@ -1314,6 +1318,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         A(lines, "")
 
 
+    to_s = float(getattr(args, "request_timeout", None) or CLIENT_TIMEOUT_S)
     cut = [c for c in cells if _timeout_cut(c)]
     if cut:
         lost = sum(int((c["measure"].get("requests") or 0))
@@ -1327,7 +1332,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
           "个别请求挂死的格，说明瓶颈在单请求（或客户端），而不是缓存容量。"
           % ("、".join("c%s" % c["conc"] for c in
                        sorted(cut, key=lambda x: x["conc"])), len(cut),
-             CLIENT_TIMEOUT_S, lost, CLIENT_TIMEOUT_S))
+             to_s, lost, to_s))
         A(lines, "")
 
     # ---- 1..6 the six trend charts, in this order ------------------------
@@ -1393,6 +1398,11 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
       "记录轮的前缀长度；预热轮是**独立调用**，只出现在 §9 的「预热 N 行」证据"
       "与 payload 的 `warm_runs` 里，不进任何 TTFT/TPOT/吞吐/完成时间。"
       "`--repeats` 的重复波是测量波的重复（同一状态再跑一遍取均值），也不含预热。")
+    if getattr(args, "request_timeout", None):
+        A(lines, "- **单请求超时 %gs**（`--request-timeout`）：超过就判失败，"
+          "整波 wall 停在超时值并标 †。所以带 † 的格只说明「这一档有请求比 %gs "
+          "还慢」，不代表整波正常完成。" % (args.request_timeout,
+                                            args.request_timeout))
     if "nocache" in args.profiles:
         A(lines, "- **`无 KV 缓存（全重算基准）` 线**：每个会话先 flush device+host、"
           "清空 L3，然后**不预热**直接跑记录轮（K=0），于是这一波每个 prompt token "
@@ -1980,7 +1990,7 @@ METRIC_NOTES = {
     "wall_span_ms": "完成所有请求的时间 = `wall_s`（这一轮从派发到最后一个请求"
                "结束，含排队与互相争用）。它随「最后一个排队的请求」增长；"
                "和每请求时延一起看，才知道是单个请求变慢，还是整体被排队拖住。"
-               "带 † 的格是被客户端 600s 超时截断的，曲线在这里封顶而不是"
+               "带 † 的格是被客户端超时截断的，曲线在这里封顶而不是"
                "真的只用了 600s。",
 }
 
@@ -2432,6 +2442,12 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "capacity_override": args.capacity,
         "cost": dict(getattr(args, "cost", None) or {}),
         "flat": bool(getattr(args, "flat", False)),
+        # the run's own per-request timeout (kvpress's --timeout).  None means
+        # kvpress's default 600 s; the report and the page name whichever was
+        # used when they mark a † cell.
+        "request_timeout": (float(args.request_timeout)
+                            if getattr(args, "request_timeout", None)
+                            else None),
         # part of the run's identity: --resume and --compare need to know how
         # many rounds produced these numbers
         "turns": int(getattr(args, "turns", None) or 1),
@@ -3139,6 +3155,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--decode-tokens", default=None, metavar="LIST",
                     help="manual mode: comma-separated decode lengths to "
                          "sweep (default 8)")
+    ap.add_argument("--request-timeout", type=float, default=None,
+                    metavar="SECONDS",
+                    help="per-request timeout passed to kvpress (default: "
+                         "kvpress's own 600 s).  A hung request otherwise costs "
+                         "10 minutes per cell; lower it to fail fast -- a cell "
+                         "cut this way is reported as a timeout, not as a "
+                         "completed wave")
     ap.add_argument("--concurrency", default=None, metavar="LIST",
                     help="comma list of concurrent requests (default %s)"
                          % ",".join(str(c) for c in DEFAULT_CONCURRENCY))
