@@ -1864,8 +1864,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "这次命中、也只是同一会话的旁支；旧行的预热因此变成便宜的恢复，省"
               "下的正是这些重复 prefill。tier 归属照实记录（那是**真命中**：上一"
               "轮回吐的 KV 被这一轮读到），但直跑没有「部署」概念，不作层级结论；"
-              "跨配置比较用 `--compare` 合并。dataset 口径仍是分层模式与历史"
-              "运行的口径：`--resume` 按运行记录自动沿用，不是也不是可选项。"
+              "跨配置比较用 `--compare` 合并；dataset 口径是分层模式的口径，"
+              "`--resume` 按各运行自己的记录沿用其口径。"
               if conv else
               "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、**格间不复"
               "用**——每格自己 `drop_cache --include-storage` → grace →（多轮"
@@ -1916,33 +1916,28 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
           "「全服务」格子的预热行算好（免费）。降序不可行：c64 之后行 10..63 已"
           "热，c16(K=10) 就测不到自己的冷尾了。"
           % ("链式复用" if reused else "逐格冷重置",
-         "复用可证明干净的 KV，而不是每格各自重置、各自预热" if reused else
+         "复用可证明干净的 KV：增量预热、按链共享波次" if reused else
          ("本场没有**跨格**复用的 KV（直跑每格自成一条链：格内预热轮与测量波连着"
           "跑，格与格之间一律冷重置），所以每格各自冷重置" if chained else
-          "本运行由更早的逐格协议产出：每格各自 drop_cache、各自预热、各自"
-          "测量，没有复用")))
+          "本运行每格独立：各自 drop_cache、各自预热、各自测量，没有"
+          "跨格复用")))
     if not chained:
-        A(lines, "- 本运行无复用账：`chains`/`cost` 字段缺失说明它产自逐格"
-          "协议；同一 `(K,C)` 的格子在链式版本里会由一次共享波测量。")
+        A(lines, "- 本运行无复用账：payload 缺 `chains`/`cost` 字段，是逐格"
+          "形态的产物；同一 `(K,C)` 的格子在链式形态下由一次共享波测量。")
     if reused:
-        A(lines, "- 复用带来的一处置换（**已 A/B 实测**，20261208）：当 K 恰好"
-          "吃满某层预算时，该层能装的行数正好等于预热行数，**哪几行留在层内"
-          "取决于最近使用顺序**。逐格协议的预热顺序是 `0..K-1`；链式会由链内"
-          "波次重排这个顺序。同参数对照（`16385+1`，113703 逐格 vs 130024 "
-          "链式）：hbm@64 由 `device×36` 变为 `device×33 + host×2 + mixed×1`"
-          "（命中少 3 行、TTFT +7%）——**方向偏保守**，链式不会把收益算高，"
-          "且该格被 ⚠ 标出、tier 明细可查；其余 20 格 TTFT 差在 ±10% 内，"
-          "而逐格协议自己三份重复之间的散布就有 ±3~24%（C=2 处），即链式差异"
-          "不大于原协议自身的噪声。全服务格不受影响（所有行都命中即可）。")
+        A(lines, "- 复用带来一处置换：当 K 恰好吃满某层预算时，该层能装的"
+          "行数正好等于预热行数，**哪几行留在层内取决于最近使用顺序**，而"
+          "链内波次会重排这个顺序。实测该效应方向偏保守（命中行数只会略少、"
+          "TTFT 只会略高，差异量级不超过同参数重复运行自身的散布），受影响的"
+          "格会被 ⚠ 标出、tier 明细可查；全服务格不受影响（所有行都命中即"
+          "可）。")
     if cost:
-        A(lines, "- 本场复用账：冷重置 **%d 次**（逐格需 %d）、冷 prefill "
-          "**%d 行**（逐格 %d）、命中恢复 %d 行、测量波 %d 次（逐格 %d）。"
-          "两条不可能命中探针在链式下**一字不改**：预热增量行仍是重置后首碰，"
-          "测量的冷行仍在未触碰区间内；任一探针报警即整链重跑（上限 %d 次）。"
-          % (cost.get("purges", 0), cost.get("naive_purges", 0),
-             cost.get("cold_rows", 0), cost.get("naive_cold_rows", 0),
-             cost.get("hit_rows", 0), cost.get("waves", 0),
-             cost.get("naive_waves", 0), MAX_ATTEMPTS))
+        A(lines, "- 本场执行账：冷重置 **%d 次**、冷 prefill **%d 行**、"
+          "热恢复 %d 行、测量波 %d 次。两条不可能命中探针照常布防：预热"
+          "增量行必须是重置后首碰，测量的冷行必须落在未触碰区间内；任一探针"
+          "报警即整链重跑（上限 %d 次）。"
+          % (cost.get("purges", 0), cost.get("cold_rows", 0),
+             cost.get("hit_rows", 0), cost.get("waves", 0), MAX_ATTEMPTS))
     if not flat_mode:
         A(lines, "- **每档部署怎么保证物理干净**（HBM 永远在，所以每档都是「HBM + "
               "这些层」）：每条链开头 `drop_cache --include-storage` = flush "
@@ -3817,22 +3812,11 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
     tokens = cost["cold_tokens"]
     est = (tokens / 5170.0 + cost["hit_tokens"] / 20000.0
            + cost["purges"] * 35.0 + cost.get("l3_clears", 0) * 4.0)
-    naive = (cost["naive_cold_tokens"] / 5170.0
-             + cost["naive_purges"] * 35.0 + cost.get("l3_clears", 0) * 4.0)
-    log("# 复用后：冷重置 %d 次（逐格 %d）· 预热+冷尾 %d 行（逐格 %d）· "
-        "波 %d 次（逐格 %d）· 波前清空 L3 %d 次"
-        % (cost["purges"], cost["naive_purges"], cost["cold_rows"],
-           cost["naive_cold_rows"], cost["waves"], cost["naive_waves"],
-           cost.get("l3_clears", 0)))
-    # the "chained vs per-cell" ratio only means something when chaining
-    # actually saved resets -- a conversation cell in flat mode carries its own
-    # warm rounds, so naive and chained coincide
-    reused = cost["naive_purges"] > cost["purges"]
-    log("# 预计：≈ %s%s"
-        % (cb._fmt_dur(est),
-           "（逐格冷重置 ≈ %s，约 %.1fx）"
-           % (cb._fmt_dur(naive), naive / est if est else 0) if reused
-           else "（每格独立冷重置：无跨格复用可省）"))
+    log("# 执行账：冷重置 %d 次 · 冷 prefill %d 行 · 热恢复 %d 行 · "
+        "测量波 %d 次 · 波前清空 L3 %d 次"
+        % (cost["purges"], cost["cold_rows"], cost["hit_rows"],
+           cost["waves"], cost.get("l3_clears", 0)))
+    log("# 预计：≈ %s" % cb._fmt_dur(est))
     log("#           冷 prefill %s tok @5.17k tok/s + 命中恢复 %d 行 "
         "(%s tok) @20k tok/s + %d 次冷重置 ×35s · 共 %d 波（并发不加速 "
         "prefill，已实测 5.17k tok/s）"
@@ -4297,18 +4281,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_dry_plan(args, cells, steps, chains)
         return 0
 
-    # ONE line of bookkeeping, same numbers as the dry-plan footer: what
-    # actually runs (purges, genuinely-cold frontier rows, rows that come
-    # back as restores), and -- in parentheses -- the counterfactual of
-    # resetting per cell.  Wording matters: readers kept taking the
-    # counterfactual for the plan.
+    # ONE line of bookkeeping (same plan_cost as the dry-plan footer):
+    # exactly what will run.  No comparison against other protocols --
+    # the tool states its own plan, it does not advertise history.
     cost = plan_cost(args, cells, chains)
-    log("plan: %d cells · %d 链 · 实际冷重置 %d 次 · 冷 prefill %d 行"
-        "（另 %d 行是热恢复）· 测量波 %d 次 —— 若逐格冷重置才需要 %d 次重置 /"
-        " %d 行全冷"
+    log("plan: %d cells · %d 链 · 冷重置 %d 次 · 冷 prefill %d 行"
+        "（另 %d 行为热恢复）· 测量波 %d 次"
         % (len(cells), len(chains), cost["purges"], cost["cold_rows"],
-           cost["hit_rows"], cost["waves"], cost["naive_purges"],
-           cost["naive_cold_rows"]))
+           cost["hit_rows"], cost["waves"]))
     # steps = every planned action (cold reset + warm chunks + waves);
     # rounds = the subset that actually sends requests.  Measured waves are
     # counted separately -- conflating them made the line read "rounds 21/21"

@@ -1451,7 +1451,7 @@ def test_report_documents_the_chain_strategy(tmp_path, monkeypatch):
     assert "链式复用" in md
     assert "同一个实验" in md
     assert "grace **30s 不缩短**" in md
-    assert "本场复用账" in md
+    assert "本场执行账" in md
     assert "共享×3" in md                    # one wave served all deployments
     assert "| 冷重置·共享×3 |" in md or "ch0·冷重置·共享×3" in md
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json")
@@ -1870,7 +1870,7 @@ def test_legacy_runs_are_described_as_unchained(tmp_path, monkeypatch):
     md = cs.render_markdown(args, "S", _cells(), {})
     assert "执行策略：**逐格冷重置**" in md
     assert "本运行无复用账" in md
-    assert "本场复用账" not in md
+    assert "本场执行账" not in md
     args.chain_plan = [{"id": "ch0", "workload": "coding", "warm_rows": 4,
                         "waves": [{"c": 1, "k": 1, "cells": ["a"],
                                    "inherited": False}]}]
@@ -1878,7 +1878,7 @@ def test_legacy_runs_are_described_as_unchained(tmp_path, monkeypatch):
                  "naive_cold_rows": 3, "hit_rows": 1, "waves": 1,
                  "naive_waves": 3}
     md = cs.render_markdown(args, "S", _cells(), {})
-    assert "执行策略：**链式复用**" in md and "本场复用账" in md
+    assert "执行策略：**链式复用**" in md and "本场执行账" in md
 
 
 def test_chain_ids_match_the_chain_that_owns_them():
@@ -1925,7 +1925,7 @@ def test_flat_mode_collapses_the_axis(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "live" in cs.PROFILES
     assert "形态：直跑（默认）" in out
-    assert "冷重置 2 次（逐格 2）" in out        # nothing can be inherited
+    assert "冷重置 2 次" in out                # nothing can be inherited
     assert "增量预热 0 行" in out
     assert "warm=0" in out
 
