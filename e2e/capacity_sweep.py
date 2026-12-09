@@ -979,6 +979,12 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                         "in_place": True, "redos": [],
                         "inherited": bool(waves_all),
                         "needs_cont": True}
+                # the recorded round sends slice(turns-1) + the warm rounds'
+                # answers; without the explicit slice the dataset stage would
+                # run the FULL measured length and the tail would push one
+                # decode beyond it (20261210: 56700+700=57400, caught by the
+                # engine-echo guard before any cell was written)
+                wave["step"]["slice_tokens"] = turn_prompt(wl, turns_n - 1)
                 waves_all.append(wave)
                 warm_rows_total += conc
                 cells_seq.append({"conc": conc, "k": conc, "cells": names,

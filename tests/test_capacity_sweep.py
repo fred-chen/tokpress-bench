@@ -1062,6 +1062,12 @@ def test_replay_flat_chains_the_whole_ladder_behind_one_reset():
     for st in [s for e in ch["cells_seq"][1:] for r in e["rounds"]
                for s in r]:
         assert st.get("gate") == "none"
+    # recorded waves send slice(K-1) + replayed answers: the dataset stage
+    # must be marked with the slice, or run_step would prepend the FULL
+    # length and the tail would overshoot by one decode
+    for e in ch["cells_seq"]:
+        assert e["wave"]["step"]["slice_tokens"] == 56000
+        assert e["wave"]["step"]["prompt_tokens"] == 56700
 
 
 def test_replay_rounds_slice_the_previous_answer_and_chain_by_offset():
@@ -3164,7 +3170,8 @@ def test_flat_two_turn_run_end_to_end(tmp_path, monkeypatch):
             return {"cleared": True}
         seen.append((step["kind"], step.get("turn"),
                      step.get("prompt_tokens"),
-                     bool(step.get("prefix_ids"))))
+                     bool(step.get("prefix_ids")),
+                     step.get("slice_tokens")))
         if step["kind"] == "measure":
             return _mk_meas(step["n"], tiers=["device"] * step["n"])
         return _mk_replay_meas(step)
@@ -3176,8 +3183,10 @@ def test_flat_two_turn_run_end_to_end(tmp_path, monkeypatch):
     # purge because controls are not logged -- the checkpoint below proves it),
     # every round-2 step -- recorded round included -- continues from the
     # round-1 result of ITS OWN cell
-    assert seen == [("warm", 1, 8193, False), ("measure", 2, 8321, True),
-                    ("warm", 1, 8193, False), ("measure", 2, 8321, True)]
+    assert seen == [("warm", 1, 8193, False, None),
+                    ("measure", 2, 8321, True, 8193),
+                    ("warm", 1, 8193, False, None),
+                    ("measure", 2, 8321, True, 8193)]
     js = sorted(tmp_path.glob("e2e-capacity-*.json"))[-1]
     doc = json.loads(js.read_text(encoding="utf-8"))
     assert doc["turns"] == 2 and doc["flat"] is True
