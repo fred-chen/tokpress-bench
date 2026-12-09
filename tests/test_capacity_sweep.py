@@ -811,9 +811,10 @@ def test_auto_ladder_degenerate_and_edge_cases():
     a = _ladder(caps, 5000)
     a.workloads = {"w": {"id": "w", "scenario": None, "prompt": 5000,
                          "decode": 0, "turns": 1}}
-    # no knee exists, so the ladder stays CHEAP: 8 low points (52 warm rows
-    # total in flat mode), not a 1..128 walk costing 255
-    assert cs.auto_concurrency(a) == [1, 2, 3, 4, 6, 8, 12, 16]
+    # no CACHE knee exists (c1 already full-miss: the capacity edges are
+    # empty graduations), but the recompute baseline's COMPUTE knee does --
+    # the plateau sits ~c32-64, so the ladder is geometric to c64 and stops
+    assert cs.auto_concurrency(a) == [1, 2, 4, 8, 16, 32, 48, 64]
     # the dataset row count holds everything: when the HBM edge (691) sits
     # past rows512, the whole ladder shrinks to what the prefixes can
     # actually serve, with the final point AT the wall

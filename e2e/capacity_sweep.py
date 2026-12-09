@@ -498,10 +498,14 @@ def row_footprint(wl: Dict[str, Any]) -> int:
 # the last full-hit wave and the first spilling wave.
 CONC_MIN_POINTS = 8         # even when every band is already "full"
 CONC_PER_BAND = 3           # samples per band when the band is wide enough
-# cost grows with concurrency (warm rows, wall time), so the no-band ladder
-# is packed LOW: 8 cheap points read the recompute baseline far better than
-# 1..128 does when there is no knee to chase
-CONC_GEOM_FALLBACK = [1, 2, 3, 4, 6, 8, 12, 16]
+# No cache knee exists here (unmatchable prefix => 0 hit tokens at ANY C),
+# but a recompute baseline still has ONE curve worth reading: compute
+# saturation -- throughput climbs with C until the engine stops giving back.
+# That plateau sits around c32-64 on these engines, so the ladder is a low-
+# packed geometric run UP TO c64 (8 points, ~1.5x steps at the top), and
+# stops there: past the plateau every extra wave is the same answer, priced
+# in wall time.
+CONC_GEOM_FALLBACK = [1, 2, 4, 8, 16, 32, 48, 64]
 
 
 def _band_edges(args, per_request: int
@@ -682,7 +686,8 @@ def _ladder_report(args) -> None:
         return
     if args.unmatchable and len(args.unmatchable) >= len(args.workloads or {}):
         log("[capacity] 所有负载 page 对齐前缀 ≤ chunked_prefill：任何层恒"
-            "零命中，没有边界可锚，阶梯退化为低位等比。")
+            "零命中，容量边界是空刻度（c1 就全 miss，越过 K 也无变化）；"
+            "梯子取 c1..c64 低位等比，采的是纯重算的算力饱和拐点。")
         return
     names = {"device": "HBM 全命中", "host": "HBM+L2 覆盖",
              "storage": "HBM+L2+L3 覆盖"}
