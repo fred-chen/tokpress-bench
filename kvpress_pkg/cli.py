@@ -96,11 +96,13 @@ def build_parser() -> argparse.ArgumentParser:
                      help="label used in result and analysis file names")
     run.add_argument("--capture-raw", choices=("none", "first", "all"),
                      default=None, help="raw reply capture mode")
-    run.add_argument("--record-output-ids", action="store_true", default=None,
+    run.add_argument("--record-output-ids", nargs="?", const=True,
+                     default=None, metavar="IDSFILE",
                      help="forward tokpress --record-output-ids: archive the "
                           "ids the engine generates for every sample (the "
                           "material --prefix-ids later replays; needs the "
-                          "sglang dialect)")
+                          "sglang dialect).  With =IDSFILE also write the "
+                          "{row: ids} map to that exact path")
     run.add_argument("--prefix-ids", "--continuation", dest="prefix_ids",
                      action="append", default=None, metavar="IDSFILE",
                      help="forward tokpress --prefix-ids: a file of token ids "

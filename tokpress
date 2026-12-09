@@ -762,12 +762,17 @@ def build_parser(defaults: Dict[str, Any],
                         "request order), or a text file with one id list per "
                         "line (line N = request N).  Omit the flag for a "
                         "single-stage (dataset-only) prompt")
-    p.add_argument("--record-output-ids", action="store_true", default=None,
+    p.add_argument("--record-output-ids", nargs="?", const=True,
+                   default=None, metavar="IDSFILE",
                    help="record the ids the engine generated per sample "
                         "(Sample.output_ids -- the natural material for a "
                         "later --prefix-ids).  Over /v1/completions this "
                         "asks the engine via return_token_ids, an sglang "
-                        "field; /generate streams output_ids regardless")
+                        "field; /generate streams output_ids regardless.  "
+                        "With =IDSFILE the map {dataset_row: [ids]} is ALSO "
+                        "written to that exact path -- feed it straight back "
+                        "as --prefix-ids IDSFILE without hunting for the "
+                        "timestamped result file (the = sign binds the path)")
     p.add_argument("--prompt-tokens", type=int, default=defaults["prompt_tokens"],
                    help="number of prompt token ids per request; must fit in a row")
     p.add_argument("--num-requests", type=int, default=defaults["num_requests"],
@@ -1221,13 +1226,13 @@ def load_prefix_ids(paths: Sequence[str],
         except Exception as exc:                       # noqa: BLE001
             raise SystemExit("--prefix-ids: cannot read %s: %s"
                              % (raw_path, exc))
+        # shape by CONTENT, not suffix: a --record-output-ids=FILE target may
+        # carry a JSON map under any name (.ids text files stay text)
         doc: object = None
-        if path.suffix == ".json":
-            try:
-                doc = json.loads(text)
-            except ValueError as exc:
-                raise SystemExit("--prefix-ids: %s is not valid JSON: %s"
-                                 % (raw_path, exc))
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            doc = None
         got: Dict[int, List[int]] = {}
         if isinstance(doc, dict) and isinstance(doc.get("samples"), list):
             # a send-result file: replay what the engine answered, per row
@@ -1965,9 +1970,32 @@ def send_main(argv: Optional[Sequence[str]] = None) -> int:
     outputs: Dict[str, str] = {"json": str(json_path), "csv": str(csv_path)}
     if raw_final is not None:
         outputs["raw"] = str(raw_final)
+    tail_arg = getattr(args, "record_output_ids", None)
+    tail_path = (Path(str(tail_arg)).expanduser()
+                 if isinstance(tail_arg, str) and tail_arg.strip() else None)
+    if tail_path is not None:
+        outputs["prefix_ids"] = str(tail_path)
     result["outputs"] = outputs
     write_json(str(json_path), result)
     write_csv(str(csv_path), result["samples"])
+    if tail_path is not None:
+        done = {int(sample["dataset_row"]): list(sample["output_ids"])
+                for sample in result["samples"]
+                if sample.get("ok") and sample.get("output_ids")}
+        if not done:
+            raise SystemExit(
+                "--record-output-ids=%s: the engine streamed no token ids -- "
+                "nothing to record (needs an sglang engine over "
+                "/v1/completions, or --api generate)" % tail_path)
+        if len(done) < int(result["summary"]["ok"]):
+            LOG.warning("only %d of %d ok rows carry output ids; %s will not "
+                        "cover the next window unless it is re-recorded",
+                        len(done), result["summary"]["ok"], tail_path)
+        tail_path.parent.mkdir(parents=True, exist_ok=True)
+        tail_path.write_text(
+            json.dumps({str(r): v for r, v in sorted(done.items())},
+                       separators=(",", ":")) + "\n", encoding="utf-8")
+        LOG.info("wrote prefix-ids map (%d rows): %s", len(done), tail_path)
     print_summary(result)
     print_markdown_report(result)
     return 0 if result["summary"]["failed"] == 0 else 1

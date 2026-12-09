@@ -521,7 +521,8 @@ class Handler(BaseHTTPRequestHandler):
         # sglang dialect: return_token_ids streams the generated ids per
         # chunk -- DELTA lists, or CUMULATIVE ones when the server runs with
         # incremental_streaming_output.  tokpress must fold both.
-        want_ids = bool(body.get("return_token_ids"))
+        want_ids = (bool(body.get("return_token_ids"))
+                    and CFG["engine"] == "sglang")
         ids_cumulative = bool(CFG.get("ids_cumulative"))
         continuous = bool(stream_opts.get("continuous_usage_stats"))
         want_details = bool(body.get("return_cached_tokens_details"))

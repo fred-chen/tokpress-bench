@@ -203,3 +203,69 @@ def test_cumulative_id_streaming_folds_to_one_answer(workdir, dataset):
             assert s["output_ids"] == [900000 + j for j in range(4)]
     finally:
         server.stop()
+
+
+def _send(workdir: Path, dataset: Path, server, *extra):
+    argv = [str(TOKPRESS), "send", "--dataset", str(dataset),
+            "--prompt-tokens", "32", "--num-requests", "2",
+            "--endpoint", server.endpoint, "--model", "mock",
+            "--no-verify-dataset", *extra]
+    proc = subprocess.run(argv, cwd=str(workdir), capture_output=True,
+                          text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_named_ids_file_round_trip(workdir, dataset, sglang_server):
+    """--record-output-ids=FILE lands the answers at a fixed path; the next
+    round feeds that exact name back -- no timestamped result to hunt for."""
+    run_send(workdir, dataset, sglang_server, "--decode-tokens", "3",
+             "--record-output-ids=tails.json")
+    tails = workdir / "tails.json"
+    assert json.loads(tails.read_text(encoding="utf-8")) == {
+        "0": [900000, 900001, 900002], "1": [900000, 900001, 900002]}
+    d1 = json.loads(_result_of(workdir, "contract").read_text(
+        encoding="utf-8"))
+    assert (Path(d1["outputs"]["prefix_ids"]).resolve()
+            == tails.resolve())
+
+    _send(workdir, dataset, sglang_server, "--label", "t2",
+          "--decode-tokens", "3", "--prefix-ids", str(tails))
+    d2 = json.loads(_result_of(workdir, "t2").read_text(encoding="utf-8"))
+    assert [s["prompt_tokens_target"] for s in d2["samples"]] == [35, 35]
+    assert [s["prefix2_tokens"] for s in d2["samples"]] == [3, 3]
+
+
+def test_named_ids_file_requires_engine_ids(workdir, dataset, vllm_server):
+    """A vllm engine ignores return_token_ids: asking for a FILE must fail
+    loudly instead of writing an empty map."""
+    proc = subprocess.run(
+        [str(TOKPRESS), "send", "--dataset", str(dataset),
+         "--prompt-tokens", "32", "--num-requests", "1",
+         "--endpoint", vllm_server.endpoint, "--model", "mock",
+         "--label", "vllm", "--no-verify-dataset",
+         "--record-output-ids=out.json"],
+        cwd=str(workdir), capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert "streamed no token ids" in (proc.stdout + proc.stderr)
+
+
+def test_prefix_ids_shape_is_sniffed_from_content(workdir, dataset,
+                                                  sglang_server):
+    """JSON under a .ids name still loads -- shape comes from the bytes."""
+    f = workdir / "tails.ids"
+    f.write_text(json.dumps({"0": [1], "1": [2, 2]}), encoding="utf-8")
+    _send(workdir, dataset, sglang_server, "--label", "sniff",
+          "--prefix-ids", str(f))
+    d = json.loads(_result_of(workdir, "sniff").read_text(encoding="utf-8"))
+    assert [s["prompt_tokens_target"] for s in d["samples"]] == [33, 34]
+
+
+def test_argv_forwards_record_ids_file_binding():
+    from kvpress_pkg.contract import tokspress_argv
+    base = {"dataset": "d.ids", "prompt_tokens": 8, "num_requests": 1}
+    argv = tokspress_argv(dict(base, record_output_ids=True),
+                          {"endpoint": "http://e"}, {})
+    assert "--record-output-ids" in argv
+    argv = tokspress_argv(dict(base, record_output_ids="state/tails.json"),
+                          {"endpoint": "http://e"}, {})
+    assert "--record-output-ids=state/tails.json" in argv

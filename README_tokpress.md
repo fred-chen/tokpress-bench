@@ -75,7 +75,7 @@ tokpress **不知道**引擎是 SGLang 还是 vLLM，不做缓存分层判断，
 | `--mode` | `prefill`（`max_tokens=1`）或 `decode` |
 | `--decode-tokens` | decode 的 `max_tokens` |
 | `--prefix-ids` | 第二段的 ids 文件，可重复（别名 `--continuation`）；见「三段式前缀」 |
-| `--record-output-ids` | 把引擎生成的 ids 记进结果（`output_ids`）；completions 协议下自动带 `return_token_ids`（sglang 字段） |
+| `--record-output-ids[=FILE]` | 把引擎生成的 ids 记进结果（`output_ids`）；completions 协议下自动带 `return_token_ids`（sglang 字段）。给 `=FILE` 时还把 `{行号: ids}` 写到**这个确切路径**——下一轮直接 `--prefix-ids FILE`，不用去找带时间戳的结果文件（路径必须用 `=` 绑定） |
 | `--request-extra` | 附加请求体字段（JSON），可重复、深合并；引擎专属字段只走这里 |
 | `--capture-raw` | `none` / `first`（默认，存首尾事件+usage/sglext/meta_info）/ `all`（另写 `-events.jsonl.gz`） |
 | `--label` | 结果文件名标签 |
@@ -108,21 +108,28 @@ prompt = [ 第一段 dataset 固定前缀 ] + [ 第二段 --prefix-ids 指定的
 | 形态 | 行的对应方式 |
 |---|---|
 | tokpress 结果 JSON（`samples[].output_ids`，只认 ok 且有 ids 的行） | 按 `dataset_row` 绝对行号 |
-| JSON 对象 `{"5": [123, 456], ...}` | 键 = 绝对行号 |
+| JSON 对象 `{"5": [123, 456], ...}`（`--record-output-ids=FILE` 写出的就是它） | 键 = 绝对行号 |
 | JSON 数组 `[[123], [456, 7], ...]` | 下标 = 请求序号（窗口从 `--dataset-offset` 起） |
 | 文本文件（每行一个 id 列表，空格/逗号分隔） | 行号 = 请求序号（同上） |
+
+形态按**内容**嗅探，与文件后缀无关（`.ids` 名字里放 JSON 映射也认）。
 
 两轮对话的完整例子（纯 tokpress，不经任何上层）：
 
 ```bash
-# 第 1 轮：C 个请求，只发数据集前缀，同时把引擎的回吐记下来
+# 第 1 轮：C 个请求只发数据集前缀；回答 ids 同时写进固定文件名 t1.ids.json
 ./tokpress send --dataset datasets/x.ids --prompt-tokens 16385 --decode-tokens 128 \
-    --num-requests 4 --endpoint http://ai4090:30000 --record-output-ids --label t1
+    --num-requests 4 --endpoint http://ai4090:30000 --label t1 \
+    --record-output-ids=t1.ids.json
 # 第 2 轮：同一窗口，第二段 = 第 1 轮各行自己的回答；实际发送 16385+128=16513
 ./tokpress send --dataset datasets/x.ids --prompt-tokens 16385 --decode-tokens 128 \
-    --num-requests 4 --endpoint http://ai4090:30000 --record-output-ids --label t2 \
-    --prefix-ids runs/tokpress-t1-<stamp>.json
+    --num-requests 4 --endpoint http://ai4090:30000 --label t2 \
+    --record-output-ids=t2.ids.json --prefix-ids t1.ids.json
 ```
+
+`--record-output-ids` 不带 `=FILE` 同样成立：ids 只进结果 JSON 的样本里。指定
+FILE 时结果的 `outputs.prefix_ids` 列出该路径；引擎一个 id 都没回吐则直接报错，
+不会留下空文件；部分行失败会告警（下一轮按行号补全即可）。
 
 注意两段式的请求里 `--prompt-tokens` 仍然是**数据集那一段**的长度（记账单位不变），
 实发总长看每条样本的 `prompt_tokens_target`（= target + `prefix2_tokens`）。
