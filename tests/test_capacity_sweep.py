@@ -703,9 +703,121 @@ def test_coverage_defaults_to_coding_scenario():
     a = _cov()
     assert a.mode == "scenario"
     assert list(a.workloads) == ["coding"]
-    assert a.concurrency == [1, 4, 8, 16, 24, 32, 40, 48, 56, 64,
-                            72, 80, 88, 96, 104, 112, 120, 128]
+    assert a.concurrency is None          # auto: derived from the detect
     assert a.per_request_tokens == PER_REQ
+
+
+def _ladder(caps, pr, **over):
+    class _L:
+        pass
+    a = _L()
+    a.caps = caps
+    a.capacity = over.get("capacity")
+    a.safety = over.get("safety", 0.9)
+    a.conc_cap = over.get("conc_cap")
+    a.conc_per_band = over.get("conc_per_band")
+    a.conc_min_points = over.get("conc_min_points")
+    a.workloads = over.get("workloads") or {
+        "w": {"id": "w", "scenario": None, "prompt": pr, "decode": 0,
+              "turns": 1}}
+    return a
+
+
+def test_auto_ladder_samples_every_hit_band_edges_first():
+    """The worked example from the design: one row = 50 tokens, HBM fits 2
+    rows, +L2 fits 4, storage unbounded.  B1={1,2} B2={3,4} are sampled to
+    their edges (the pair (K, K+1) is where the knee lives), the open band
+    gets its first-spill point and two geometric steps, and the total is
+    padded to the 8-point minimum."""
+    a = _ladder({"device_tokens": 120, "host_tokens": 120,
+                 "cache_layers": ["device", "host", "storage"]}, 50)
+    got = cs.auto_concurrency(a)
+    assert got == [1, 2, 3, 4, 5, 10, 15, 20]
+    # every band edge has both sides present (2|3 and 4|5)
+    assert {2, 3} <= set(got) and {4, 5} <= set(got)
+    assert len(got) >= 8 and got == sorted(set(got))
+
+
+def test_auto_ladder_on_real_numbers_brackets_the_real_knee():
+    """a100 run 20261209: 798,848 HBM / 1,110,624 host / footprint 8321 =>
+    edges at 86 (HBM full) and 206 (L2 full, past the cap).  The ladder must
+    contain 86 AND 87 -- the manual 64/68 sweep missed the edge itself -- and
+    never exceed the cap."""
+    a = _ladder({"device_tokens": 798848, "host_tokens": 1110624,
+                 "cache_layers": ["device", "host", "storage"]}, 8321)
+    got = cs.auto_concurrency(a)
+    assert {86, 87} <= set(got)
+    assert len(got) >= 8 and max(got) <= 128
+
+
+def test_auto_ladder_without_a_second_tier_opens_after_hbm():
+    """A device-only engine has ONE edge: the open band starts at K_dev+1 and
+    takes at most 3 points (no walking to the cap just because one could)."""
+    caps = {"device_tokens": 798848, "cache_layers": ["device"]}
+    got = cs.auto_concurrency(_ladder(caps, 8321))
+    assert {86, 87} <= set(got) and 108 in got      # ~1.25x past the edge
+    assert max(got) <= 128 and len(got) >= 8
+    # same when the engine HAS an L2 but the backend reports no total:
+    # an unknown capacity is no edge, not a fake one at the cap
+    got2 = cs.auto_concurrency(_ladder(
+        {"device_tokens": 798848, "host_tokens": None,
+         "cache_layers": ["device", "host", "storage"]}, 8321))
+    assert got2 == got
+
+
+def test_auto_ladder_degenerate_and_edge_cases():
+    # one row already exceeds HBM: no device band at all, c1 is already
+    # spilling -- the first edge (here L2's) is still pair-sampled
+    got = cs.auto_concurrency(_ladder(
+        {"device_tokens": 5000, "host_tokens": 60000,
+         "cache_layers": ["device", "host", "storage"]}, 8321))
+    assert got[0] == 1 and {7, 8} <= set(got) and len(got) >= 8
+    # no capacity basis => None => caller keeps the fixed fallback
+    assert cs.auto_concurrency(_ladder({}, 8321)) is None
+    # workloads that can NEVER hit (page-aligned prefix <= chunk): a plain
+    # geometric ladder, because every band is equally uninformative
+    caps = {"device_tokens": 798848, "cache_layers": ["device", "host"],
+            "chunked_prefill_size": 8192, "page_size": 1}
+    a = _ladder(caps, 5000)
+    a.workloads = {"w": {"id": "w", "scenario": None, "prompt": 5000,
+                         "decode": 0, "turns": 1}}
+    assert cs.auto_concurrency(a) == [1, 2, 4, 8, 16, 32, 64, 128]
+    # cap is respected even when the edge sits past it
+    got = cs.auto_concurrency(_ladder(
+        {"device_tokens": 798848, "host_tokens": 1110624,
+         "cache_layers": ["device", "host"]}, 8321, conc_cap=64))
+    assert max(got) <= 64 and 64 in got
+
+
+def test_auto_ladder_is_the_union_over_workloads():
+    """Two footprints => two sets of edges => one shared global grid (the
+    user chose the union, not per-facet ladders: cells and facets stay
+    rectangular)."""
+    caps = {"device_tokens": 798848, "cache_layers": ["device"]}
+    a = _ladder(caps, 8321)
+    a.workloads = {
+        "big": {"id": "big", "scenario": None, "prompt": 8321, "decode": 0,
+                "turns": 1},
+        "small": {"id": "small", "scenario": None, "prompt": 40000,
+                  "decode": 0, "turns": 1}}     # edge at 17
+    got = cs.auto_concurrency(a)
+    assert {17, 18} <= set(got)                  # small workload's edge pair
+    assert {86, 87} <= set(got)                  # big workload's edge pair
+    assert got == sorted(set(got))
+
+
+def test_explicit_concurrency_bypasses_the_auto_ladder():
+    """A typed list wins verbatim -- no re-anchoring to edges, no padding.
+    (The run log then simply has nothing to derive, and the report shows
+    exactly the points given.)"""
+    a = _ladder({"device_tokens": 798848,
+                 "cache_layers": ["device"]}, 8321)
+    a.concurrency = [3, 999]
+    assert a.concurrency == [3, 999]             # untouched by design
+    # and the coverage layer keeps the "not given => None => auto" signal
+    c = _cov(concurrency="5,7")
+    assert c.concurrency == [5, 7]
+    assert _cov().concurrency is None
 
 
 def test_coverage_scenario_mode_sweeps_concurrency_only():
