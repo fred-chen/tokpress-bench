@@ -732,10 +732,14 @@ def test_auto_ladder_samples_every_hit_band_edges_first():
     a = _ladder({"device_tokens": 120, "host_tokens": 120,
                  "cache_layers": ["device", "host", "storage"]}, 50)
     got = cs.auto_concurrency(a)
-    assert got == [1, 2, 3, 4, 5, 10, 15, 20]
+    # the 8th point densifies the LOW end (5-10 splits before 10-20 extends):
+    # cost grows with C, so extra samples go where they are cheap
+    assert got == [1, 2, 3, 4, 5, 7, 10, 20]
     # every band edge has both sides present (2|3 and 4|5)
     assert {2, 3} <= set(got) and {4, 5} <= set(got)
     assert len(got) >= 8 and got == sorted(set(got))
+    # the cap is a ceiling, never a target: nothing reaches for 128 here
+    assert max(got) <= 32
 
 
 def test_auto_ladder_on_real_numbers_brackets_the_real_knee():
@@ -781,7 +785,9 @@ def test_auto_ladder_degenerate_and_edge_cases():
     a = _ladder(caps, 5000)
     a.workloads = {"w": {"id": "w", "scenario": None, "prompt": 5000,
                          "decode": 0, "turns": 1}}
-    assert cs.auto_concurrency(a) == [1, 2, 4, 8, 16, 32, 64, 128]
+    # no knee exists, so the ladder stays CHEAP: 8 low points (52 warm rows
+    # total in flat mode), not a 1..128 walk costing 255
+    assert cs.auto_concurrency(a) == [1, 2, 3, 4, 6, 8, 12, 16]
     # cap is respected even when the edge sits past it
     got = cs.auto_concurrency(_ladder(
         {"device_tokens": 798848, "host_tokens": 1110624,
@@ -804,6 +810,38 @@ def test_auto_ladder_is_the_union_over_workloads():
     assert {17, 18} <= set(got)                  # small workload's edge pair
     assert {86, 87} <= set(got)                  # big workload's edge pair
     assert got == sorted(set(got))
+
+
+def test_dry_run_previews_ladder_and_bands_and_sends_nothing(tmp_path,
+                                                             monkeypatch,
+                                                             capsys):
+    """--dry-run = probe (read-only) + arithmetic: print the chosen points,
+    the band edges behind them, and stop.  No step may run, no report file
+    may appear -- the whole point is checking a ladder before committing
+    hours to it."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    monkeypatch.setattr(cs, "probe_capacities",
+                        lambda ep, **kw: (dict(CAPS), "fake"))
+    monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
+
+    def boom(*a, **k):
+        raise AssertionError("--dry-run must never run a step")
+
+    monkeypatch.setattr(cs, "run_step", boom)
+    rc = cs.main(["--endpoint", "http://ai4090:30000",
+                  "--scenario", "coding", "--dry-run"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    # coding x2 rounds => footprint 57,400 (M+N + N); CAPS edges:
+    # floor(.9*656768/57400)=10, floor(.9*1970368/57400)=30 -> each band
+    # sampled to its edges, the pair (10,11)/(30,31) included
+    assert "并发采样点（9 档）：1/5/10/11/20/30/31/38/76" in out
+    assert "HBM 全命中 c1..c10 → 1/5/10" in out
+    assert "HBM+L2 覆盖 c11..c30 → 11/20/30" in out
+    assert "开放区 c31.." in out and "31/38/76" in out
+    assert "只探测与折算，不发送任何负载" in out
+    assert not list(tmp_path.glob("e2e-capacity-*"))
 
 
 def test_explicit_concurrency_bypasses_the_auto_ladder():
