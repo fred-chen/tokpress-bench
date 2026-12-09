@@ -1976,11 +1976,11 @@ def test_tiers_flag_and_its_contradictions(tmp_path, monkeypatch, capsys):
 
 def _write_run(tmp_path, name, concs, prompt, ttft0, flat=True, label="",
                endpoint="http://ai4090:30000", safety=0.9, caps=None,
-               decode=1):
+               decode=1, prof=None):
     wid = cs.workload_id(None, prompt, 1)
     cells = {}
     for c in concs:
-        prof = "live" if flat else "device"
+        prof = prof or ("live" if flat else "device")
         cell = "%s-len%sxc%sxd%s" % (prof, prompt, c, decode)
         cells[cell] = {
             "cell": cell, "scenario": None, "workload": wid, "profile": prof,
@@ -2005,6 +2005,37 @@ def _write_run(tmp_path, name, concs, prompt, ttft0, flat=True, label="",
     (tmp_path / ("e2e-capacity-%s.json" % name)).write_text(
         json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     return tmp_path / ("e2e-capacity-%s.json" % name)
+
+
+def test_compare_folds_the_nocache_zero_line_into_the_flat_table(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    a = _write_run(tmp_path, "c35", [1, 2], 16385, 100.0, label="cache")
+    z = _write_run(tmp_path, "zero", [1, 2], 16385, 1000.0, flat=False,
+                   prof="nocache", label="zero")
+    cs.compare_runs([a, z], "zero", None)
+    md = next(tmp_path.glob("e2e-capacity-cmp-*.md")).read_text(
+        encoding="utf-8")
+    assert "| cache | zero（基准） |" in md    # ONE table, four-curve style
+    assert "整列略去" not in md
+    assert "`-90%`" in md                      # 100 vs the 1000 baseline
+
+
+def test_compare_keeps_tiered_profiles_apart(tmp_path, monkeypatch):
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    z = _write_run(tmp_path, "zero", [1, 2], 16385, 1000.0, flat=False,
+                   prof="nocache", label="zero")
+    d = _write_run(tmp_path, "dev", [1, 2], 16385, 200.0, flat=False,
+                   label="dev")
+    cs.compare_runs([z, d], "zero", None)
+    md = next(tmp_path.glob("e2e-capacity-cmp-*.md")).read_text(
+        encoding="utf-8")
+    # deployment lines never merge into each other's table: each series sits
+    # in its own workload section, never side by side in one 并发 header
+    assert "| 并发 | zero（基准） | dev |" not in md
+    assert "| 并发 | zero（基准） |" in md and "| 并发 | dev |" in md
 
 
 def test_compare_merges_runs_with_deltas(tmp_path, monkeypatch):

@@ -2619,6 +2619,18 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
                                  else "")),
                 "runs": {}})
             f["runs"].setdefault(r["name"], {})[int(cell["conc"])] = cell
+    # the `nocache` line is the zero reference the ladder is measured
+    # against: when a compare also has a FLAT facet of the same workload it
+    # belongs in that table (four curves: g35 / g2 / g1 / recalc, Δ vs the
+    # baseline), not stranded in a facet only it populates.  Tiered-vs-
+    # tiered compares keep their profiles separate -- folding is only into
+    # prof=None, never between two deployment lines.
+    for key in [k for k in facets if k[1] == "nocache"]:
+        twin = (key[0], None)
+        if twin in facets:
+            for rname, cells in facets[key]["runs"].items():
+                facets[twin]["runs"].setdefault(rname, {}).update(cells)
+            del facets[key]
     # same workload id with different lengths across runs = different grid
     for f in facets.values():
         lens = {(int((c.get("measure") or {}).get("prompt_tokens") or 0))
