@@ -713,7 +713,7 @@ def _kvpress_argv(args, extra: Sequence[str]) -> List[str]:
     if args.endpoint:
         argv += ["--endpoint", args.endpoint]
     if getattr(args, "request_timeout", None):
-        # kvpress's own default is 600 s; a lower value turns a starved request
+        # kvpress's own default is 3600 s; a lower value turns a starved request
         # into a fast, visible failure instead of a 10-minute stall
         argv += ["--timeout", "%g" % float(args.request_timeout)]
     for key in ("model", "dataset", "api_key"):
@@ -1318,8 +1318,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         A(lines, "")
 
 
-    to_s = float(getattr(args, "request_timeout", None) or CLIENT_TIMEOUT_S)
     cut = [c for c in cells if _timeout_cut(c)]
+    to_s = _timeout_used(args, cut)
     if cut:
         lost = sum(int((c["measure"].get("requests") or 0))
                    - int(c["measure"].get("ok") or 0) for c in cut)
@@ -1398,11 +1398,13 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
       "记录轮的前缀长度；预热轮是**独立调用**，只出现在 §9 的「预热 N 行」证据"
       "与 payload 的 `warm_runs` 里，不进任何 TTFT/TPOT/吞吐/完成时间。"
       "`--repeats` 的重复波是测量波的重复（同一状态再跑一遍取均值），也不含预热。")
-    if getattr(args, "request_timeout", None):
-        A(lines, "- **单请求超时 %gs**（`--request-timeout`）：超过就判失败，"
-          "整波 wall 停在超时值并标 †。所以带 † 的格只说明「这一档有请求比 %gs "
-          "还慢」，不代表整波正常完成。" % (args.request_timeout,
-                                            args.request_timeout))
+    if cut or getattr(args, "request_timeout", None):
+        src = ("`--request-timeout`" if getattr(args, "request_timeout", None)
+               else ("从被截断格的 wall 反推：旧载荷没记超时值"
+                     if cut else "kvpress 的 `--timeout` 默认值"))
+        A(lines, "- **单请求超时 %gs**（%s）：超过就判失败，整波 wall 停在超时"
+          "值并标 †。所以带 † 的格只说明「这一档有请求比 %gs 还慢」，不代表整波"
+          "正常完成。" % (to_s, src, to_s))
     if "nocache" in args.profiles:
         A(lines, "- **`无 KV 缓存（全重算基准）` 线**：每个会话先 flush device+host、"
           "清空 L3，然后**不预热**直接跑记录轮（K=0），于是这一波每个 prompt token "
@@ -1939,10 +1941,26 @@ def _hits_series(cells, args, wid: str,
     return sers
 
 
-# tokpress's per-request timeout (`--timeout`, default 600 s).  A cell that had
-# a request hit it keeps running until the client gives up, so its `wall_s` is
-# ~600 s and every wall-normalised rate for that cell is truncated, not measured.
-CLIENT_TIMEOUT_S = 600.0
+# tokpress's per-request timeout (`--timeout`, default 3600 s since 2026-12-09:
+# 600 s was too short for the slowest cells, so a merely-slow request was being
+# cut and reported as a timeout).  A cell that had a request hit it keeps
+# running until the client gives up, so its `wall_s` is ~3600 s and every
+# wall-normalised rate for that cell is truncated, not measured.
+CLIENT_TIMEOUT_S = 3600.0
+
+
+def _timeout_used(args, cut: Sequence[Dict[str, Any]]) -> float:
+    """The per-request timeout this run was measured with.
+
+    `--request-timeout` when given; otherwise the plateau the cut cells sit on
+    (payloads written before that field existed still carry the wall they were
+    truncated at); otherwise kvpress's default.
+    """
+    if getattr(args, "request_timeout", None):
+        return float(args.request_timeout)
+    walls = [c["measure"].get("wall_s") for c in cut]
+    walls = [w for w in walls if w]
+    return float(round(min(walls))) if walls else CLIENT_TIMEOUT_S
 
 
 def _timeout_cut(cell: Dict[str, Any]) -> bool:
@@ -1990,8 +2008,8 @@ METRIC_NOTES = {
     "wall_span_ms": "完成所有请求的时间 = `wall_s`（这一轮从派发到最后一个请求"
                "结束，含排队与互相争用）。它随「最后一个排队的请求」增长；"
                "和每请求时延一起看，才知道是单个请求变慢，还是整体被排队拖住。"
-               "带 † 的格是被客户端超时截断的，曲线在这里封顶而不是"
-               "真的只用了 600s。",
+               "带 † 的格是被客户端超时截断的，曲线在这里封顶，"
+               "而不是真的只用了这么久。",
 }
 
 CHART_SPECS = (
@@ -2443,7 +2461,7 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         "cost": dict(getattr(args, "cost", None) or {}),
         "flat": bool(getattr(args, "flat", False)),
         # the run's own per-request timeout (kvpress's --timeout).  None means
-        # kvpress's default 600 s; the report and the page name whichever was
+        # kvpress's default 3600 s; the report and the page name whichever was
         # used when they mark a † cell.
         "request_timeout": (float(args.request_timeout)
                             if getattr(args, "request_timeout", None)
@@ -3158,8 +3176,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--request-timeout", type=float, default=None,
                     metavar="SECONDS",
                     help="per-request timeout passed to kvpress (default: "
-                         "kvpress's own 600 s).  A hung request otherwise costs "
-                         "10 minutes per cell; lower it to fail fast -- a cell "
+                         "kvpress's own 3600 s).  A hung request otherwise "
+                         "costs an hour per cell; lower it to fail fast -- a cell "
                          "cut this way is reported as a timeout, not as a "
                          "completed wave")
     ap.add_argument("--concurrency", default=None, metavar="LIST",

@@ -547,7 +547,7 @@ DEFAULTS: Dict[str, Any] = {
     "endpoint": DEFAULT_ENDPOINT,
     "model": "",
     "api_key": "",
-    "timeout": 600.0,
+    "timeout": 3600.0,
     "insecure": False,
     "dataset": "",
     "dataset_offset": 0,
@@ -736,7 +736,9 @@ def build_parser(defaults: Dict[str, Any],
     p.add_argument("--api-key", default=defaults["api_key"],
                    help="bearer token; otherwise TOKPRESS_API_KEY/OPENAI_API_KEY")
     p.add_argument("--timeout", type=float, default=defaults["timeout"],
-                   help="request timeout in seconds")
+                   help="per-request timeout in seconds (default 3600; a "
+                        "request that has produced nothing for this long is "
+                        "treated as hung, not slow)")
     p.add_argument("--insecure", action=argparse.BooleanOptionalAction,
                    default=defaults["insecure"],
                    help="disable TLS certificate verification")

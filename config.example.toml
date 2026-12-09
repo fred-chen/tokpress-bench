@@ -5,7 +5,7 @@
 endpoint = "http://127.0.0.1:30000"
 model = ""                 # empty = auto-detect from /v1/models
 api_key = ""               # or TOKPRESS_API_KEY / OPENAI_API_KEY
-timeout = 600.0
+timeout = 3600.0
 insecure = false
 
 prompt_tokens = 8192       # exactly this many token ids per request

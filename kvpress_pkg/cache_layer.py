@@ -62,8 +62,13 @@ def _send(experiment: Dict[str, Any], label: str, rows_offset: int,
             "--num-requests", str(num_requests),
             "--dataset-offset", str(rows_offset),
             "--capture-raw", "first", "--label", label,
-            "--timeout", str(float(target_cfg.get("timeout") or 600.0)),
             "--no-verify-dataset"]
+    # only override tokpress's timeout when the experiment asks for one: a
+    # hard-coded 600 s here silently cut the slowest cells (2026-12-09: a
+    # request that had produced nothing for 600 s was declared hung while a
+    # slower-but-healthy neighbour was still decoding).
+    if target_cfg.get("timeout") is not None:
+        argv += ["--timeout", str(float(target_cfg["timeout"]))]
     if str(run_cfg.get("request_api") or "") == "generate":
         argv += ["--api", "generate"]
     if str(target_cfg.get("model") or "") and not (

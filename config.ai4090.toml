@@ -3,7 +3,7 @@
 [request]
 endpoint = "http://ai4090:30000"
 model = "Qwen3.8-27B-INT4-SGL"
-timeout = 600.0
+timeout = 3600.0
 
 prompt_tokens = 131072
 num_requests = 1

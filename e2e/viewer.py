@@ -424,7 +424,7 @@ function lineChart(opts) {
     }
     ser.points.forEach((p, i) => {
       if (!p || p.y == null || !isFinite(p.y)) return;
-      // a client-timeout-truncated point is hollow: its level is the 600 s
+      // a client-timeout-truncated point is hollow: its level is the timeout
       // cutoff, not a measurement, and a filled dot made the plateau read as
       // a real (and wildly oscillating) value
       out += '<circle cx="' + xOf(i).toFixed(1) + '" cy="' + yOf(p.y).toFixed(1) +
@@ -432,7 +432,7 @@ function lineChart(opts) {
         ser.color + '" stroke-width="' + (p.cut ? 2 : 0) + '"><title>' +
         esc(ser.name + " · c" + xs[i] + " · " +
             (opts.yFmt ? opts.yFmt(p.y) : fmtTok(p.y)) +
-            (p.cut ? "（客户端超时截断：≥" + timeoutS(ser.doc || {}) +
+            (p.cut ? "（客户端超时截断：≥" + (p.cutS || timeoutS(ser.doc || {})) +
                      "s，不是真实完成时间）" : "")) +
         "</title></circle>";
     });
@@ -734,10 +734,18 @@ const CAP_METRICS = [
     fmt: fmtSpan, log: true, height: 300 },
 ];
 
-const CLIENT_TIMEOUT_S = 600;   // kvpress's default; payload may override
+const CLIENT_TIMEOUT_S = 3600;  // kvpress's default; payload may override
 function timeoutS(doc) {
   const t = Number((doc || {}).request_timeout);
   return t > 0 ? t : CLIENT_TIMEOUT_S;
+}
+function cutTimeoutS(cells, doc) {
+  /* old payloads predate request_timeout: the wall they were truncated at IS
+     the timeout they ran with, so read it off the cut cells */
+  const walls = (cells || []).filter(capTimeout)
+    .map((c) => Number((c.measure || {}).wall_s)).filter((v) => v > 0);
+  return walls.length ? Math.round(Math.min.apply(null, walls))
+    : timeoutS(doc || {});
 }
 function capTimeout(cell) {
   /* the request hit tokpress's --timeout: the wave ran until the client gave
@@ -758,7 +766,9 @@ function capSeries(runs, xs, profs, wid, key) {
   runs.forEach((r, ri) => profs.forEach((pf) => {
     const pts = xs.map((c) => {
       const cell = capAt(r, wid, pf, c);
-      return { y: capValue(cell, key), cut: capTimeout(cell) };
+      return { y: capValue(cell, key), cut: capTimeout(cell),
+               cutS: capTimeout(cell)
+                 ? Math.round(Number((cell.measure || {}).wall_s)) : null };
     });
     if (!pts.some((p) => p && p.y != null)) return;
     out.push({ name: labelOf(r) + " · " + profMeta(pf).label,
@@ -854,13 +864,14 @@ function capRender(runs) {
       out.push("<li><b>" + esc(labelOf(r)) + "</b>：每格是 " + d.turns +
         " 轮对话，只记录第 " + d.turns + " 轮，能命中的是上一轮前缀。</li>");
     }
-    const cut = capCells(r).filter(capTimeout)
-      .map((c) => Number(c.conc)).sort((a, b) => a - b);
+    const cutCells = capCells(r).filter(capTimeout);
+    const cut = cutCells.map((c) => Number(c.conc)).sort((a, b) => a - b);
     if (cut.length) {
+      const cutS = cutTimeoutS(cutCells, r.doc);
       out.push('<li class="warn"><b>' + esc(labelOf(r)) + "</b>：c" +
-        cut.join("、c") + " 有请求撞上 tokpress 的 " + timeoutS(r.doc) +
+        cut.join("、c") + " 有请求撞上 tokpress 的 " + cutS +
         "s ReadTimeout（`ok < requests`）：整波 wall 停在 ≈" +
-        timeoutS(r.doc) + "s，所以这些格的各 tokens/s 与整波完成时间都被" +
+        cutS + "s，所以这些格的各 tokens/s 与整波完成时间都被" +
         "空等窗口除过一次，是**下限**而不是真实吞吐/完成时间（表里标 †）。" +
         "命中还满的格说明瓶颈在单请求或客户端，不是缓存容量。</li>");
     }

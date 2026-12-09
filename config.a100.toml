@@ -3,7 +3,7 @@
 [request]
 endpoint = "http://192.0.2.10:8002"
 model = "Qwen3-14B"
-timeout = 600.0
+timeout = 3600.0
 
 prompt_tokens = 8192
 num_requests = 1

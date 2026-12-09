@@ -199,7 +199,7 @@ def test_only_the_measured_round_reaches_the_report():
 
 def test_request_timeout_is_passed_through_and_named_in_the_report():
     """A hung request costs the whole run 10 minutes per cell (kvpress's own
-    default 600 s).  `--request-timeout 180` fails it fast, and the report then
+    default 3600 s).  `--request-timeout 180` fails it fast, and the report then
     names 180 s everywhere it marks the truncation -- not a hard-coded 600."""
     args = _render_args()
     args.request_timeout = 180.0
@@ -216,6 +216,25 @@ def test_request_timeout_is_passed_through_and_named_in_the_report():
     md = cs.render_markdown(args, "S", cells, cs.write_charts(args, "S", cells))
     assert "单请求超时 180s" in md
     assert "≈180s" in md
+
+
+def test_the_default_request_timeout_is_an_hour():
+    """600 s was too short: a merely slow request was cut and then reported as
+    a hung one.  The default is 3600 s in kvpress and in the report/page, and a
+    payload that predates the field still reports the timeout it really used."""
+    assert '"timeout": 3600.0' in (ROOT / "tokpress").read_text(encoding="utf-8")
+    # the cache-layer helper used to hard-code 600 s in its tokspress call
+    assert "or 600.0" not in (
+        ROOT / "kvpress_pkg" / "cache_layer.py").read_text(encoding="utf-8")
+    assert cs.CLIENT_TIMEOUT_S == 3600.0
+    cut = {"measure": {"wall_s": 600.1, "requests": 4, "ok": 3,
+                       "warnings": ["request 0 failed: timeout: "
+                                    "ReadTimeout('')"]}}
+    assert cs._timeout_used(_render_args(), [cut]) == 600.0
+    args = _render_args()
+    args.request_timeout = 120.0
+    assert cs._timeout_used(args, [cut]) == 120.0
+    assert cs._timeout_used(_render_args(), []) == 3600.0
 
 
 def test_plan_chains_splits_at_the_capacity_crossing():
