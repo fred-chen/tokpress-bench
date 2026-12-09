@@ -86,7 +86,7 @@ TPOT/总时延；不触引擎，JSON 为事实源不改写）。
 | 页面 | 由谁刷新 | 用法 |
 | --- | --- | --- |
 | `runs/index.html`（`/`） | 两个脚本都会刷新 | **文件索引**：一行一个数据文件，默认最新在前；有排序按钮（最新/最早/文件名/按系列）、系列筛选和文本搜索。**点一行就进入该文件对应系列的页面**（`?run=` 预选），不需要先选"容量"还是"收益" |
-| `runs/capacity-index.html`（别名 `capacity-viewer.html`） | `capacity_sweep.py`（每次跑完 / `--render-only`） | 容量阶梯数据浏览器：勾选 `runs/e2e-capacity-*.json`（可多选对比） |
+| `runs/capacity-index.html`（别名 `capacity-viewer.html`） | `capacity_sweep.py`（每次跑完 / `--render-only`） | 缓存扩容性能数据浏览器：勾选 `runs/e2e-capacity-*.json`（可多选对比） |
 | `runs/cache-benefit.html`（别名 `benefit-viewer.html`） | `cache_benefit.py`（每次跑完） | 缓存收益阶梯数据浏览器：勾选 `runs/e2e-cache-benefit-*.json`（可多选对比） |
 
 - 页面本体由 `e2e/viewer.py` 生成，**不含数据**；清单是
@@ -338,7 +338,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
   三档部署全跑 ⇒ 54 格。阶梯在 16–128 之间每 8 一档，是为了不把拐点扫丢
   （粗的 16/32/64/128 会直接跨过去）。数据集行数必须 ≥ 最大并发（`rows128`
   正好够 128；要更大得先 `tokspress dataset make`）。
-- **运行时长**：容量阶梯的代价主要在预热（每格 K 个全新前缀的冷 prefill）。
+- **运行时长**：缓存扩容性能的代价主要在预热（每格 K 个全新前缀的冷 prefill）。
   18 档 + 三档部署的缺省满跑约 **8 小时量级**（`--dry-plan` 实测 ≈8:07；旧的
   7 档 ≈40 分钟），主要花在多出来的冷重置与波次上。先
   `--concurrency 1,8,16,32,64,128`（6 档）或 `--warm-cap` 收敛，再做全量。
@@ -353,11 +353,17 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
   | 首页 `/` | `index.html` | 数据文件索引：一行一个运行（默认最新在前，带排序/筛选），**点一行进对应系列页** |
   | 系列页 | `cache-benefit.html` · `capacity-index.html` | 该系列的数据浏览器：勾选一个或多个数据文件，同图对比 |
   | 单份报告 | `e2e-<series>-<stamp>.html` | 单次运行的静态存档（图表 + 证据链） |
-  三层之间顶部共享同一组按钮（报告首页 · 缓存收益阶梯 · 容量阶梯，当前
+  三层之间顶部共享同一组按钮（报告首页 · 缓存收益阶梯 · 缓存扩容性能，当前
   项高亮）。新增第三个 e2e 脚本只需在 `e2e/report_series.py` 的 `SERIES`
   加一条，切换按钮与首页的系列筛选自动出现（数据文件属于哪一类由 payload
   的 `schema` 判定，见 `e2e/viewer.py`）。共享件都在 `report_series.py`，
   两个脚本互不 import。
+- **引擎与缓存（detect）**：两份报表的正文开头都有一张表，写清这次测的是哪台
+  引擎、各层缓存到底多大：引擎/版本、端点、模型与上下文、KV dtype、tp/pp、
+  HBM 容量、L2 host 池（含 hicache ratio/io/写回策略）、L3 后端（后端不报总容量
+  时如实写出来）、page/chunked_prefill、可控制项与探测时间。数字来自一次只读的
+  `kvpress detect`（老数据文件会从本运行的 analysis 回补并写回 payload），
+  所以浏览器页面里也能看到同一张表；`--compare` 报表把它转置成一个运行一列。
 - **报告结构**：§0 速览（每档能全服务到多少并发 + 容量推算 + 一句结论）、
   然后按固定顺序给出六条趋势图（每条一场景一分面，分面内每档一条线，并附
   该指标的逐档数值表）：§1 总 tokens/s（prefill+decode，wall 口径）、

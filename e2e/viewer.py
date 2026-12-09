@@ -41,7 +41,7 @@ SERIES: List[Dict[str, Any]] = [
      "alias": "capacity-viewer.html",
      "prefixes": ("e2e-capacity-",),
      "schemas": ("kvpress.e2e.capacity-sweep/",),
-     "title": "e2e 容量阶梯 · 数据浏览器"},
+     "title": "e2e 缓存扩容性能 · 数据浏览器"},
     {"id": "benefit", "page": "cache-benefit.html",
      "alias": "benefit-viewer.html",
      "prefixes": ("e2e-cache-benefit-", "e2e-ttft-benefit-"),
@@ -549,7 +549,7 @@ function renderHomeList() {
         '</td><td class="num">' + (run.cells || 0) + "</td></tr>";
     });
     h += "</tbody></table>" +
-      '<p class="hint">点一行即进入该文件对应的页面（容量阶梯 → 容量页，' +
+      '<p class="hint">点一行即进入该文件对应的页面（缓存扩容性能 → 容量页，' +
       "缓存收益 → 收益页）；到那边可以再勾选多个文件做对比。排序/筛选只" +
       "影响本列表。</p>";
     $("picker").innerHTML = h;
@@ -671,6 +671,83 @@ function clearAll() {
 }
 
 /* ---- shared bits --------------------------------------------------------- */
+function engineDet(doc) {
+  if (!doc) return null;
+  if (doc.detection) return doc.detection;
+  const caps = doc.capacities || {};
+  return caps.detection || null;
+}
+function tokN(v) {
+  return (v == null || !isFinite(Number(v)))
+    ? null : Number(v).toLocaleString("en-US");
+}
+function engineRows(doc) {
+  /* engine + every cache layer, straight from the payload's detect document;
+     older payloads only carry the per-tier token counts, so fall back to those */
+  const det = engineDet(doc) || {};
+  const caps = (doc && doc.capacities) || {};
+  const si = det.server_info || {};
+  const cap = det.capabilities || {};
+  const rows = [];
+  const eng = det.engine || caps.engine;
+  if (eng) rows.push(["引擎 / 版本", [eng, det.version || caps.version]
+    .filter(Boolean).join(" ")]);
+  const ep = det.endpoint || (doc && doc.endpoint);
+  if (ep) rows.push(["端点", ep]);
+  const models = det.models || [];
+  const model = models[0] || si.model_path;
+  if (model) rows.push(["模型", model + (si.context_length
+    ? "（上下文 " + tokN(si.context_length) + " tok）" : "")]);
+  const cfg = [];
+  if (si.kv_cache_dtype) cfg.push("KV " + si.kv_cache_dtype);
+  if (si.tp_size) cfg.push("tp" + si.tp_size + "/pp" + (si.pp_size || 1));
+  if (cfg.length) rows.push(["推理配置", cfg.join(" · ")]);
+  const tiers = [["HBM（device）", "device"], ["L2（host）", "host"],
+                 ["L3（storage）", "storage"]];
+  tiers.forEach(([label, key]) => {
+    const v = tokN(caps[key + "_tokens"]);
+    const layers = (cap.layers || caps.cache_layers || []);
+    if (v) rows.push([label, v + " tok"]);
+    else if (key === "storage" && si.hicache_storage_backend) {
+      rows.push([label, si.hicache_storage_backend + "（后端不报总容量）"]);
+    } else if (layers.indexOf(key) >= 0) {
+      rows.push([label, "有这一层，但引擎没报总容量"]);
+    } else {
+      rows.push([label, "无（这台引擎没开这一层）"]);
+    }
+  });
+  if (si.enable_hierarchical_cache != null) {
+    const bits = [si.enable_hierarchical_cache ? "分层缓存开" : "分层缓存关"];
+    if (si.hicache_ratio) bits.push("ratio " + si.hicache_ratio);
+    if (si.hicache_io_backend) bits.push("io " + si.hicache_io_backend);
+    if (si.hicache_write_policy) bits.push("写回 " + si.hicache_write_policy);
+    rows.push(["分层缓存", bits.join(" · ")]);
+  }
+  const pg = [];
+  if (si.page_size) pg.push("page " + tokN(si.page_size));
+  if (si.chunked_prefill_size) {
+    pg.push("chunked_prefill " + tokN(si.chunked_prefill_size));
+  }
+  if (pg.length) rows.push(["页 / 预填充块", pg.join(" · ")]);
+  if (det.probed_at) rows.push(["探测时间", det.probed_at]);
+  return rows;
+}
+function engineCard(run, many) {
+  const rows = engineRows(run.doc);
+  const head = many ? "<h4>引擎与缓存 · " + esc(labelOf(run)) + "</h4>"
+    : "<h4>引擎与缓存（detect 结果）</h4>";
+  if (!rows.length) {
+    return head + '<p class="hint">这份数据文件没带引擎探测结果（旧文件）；' +
+      "重跑一次或 --render-only 之后即可显示引擎型号与每层缓存容量。</p>";
+  }
+  return head + '<table class="eng"><tbody>' + rows.map(([k, v]) =>
+    "<tr><th>" + esc(k) + "</th><td>" + esc(v) + "</td></tr>").join("") +
+    "</tbody></table>";
+}
+function engineBlock(runs) {
+  const many = runs.length > 1;
+  return runs.map((r) => engineCard(r, many)).join("");
+}
 function summaryTable(runs) {
   let h = "<table><thead><tr><th>系列</th><th>数据文件</th><th>时间戳</th>" +
     "<th>端点</th><th>形态</th><th>负载/场景</th><th>并发档</th><th>格数</th>" +
@@ -795,7 +872,7 @@ function capTable(runs, xs, wid, key, fmt, markLeak) {
 }
 
 function capRender(runs) {
-  const out = [];
+  const out = [engineBlock(runs)];
   const wids = [];
   runs.forEach((r) => capCells(r).forEach((c) => {
     const w = capWlLabel(r, c);
@@ -933,7 +1010,7 @@ function benLabel(run, k) {
     ("自定义 " + k.prompt + "×" + k.decode + " tok");
 }
 function benRender(runs) {
-  const out = [];
+  const out = [engineBlock(runs)];
   const facets = [];
   runs.forEach((r) => Object.keys(r.doc.cells || {}).forEach((key) => {
     const k = benKey(r, key);
@@ -1073,7 +1150,7 @@ function render() {
       '<span class="chip"><b>' + esc(labelOf(r)) + "</b> · " +
       esc(r.file) + "</span>").join("") + "</div>" + summaryTable(STATE.runs);
   if (cap.length) {
-    h += "<h2>2. 容量阶梯（吞吐 / 时延 / 完成时间随并发）</h2>" + capRender(cap).join("");
+    h += "<h2>2. 缓存扩容性能（吞吐 / 时延 / 完成时间随并发）</h2>" + capRender(cap).join("");
   }
   if (ben.length) {
     h += "<h2>" + (cap.length ? 3 : 2) +
@@ -1150,7 +1227,7 @@ def render_page(*, series: Optional[str], css: str, switcher: str = "",
     if series is None:                      # home: a one-click file index
         body = (
             "<p class=hint>下面是 <code>runs/</code> 里的数据文件，每次运行"
-            "一个。<b>点一行就进入该文件对应的页面</b>（容量阶梯 → 容量页，"
+            "一个。<b>点一行就进入该文件对应的页面</b>（缓存扩容性能 → 容量页，"
             "缓存收益 → 收益页）；到了那边还能再勾选多个文件做对比。"
             "本页不含数据，列表与统计都在浏览器里从 "
             "<code>" + CATALOGUE_NAME + "</code> 现取。</p>"
@@ -1163,7 +1240,7 @@ def render_page(*, series: Optional[str], css: str, switcher: str = "",
             "<button class=sbtn data-sort=series>按系列</button>"
             "<span class=sep>筛选</span>"
             "<button class=fbtn data-series=\"\">全部</button>"
-            "<button class=fbtn data-series=capacity>容量阶梯</button>"
+            "<button class=fbtn data-series=capacity>缓存扩容性能</button>"
             "<button class=fbtn data-series=benefit>缓存收益阶梯</button>"
             "<input id=q placeholder=\"搜文件名 / 系列名\">"
             "<span id=status></span></div>"

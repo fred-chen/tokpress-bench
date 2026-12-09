@@ -343,6 +343,9 @@ def probe_capacities(endpoint: str, *, offline: bool = False,
         if server_info.get("hicache_storage_backend") or (storage or 0) > 0:
             layers.append("storage")
     caps = {"cache_layers": layers,
+            # the report renders this verbatim: engine/version, per-layer
+            # capacity, page/chunk, hicache settings
+            "detection": doc,
             "device_tokens": device, "host_tokens": host,
             "storage_tokens": storage,
             "chunked_prefill_size": _num(server_info.get(
@@ -1109,7 +1112,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         for w in args.workloads.values())
     flat_mode = bool(getattr(args, "flat", False))
     A(lines, "# %s" % ("直跑曲线：场景 × 并发（未分层）" if flat_mode else
-                       "容量阶梯：缓存层级组合 × 并发 —— 每请求指标怎么塌"))
+                       "缓存扩容性能：每加一层缓存，能多撑多少并发、"
+                       "性能掉多少（场景 × 并发）"))
     A(lines, "")
     A(lines, "- 目标：同一份工作集（每请求一个**不同**前缀）在并发 "
       "%s 下，%s（共 %d 种部署）各能撑住多少并发；越界之后每请求平均 "
@@ -1123,6 +1127,9 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
       % (args.endpoint, args.caps.get("engine") or "-",
          args.caps.get("version") or "", args.config or "-"))
     A(lines, "- 容量来源：%s" % args.capacity_source)
+    A(lines, "")
+    lines.extend(rs.engine_block(args.caps.get("detection"), args.caps,
+                                 "%s（本次运行）" % (args.capacity_source or "")))
     A(lines, "")
 
     # ---- 0. verdict + capacity derivation --------------------------------
@@ -2201,7 +2208,7 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
                                    if r is base else r["name"],
                                    palette[i % len(palette)])
     stamp = time.strftime("cmp-%Y%m%d-%H%M%S", time.localtime())
-    title = out_label or "容量阶梯 · 多次运行对比"
+    title = out_label or "缓存扩容性能 · 多次运行对比"
     lines: List[str] = []
     A = _append
     A(lines, "# %s" % title)
@@ -2234,6 +2241,12 @@ def compare_runs(paths: List[Path], baseline: Optional[str] = None,
     if warnings:
         A(lines, "> ⚠ **可比性提示**：" + "；".join(warnings))
         A(lines, "")
+    # the same engine card as a single run, transposed: one column per run, so
+    # "compared on the same HBM" vs "compared across engines" is visible
+    lines.extend(rs.engine_compare_block(
+        [(r["name"], rs.find_detection(r["doc"]),
+          r["doc"].get("capacities") or {}) for r in runs],
+        {r["name"]: "saved run" for r in runs}))
 
     charts = _compare_charts(stamp, facets, runs, base["name"])
     n = 1
@@ -2452,7 +2465,8 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
                                 "missing": list(PROFILES[name].get("missing")
                                                 or [])}
                          for name in PROFILES},
-        "capacities": args.caps,
+        "capacities": {k: v for k, v in args.caps.items() if k != "detection"},
+        "detection": args.caps.get("detection"),
         "capacity_source": args.capacity_source,
         "per_request_tokens": args.per_request_tokens,
         "safety": args.safety,
@@ -2512,7 +2526,12 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     a = _Args()
     a.config = doc.get("config")
     a.endpoint = doc.get("endpoint") or "-"
-    a.caps = doc.get("capacities") or {}
+    a.caps = dict(doc.get("capacities") or {})
+    # payloads written before the detect doc was stored get it back from the
+    # analysis files their cells point at (read-only, no engine traffic)
+    det = doc.get("detection") or rs.find_detection(doc)
+    if det:
+        a.caps["detection"] = det
     a.capacity_source = doc.get("capacity_source") or "saved run"
     a.concurrency = doc.get("concurrency") or DEFAULT_CONCURRENCY
     a.profiles = [CELL_PROFILE_MAP.get(p, p)
@@ -2801,7 +2820,15 @@ def render_only(json_path: Path) -> int:
             w["label"] = want
             stale += 1
     recounted = backfill_evidence(doc)
-    if stale or recounted:
+    # the engine/detect card: payloads written before it was stored get it from
+    # the analysis files their cells point at, and it is persisted so the
+    # browser pages (which cannot read analyses) show the same card
+    found = doc.get("detection") or rs.find_detection(doc)
+    recorded = bool(found) and not doc.get("detection")
+    if recorded:
+        doc["detection"] = found
+        log("[capacity] 从本运行的 analysis 回补引擎探测结果（引擎/每层容量）")
+    if stale or recounted or recorded:
         # the payload stores what its own build believed; --compare and --resume
         # read it back, so a report that disagrees with its own JSON is a trap
         json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2)

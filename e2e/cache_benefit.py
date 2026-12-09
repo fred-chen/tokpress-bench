@@ -321,22 +321,39 @@ def structural_tiers(length: int, layers, chunked: Optional[int],
     return [l for l in ("host", "storage") if l in layers]
 
 
+_DETECT_CACHE: Dict[str, Any] = {}
+
+
+def detect_engine(endpoint: str) -> Optional[Dict[str, Any]]:
+    """One read-only `kvpress detect`; the whole document is kept, because the
+    report must show the engine and every cache layer's capacity (a benefit
+    number without them is unattributable).  None when the probe fails.
+    Cached per endpoint so the threshold lookup and the report share one call."""
+    if endpoint in _DETECT_CACHE:
+        return _DETECT_CACHE[endpoint]
+    try:
+        proc = subprocess.run(
+            [str(KVPRESS), "detect", "--endpoint", endpoint, "--json"],
+            capture_output=True, text=True, timeout=90)
+        if proc.returncode != 0:
+            return None
+        doc = json.loads(proc.stdout) or None
+    except Exception:                                # noqa: BLE001
+        doc = None
+    _DETECT_CACHE[endpoint] = doc
+    return doc
+
+
+def _as_int(v: Any) -> Optional[int]:
+    return int(v) if isinstance(v, (int, float)) else None
+
+
 def engine_tier_threshold(endpoint: str) -> Tuple[Optional[int],
                                                   Optional[int]]:
     """(chunked_prefill_size, page_size) from one fresh engine detect;
     (None, None) when the engine does not expose them or detect fails."""
-    try:
-        proc = subprocess.run(
-            [str(KVPRESS), "detect", "--endpoint", endpoint, "--json"],
-            capture_output=True, text=True, timeout=60)
-        if proc.returncode != 0:
-            return None, None
-        info = json.loads(proc.stdout).get("server_info") or {}
-        cp, pg = info.get("chunked_prefill_size"), info.get("page_size")
-        return (int(cp) if isinstance(cp, (int, float)) else None,
-                int(pg) if isinstance(pg, (int, float)) else None)
-    except Exception:                                # noqa: BLE001
-        return None, None
+    info = (detect_engine(endpoint) or {}).get("server_info") or {}
+    return _as_int(info.get("chunked_prefill_size")), _as_int(info.get("page_size"))
 
 
 def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
@@ -1488,6 +1505,8 @@ def render_markdown(stamp: str, args, cells: Dict[str, Dict[str, Any]],
       "收益** §3），类内按%s分子节；每类以 tok/s 图与表打头（decode 子节另"
       "见 TPOT，总收益节另见每秒可服务请求数 req/s）；口径见 §4。" % unit)
     A("")
+    L.extend(report_series.engine_block(getattr(args, "detection", None), None,
+                                        "live detect（本次运行）"))
 
     # ---- 1. TTFT 收益 ------------------------------------------------------
     A("## 1. 一、TTFT 收益分析")
@@ -2197,6 +2216,8 @@ def render_only(json_path: Path) -> int:
     tt = d.get("tier_threshold") or {}
     args.tier_threshold = tt.get("chunked_prefill_size")
     args.tier_page = tt.get("page_size")
+    args.detection = (d.get("detection")
+                      or report_series.find_detection(d))
     args.prompt_list = d.get("prompt_tokens") or []
     args.decode_list = d.get("decode_tokens") or []
     args.concurrency_list = d.get("concurrency") or [1]
@@ -2373,9 +2394,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.tier_threshold is not None or args.dry_plan:
         # CLI override wins; dry-plan stays offline (no engine detect)
         args.tier_threshold, args.tier_page = args.tier_threshold, None
+        args.detection = None
     else:
         args.tier_threshold, args.tier_page = engine_tier_threshold(
             args.endpoint)
+        # the same detect the threshold came from, kept for the report
+        args.detection = _DETECT_CACHE.get(args.endpoint)
     # explicit passthrough --decode-tokens would collide with the swept
     # value (last flag wins in kvpress): refuse instead of silent surprise.
     for i, flag in enumerate(args.passthrough):
@@ -2542,6 +2566,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "schema": "kvpress.e2e.cache-benefit/4", "stamp": stamp,
         "config": str(args.config), "endpoint": args.endpoint,
         "mode": args.mode,
+        "detection": getattr(args, "detection", None),
         "scenarios": {k: {"label": SCENARIO_TABLE[k][0],
                           "prompt_tokens": SCENARIO_TABLE[k][1],
                           "decode_tokens": SCENARIO_TABLE[k][2]}

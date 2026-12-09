@@ -827,6 +827,67 @@ def test_a_client_timeout_marks_the_cell_instead_of_reading_as_throughput(
     assert "† 客户端超时截断（不是完成时间）" not in md2
 
 
+def test_engine_rows_read_every_layer_and_name_what_is_missing():
+    """The detect card is shared by both series scripts: it must keep one row
+    per layer, in a stable order, and say "this engine has no such tier"
+    instead of printing a dash that reads like "capacity unknown"."""
+    det = {"engine": "sglang", "version": "0.5.22",
+           "capabilities": {"layers": ["device", "host", "storage"]},
+           "server_info": {"max_total_num_tokens": 798848,
+                           "hicache_storage_backend": "mooncake"},
+           "metrics": {"sglang:hicache_host_total_tokens": 1110624}}
+    rows = dict(cs.rs.engine_rows(det, None, "live detect"))
+    assert rows["HBM（device）"] == "798,848 tok"
+    assert rows["L2（host）"] == "1,110,624 tok"
+    assert rows["L3（storage）"] == "mooncake（后端不报总容量）"
+    labels = [k for k, _v in cs.rs.engine_rows(det, None, None)]
+    assert labels.index("HBM（device）") < labels.index("L2（host）") < \
+        labels.index("L3（storage）")
+    plain = {"engine": "sglang", "capabilities": {"layers": ["device"]},
+             "server_info": {"max_total_num_tokens": 1000}}
+    assert dict(cs.rs.engine_rows(plain, None, None))["L3（storage）"] == \
+        "无（这台引擎没开这一层）"
+    block = cs.rs.engine_block(det, None, "live detect")
+    assert block[0] == "**引擎与缓存（detect 结果）**"
+
+
+def test_the_report_opens_with_the_engine_and_every_cache_layer():
+    """A "cache tier" number is unattributable without the engine and the size
+    of each layer: the report must show the detect result (HBM/L2/L3 tokens,
+    page/chunk, hicache settings), not just the tier labels."""
+    args = _render_args()
+    args.caps = dict(args.caps or {})
+    args.caps["detection"] = {
+        "engine": "sglang", "version": "0.5.22", "confidence": "high",
+        "endpoint": "http://10.128.58.20:19000",
+        "models": ["qwen3.8-27b-int4"],
+        "server_info": {"max_total_num_tokens": 798848,
+                        "context_length": 262144, "kv_cache_dtype": "auto",
+                        "tp_size": 2, "page_size": 32,
+                        "chunked_prefill_size": 4096,
+                        "enable_hierarchical_cache": True,
+                        "hicache_ratio": 1.2, "hicache_io_backend": "kernel",
+                        "hicache_storage_backend": "mooncake"},
+        "metrics": {"sglang:hicache_host_total_tokens": 1110624},
+        "capabilities": {"layers": ["device", "host", "storage"]},
+        "probed_at": "2026-12-09T05:44:21TZ"}
+    cells = _cells()
+    md = cs.render_markdown(args, "S", cells,
+                            cs.write_charts(args, "S", cells))
+    assert "引擎与缓存（detect 结果）" in md
+    assert "sglang · 0.5.22" in md
+    assert "798,848 tok" in md          # HBM
+    assert "1,110,624 tok" in md        # L2 host pool
+    assert "mooncake" in md             # L3 backend, reports no total
+    assert "chunked_prefill 4,096" in md
+    # without a detect doc the card says so instead of inventing numbers
+    plain = _render_args()
+    plain.caps = {}                     # nothing to say at all
+    md2 = cs.render_markdown(plain, "S", cells,
+                             cs.write_charts(plain, "S", cells))
+    assert "没有留下引擎探测结果" in md2
+
+
 def test_charts_facet_every_workload_into_one_svg(tmp_path, monkeypatch):
     """Regression: each metric's SVG used to be rewritten per scenario, so a
     multi-scenario run only showed the LAST workload's curve."""
@@ -1148,7 +1209,7 @@ def test_write_index_lists_capacity_runs(tmp_path, monkeypatch):
     assert vw_catalogue_name() in html
     # nothing from the run is inlined: no endpoint string, no report body
     assert "http://ai4090:30000" not in html and "正文" not in html
-    assert 'class="series"' in html and '<span class="on">容量阶梯</span>' in html
+    assert 'class="series"' in html and '<span class="on">缓存扩容性能</span>' in html
     assert "./index.html" in html
     assert (tmp_path / "capacity-viewer.html").is_file()   # stable alias
     catalogue = json.loads((tmp_path / vw_catalogue_name()).read_text(
@@ -1452,6 +1513,9 @@ def test_compare_merges_runs_with_deltas(tmp_path, monkeypatch):
     assert payload["kind"] == "compare" and payload["baseline"] == "on"
     assert [r["name"] for r in payload["runs"]] == ["on", "off"]
     assert (tmp_path / "capacity-index.html").is_file()
+    # engine/detect table: one column per run
+    assert "引擎与缓存（detect 结果）" in md
+    assert "| 项 | on | off |" in md
     # two runs must be two COLOURS, not two greys told apart by the legend
     svg = (tmp_path / "charts-capacity" / payload["stamp"]
            / "ttft-vs-conc.svg").read_text(encoding="utf-8")

@@ -59,7 +59,9 @@ function check(name, set, fn) {
                    facets: out.filter((x) => x.indexOf("<h3") === 0).length,
                    span: joined.indexOf("完成所有请求的时间") >= 0,
                    daggers: (joined.match(/†/g) || []).length,
-                   colors: uniq.size };
+                   colors: uniq.size,
+                   /* one engine/detect table per loaded run */
+                   eng: (joined.match(/class="eng"/g) || []).length };
   total += joined.length;
   if (svg === 0 || joined.length < 800) {
     throw new Error(name + " rendered nothing");
