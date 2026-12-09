@@ -195,8 +195,13 @@ token，decode = 平均输出 token。
 | `device+host` | HBM+L2 | (HBM + host 池) ÷ 每请求 KV | device / host | ✅ |
 | `device+storage` | HBM+L3（无 L2） | (HBM + storage) ÷ 每请求 KV，storage 不上报总量即不限 | device / storage | ❌ 见下 |
 | `device+host+storage` | 三层全开 | 不限（= 并发数） | device / host / storage | ✅ |
+| `nocache` | **完全没有 KV 缓存**（全重算） | 0（不预热） | 无（命中恒为 0） | ✅ |
 
 多条线用逗号分隔（`--tiers device,device+host`），`+` 表示同一部署内叠加的层。
+`nocache` 是**并列的基准线**（不是部署上的一层）：它先 flush device+host、清空
+L3，然后**不预热**直接跑同一轮，所以每个 prompt token 都现算；每条并发单独起链
+（不能跟别的线共享波次，否则会继承别人的预热行）。任何命中都说明重置没做干净，
+按「越界」标 ⚠。和其它线放一起跑就是「缓存本身值多少」的直接对照。
 旧写法 `hbm`/`dev`→`device`、`host`/`l2`→`device+host`、`all`→`device+host+storage`
 仍接受；**旧 JSON 里裸写的 `storage`/`l3` 当年是累计口径**，读取时归到
 `device+host+storage`，不会被冒充成"没有 L2"的部署。

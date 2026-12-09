@@ -120,6 +120,13 @@ PROFILES: Dict[str, Dict[str, Any]] = {
                             "tiers": ("device", "host", "storage"),
                             "budget": ("device", "host", "storage"),
                             "color": "#57606a", "missing": ()},
+    # Full-recompute baseline: the wave runs on an EMPTY cache with no warmup,
+    # so every prompt token is computed again.  It is not a tier the engine
+    # has -- it is the zero line that the tier ladder is measured against
+    # (`tiers: ()` = no cache hit is legitimate, so any hit here is
+    # contamination from an incomplete reset, not a saving).
+    "nocache": {"label": "无 KV 缓存（全重算基准）", "tiers": (),
+                "budget": (), "color": "#1f2328", "missing": ()},
     # default mode (no --tiers): no capacity emulation at all, one curve
     # engine is currently configured as.  Every tier counts as a hit, so the
     # run makes no claim about WHICH level served it -- it only reports what
@@ -134,15 +141,26 @@ DEFAULT_WARM_CHUNK = 8
 # the ladder, named after the engine's own tiers (device = HBM only,
 # host = +L2, storage = +L3): --tiers device,host,storage
 PROFILE_ORDER = ("device", "device+host", "device+storage",
-                 "device+host+storage")
+                 "device+host+storage", "nocache")
 # what the run-time isolation of each line can and cannot guarantee, in one
 # sentence each -- printed in §8 so a reader knows what "device+host" means
 # physically here
 # the lines a sweep can run today (device+storage needs a host-tier drop the
 # engine does not expose); used by the report, the docs and the test fixtures
+# the cache-tier ladder (opt-in via --tiers).  `nocache` is deliberately NOT
+# here: it is the full-recompute reference line, only run when named, and
+# nothing else (fixtures, docs, the "which lines can I run" hint) should pick
+# it up by accident.
 AVAILABLE_PROFILES = [x for x in PROFILE_ORDER
-                      if not PROFILES[x].get("unavailable")]
+                      if not PROFILES[x].get("unavailable")
+                      and x != "nocache"]
+# everything --tiers accepts today, for the error hint
+RUNNABLE_PROFILES = [x for x in PROFILE_ORDER
+                     if not PROFILES[x].get("unavailable")]
 ISOLATION_NOTE = {
+    "nocache": "链开头 flush device+host 并清空 L3，然后**不预热**直接跑该轮："
+               "这一波每个 token 都现算，是「完全没有 KV 缓存」的基准线。"
+               "任何命中都说明重置没做干净，按越界计入。",
     "device": "链开头 flush device+host 并清空 L3，然后只预热 HBM 装得下的 K 行；"
               "但 L2 无法在运行时摘除，波内被挤进 host 的行仍会被 host 兜住，"
               "这些行由 §9 的「越界」逐格计入。",
@@ -157,6 +175,8 @@ PROFILE_ALIASES = {
     "storage": "device+storage", "l3": "device+host+storage",
     "device+storage": "device+storage",
     "all": "device+host+storage", "full": "device+host+storage",
+    "nocache": "nocache", "no-cache": "nocache", "none": "nocache",
+    "recompute": "nocache",
     "device+host+storage": "device+host+storage",
 }
 # cell names / payloads written earlier used bare tier tokens, and there they
@@ -387,6 +407,8 @@ def resolve_warm(args, profile: str, conc: int,
     per_request is the WORKLOAD's prompt+decode: K = capacity ÷ per-request
     KV, so a manual length changes the budget and must never reuse the
     scenario's pre-computed number."""
+    if profile == "nocache":
+        return 0                    # nothing may be warm: this IS full recompute
     if args.capacity and profile in args.capacity:
         k: Optional[int] = args.capacity[profile]
     else:
@@ -517,7 +539,10 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
         grid = getattr(args, "plan_concurrency", None) or args.concurrency
         rep_cell = cell_name(wl, args.profiles[0], max(args.concurrency))
         tag = "cap-%s-%s" % (stamp, wid)
-        jobs: Dict[Tuple[int, int], List[str]] = {}
+        # (warm rows, concurrency, solo) -- `solo` marks the full-recompute
+        # line: it must never share a wave (a shared wave would inherit the
+        # other line's warm rows) and never inherit a chain's state either.
+        jobs: Dict[Tuple[int, int, str], List[str]] = {}
         for profile in prof_set:
             for conc in grid:
                 if (wid, profile, conc) in skip:
@@ -532,8 +557,9 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                                  # may hit -- that is what the curve measures
                 else:
                     k = resolve_warm(args, profile, conc, per_request)
-                jobs.setdefault((k, conc), []).append(
-                    cell_name(wl, profile, conc))
+                jobs.setdefault((k, conc,
+                                 "nocache" if profile == "nocache" else ""),
+                                []).append(cell_name(wl, profile, conc))
 
         def _purge(cid: str, suffix: str = "") -> Dict[str, Any]:
             return {"kind": "control", "action": "drop_cache",
@@ -606,16 +632,18 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
 
         cur: Optional[Dict[str, Any]] = None
         m = 0
-        for (k, conc), shared in sorted(jobs.items(),
-                                        key=lambda kv: (kv[0][1], kv[0][0])):
-            if cur is None or k < m or flat_multi:
+        for (k, conc, solo), shared in sorted(jobs.items(),
+                                              key=lambda kv: (kv[0][1], kv[0][0],
+                                                              kv[0][2])):
+            if cur is None or k < m or flat_multi or solo or cur.get("solo"):
                 # a new chain: the id must come from the chain count, and it
                 # is stamped into every label of THIS chain only (an earlier
                 # draft recomputed it per job, so inherited waves were
                 # labelled with the NEXT chain's id and could collide)
                 cid = "ch%d" % len(chains)
                 cur = {"id": cid, "workload": wid, "purge": _purge(cid),
-                       "warms": [], "waves": [], "warm_rows": 0, "max_k": 0}
+                       "warms": [], "waves": [], "warm_rows": 0, "max_k": 0,
+                       "solo": bool(solo)}
                 chains.append(cur)
                 m = low = 0
             else:
@@ -990,7 +1018,10 @@ def _beyond(measure: Dict[str, Any], profile: str) -> int:
     if comps:
         return sum(1 for c in comps
                    if any(v > 0 for t, v in c.items() if t not in allowed))
-    ceiling = max(LAYER_ORDER.index(t) for t in PROFILES[profile]["tiers"])
+    tiers = PROFILES[profile]["tiers"]
+    # a deployment with no tiers at all (the full-recompute line) has ceiling
+    # -1: every cached tier is "beyond", because nothing may be cached there.
+    ceiling = max((LAYER_ORDER.index(t) for t in tiers), default=-1)
     n = 0
     for tier in measure.get("tier_counts", {}):
         if tier in LAYER_ORDER and LAYER_ORDER.index(tier) > ceiling:
@@ -1151,6 +1182,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         for profile in args.profiles:
             if getattr(args, "flat", False):
                 ktxt, full = "—（不分层，不预热）", None
+            elif profile == "nocache":
+                ktxt, full = "0（不预热，全重算）", None
             else:
                 k = _profile_k(args, profile, max(args.concurrency), pr)
                 ktxt = "不限" if k is None else str(k)
@@ -1355,6 +1388,16 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     # ---- 5. method --------------------------------------------------------
     A(lines, "## 8. 八、方法与口径")
     A(lines, "")
+    A(lines, "- **只统计测量波（预热之后的那一轮）**：曲线与表格里的每个数字都"
+      "只来自该格的测量调用本身 —— `requests` = 该格并发数 C、`prompt_tokens` = "
+      "记录轮的前缀长度；预热轮是**独立调用**，只出现在 §9 的「预热 N 行」证据"
+      "与 payload 的 `warm_runs` 里，不进任何 TTFT/TPOT/吞吐/完成时间。"
+      "`--repeats` 的重复波是测量波的重复（同一状态再跑一遍取均值），也不含预热。")
+    if "nocache" in args.profiles:
+        A(lines, "- **`无 KV 缓存（全重算基准）` 线**：每个会话先 flush device+host、"
+          "清空 L3，然后**不预热**直接跑记录轮（K=0），于是这一波每个 prompt token "
+          "都现算。它的命中恒为 0；若出现命中会按「越界」标 ⚠（说明重置没做干净，"
+          "不是命中收益）。它与各档部署是并列的参考线：差值就是缓存本身值多少。")
     A(lines, "- 不可命中不是错误：前缀（页对齐后）不超过 "
       "`chunked_prefill_size` 时读侧匹配覆盖恒为 0，三档部署曲线重合；脚本"
       "照常跑完并在 §0 标注，因为「加 L2/L3 也一样」本身就是答案。")
@@ -2958,9 +3001,13 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         pr = row_footprint(wl)
         ks = []
         for profile in asked:          # K only matters for what gets measured
+            if profile == "nocache":   # nothing is ever warmed
+                ks.append("%s K=0（不预热）" % plabel(profile, args))
+                continue
             k = None if pr <= 0 else _profile_k(args, profile, top_c, pr)
             ks.append("%s K=%s" % (plabel(profile, args),
-                                   "unbounded" if k is None else k))
+                                   ("0（不预热）" if profile == "nocache"
+                    else ("unbounded" if k is None else k))))
         log("#   %-22s prompt %-6d decode %-5d KV %-6d | %s"
             % (wl["label"], wl["prompt"], wl["decode"],
              # what K is divided by: the recorded round's footprint
@@ -3096,11 +3143,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="comma list of concurrent requests (default %s)"
                          % ",".join(str(c) for c in DEFAULT_CONCURRENCY))
     ap.add_argument("--tiers", default=None,
-                    metavar="device,device+host,device+host+storage",
+                    metavar="device,device+host,device+host+storage,nocache",
                     help="opt into the tier experiment with these deployments, "
                          "each written as HBM plus the tiers it has: device "
                          "(HBM only) | device+host (+L2) | device+host+storage "
-                         "(+L2+L3). + stacks tiers inside one deployment, "
+                         "(+L2+L3) | nocache (no KV cache at all: warm nothing, "
+                         "everything is recomputed -- the baseline the ladder "
+                         "is measured against). + stacks tiers inside one "
+                         "deployment, "
                          "commas separate the lines to run; the old "
                          "hbm/dev/l2/all spellings are accepted.  WITHOUT this flag the sweep runs flat: "
                          "scenario x concurrency only, no capacity maths and "
@@ -3236,7 +3286,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not key:
                 _die("未知的 --tiers 值 %r（可选：%s；+ 表示同一部署内叠加的层，"
                      "逗号分隔多条部署）"
-                     % (tok, " | ".join(AVAILABLE_PROFILES)))
+                     % (tok, " | ".join(RUNNABLE_PROFILES)))
             if key not in args.profiles:
                 args.profiles.append(key)
         if not args.profiles:

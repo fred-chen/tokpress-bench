@@ -418,9 +418,16 @@ function lineChart(opts) {
     }
     ser.points.forEach((p, i) => {
       if (!p || p.y == null || !isFinite(p.y)) return;
+      // a client-timeout-truncated point is hollow: its level is the 600 s
+      // cutoff, not a measurement, and a filled dot made the plateau read as
+      // a real (and wildly oscillating) value
       out += '<circle cx="' + xOf(i).toFixed(1) + '" cy="' + yOf(p.y).toFixed(1) +
-        '" r="3.4" fill="' + ser.color + '"><title>' + esc(ser.name +
-        " · c" + xs[i] + " · " + (opts.yFmt ? opts.yFmt(p.y) : fmtTok(p.y))) +
+        '" r="3.4" fill="' + (p.cut ? "#fff" : ser.color) + '" stroke="' +
+        ser.color + '" stroke-width="' + (p.cut ? 2 : 0) + '"><title>' +
+        esc(ser.name + " · c" + xs[i] + " · " +
+            (opts.yFmt ? opts.yFmt(p.y) : fmtTok(p.y)) +
+            (p.cut ? "（客户端超时截断：≥" + CLIENT_TIMEOUT_S +
+                     "s，不是真实完成时间）" : "")) +
         "</title></circle>";
     });
   });
@@ -720,7 +727,10 @@ function capValue(cell, key) {
 function capSeries(runs, xs, profs, wid, key) {
   const out = [];
   runs.forEach((r, ri) => profs.forEach((pf) => {
-    const pts = xs.map((c) => ({ y: capValue(capAt(r, wid, pf, c), key) }));
+    const pts = xs.map((c) => {
+      const cell = capAt(r, wid, pf, c);
+      return { y: capValue(cell, key), cut: capTimeout(cell) };
+    });
     if (!pts.some((p) => p && p.y != null)) return;
     out.push({ name: labelOf(r) + " · " + profMeta(pf).label,
       color: LAYER_COLORS[pf] || "#555",

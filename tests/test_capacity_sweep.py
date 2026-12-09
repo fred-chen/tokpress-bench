@@ -122,6 +122,80 @@ def test_plan_chains_shares_fully_served_waves():
     assert (cost["purges"], cost["naive_purges"]) == (1, 9)
 
 
+def test_the_nocache_line_is_a_cold_full_recompute_reference():
+    """`--tiers ...,nocache` is the zero line: nothing is warmed, the wave must
+    start from an empty device+host+L3, and it can never share a wave with a
+    cache line (that would hand it the other line's warm rows)."""
+    args = _plan_args(concurrency=[1, 4], profiles=["device", "nocache"],
+                      warm_chunk=8)
+    # nothing may be warm, not even with an explicit --capacity override
+    assert cs.resolve_warm(args, "nocache", 64, PER_REQ) == 0
+    args.capacity = {"nocache": 512, "device": 8}
+    assert cs.resolve_warm(args, "nocache", 64, PER_REQ) == 0
+    chains = cs.plan_chains(args, "s")
+    nocache_chains = [ch for ch in chains
+                      if any("nocache" in c for w in ch["waves"]
+                             for c in w["cells"])]
+    assert nocache_chains, "the zero line must be planned"
+    for ch in nocache_chains:
+        assert ch["warm_rows"] == 0 and ch["warms"] == []
+        waves = ch["waves"]
+        # one cold chain per concurrency: every wave starts from a purge
+        assert len(waves) == 1
+        assert waves[0]["k"] == 0
+        for cell in waves[0]["cells"]:
+            assert "nocache" in cell, "must not share a wave with a cache line"
+        assert waves[0]["step"]["clear_l3"] is True   # L3 emptied too
+    steps = cs._flatten(chains)
+    # a purge before each nocache wave, and no warm step for it
+    for ch in nocache_chains:
+        assert ch["purge"]["kind"] == "control"
+
+
+def test_tiers_accepts_the_nocache_line_and_orders_it_last():
+    """`--tiers nocache,device` keeps both lines and puts the ladder last:
+    the zero line is a peer, not a replacement for the cache tiers."""
+    args = _args()
+    args.profiles = []
+    for tok in "nocache,device".split(","):
+        key = cs.PROFILE_ALIASES.get(tok.strip().lower())
+        assert key, tok
+        if key not in args.profiles:
+            args.profiles.append(key)
+    args.profiles = [x for x in cs.PROFILE_ORDER if x in args.profiles]
+    assert args.profiles == ["device", "nocache"]
+    assert cs.PROFILES["nocache"].get("unavailable") is None
+    # "nocache" must be offered in the --tiers hint but never in the fixtures'
+    # default ladder (AVAILABLE_PROFILES is the cache-tier list)
+    assert "nocache" in cs.RUNNABLE_PROFILES
+    assert "nocache" not in cs.AVAILABLE_PROFILES
+    # no tier is a legitimate hit, so any hit counts as contamination
+    measure = {"requests": 1, "tiers": ["host"], "tier_counts": {"host": 1},
+               "tier_tokens": {"host": 8192}}
+    assert cs._hits(measure, "nocache") == 0
+    assert cs._beyond(measure, "nocache") == 1
+
+
+def test_only_the_measured_round_reaches_the_report():
+    """Warm rounds exist to seed the cache; their timings must never be
+    averaged into a cell.  A cell's metrics come from `measure` alone, and the
+    report says so (users read the plateau at high concurrency and suspect the
+    warmup turns leaked in)."""
+    warm = [{"n": 4, "offset": 0, "ttft_mean_ms": 999999.0,
+             "requests": 4, "tier_counts": {"device": 4}}]
+    measure = {"requests": 4, "ok": 4, "ttft_mean_ms": 20.0,
+               "wall_s": 1.5, "tier_counts": {"device": 4}}
+    cell = cs.summarise_cell("live-len100xc4xd8", "live", None, 4, 4,
+                             warm, measure)
+    assert cell["measure"]["ttft_mean_ms"] == 20.0
+    # and the evidence chain keeps the warm round as evidence only
+    assert cell["warm_runs"][0]["ttft_mean_ms"] == 999999.0
+    args = _render_args()
+    charts = cs.write_charts(args, "S", _cells())
+    md = cs.render_markdown(args, "S", _cells(), charts)
+    assert "只统计测量波（预热之后的那一轮）" in md
+
+
 def test_plan_chains_splits_at_the_capacity_crossing():
     """A cell whose K sits between two concurrency levels cannot inherit: the
     previous wave already computed rows it needs cold.  Ascending K inside one
@@ -1864,8 +1938,12 @@ def test_each_deployment_is_hbm_plus_its_own_tiers():
     assert cs.PROFILES["device+host+storage"]["tiers"] == (
         "device", "host", "storage")
     assert cs.PROFILES["device+host+storage"]["missing"] == ()
-    # HBM is never optional, so no deployment starts without it
-    assert all("device" in p["tiers"] for p in cs.PROFILES.values())
+    # HBM is never optional, so no deployment starts without it -- except the
+    # full-recompute reference line, which has no cache at all on purpose
+    assert all("device" in p["tiers"] for k, p in cs.PROFILES.items()
+               if k != "nocache")
+    assert cs.PROFILES["nocache"]["tiers"] == ()
+    assert cs.PROFILES["nocache"]["budget"] == ()
     assert cs.AVAILABLE_PROFILES == ["device", "device+host",
                                      "device+host+storage"]
 
