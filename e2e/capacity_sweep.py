@@ -1304,10 +1304,8 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
         # which engine this wave actually ran against: a salvage needs it to
         # prove the files belong to this run's endpoint
         "endpoint": cfg.get("endpoint"),
-        # did this wave's requests carry stage-2 prefixes? (older waves
-        # echoed the request under --continuation, the same flag alias)
-        "continuation": bool(cfg.get("prefix_ids")
-                             or cfg.get("continuation")),
+        # did this wave's requests carry stage-2 prefixes?
+        "continuation": bool(cfg.get("prefix_ids")),
         "prompt_tokens": sent_max or cfg.get("prompt_tokens"),
         "requests": len(tiers) or summary.get("requests"),
         "ok": summary.get("ok"),

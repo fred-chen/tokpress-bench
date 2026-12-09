@@ -74,7 +74,7 @@ tokpress **不知道**引擎是 SGLang 还是 vLLM，不做缓存分层判断，
 | `--num-requests` | 请求数 = 同时在途并发数（1..128） |
 | `--mode` | `prefill`（`max_tokens=1`）或 `decode` |
 | `--decode-tokens` | decode 的 `max_tokens` |
-| `--prefix-ids` | 第二段的 ids 文件，可重复（别名 `--continuation`）；见「三段式前缀」 |
+| `--prefix-ids` | 第二段的 ids 文件，可重复；见「三段式前缀」 |
 | `--record-output-ids[=FILE]` | 把引擎生成的 ids 记进结果（`output_ids`）；completions 协议下自动带 `return_token_ids`（sglang 字段）。给 `=FILE` 时还把 `{行号: ids}` 写到**这个确切路径**——下一轮直接 `--prefix-ids FILE`，不用去找带时间戳的结果文件（路径必须用 `=` 绑定） |
 | `--request-extra` | 附加请求体字段（JSON），可重复、深合并；引擎专属字段只走这里 |
 | `--capture-raw` | `none` / `first`（默认，存首尾事件+usage/sglext/meta_info）/ `all`（另写 `-events.jsonl.gz`） |

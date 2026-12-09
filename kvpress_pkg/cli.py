@@ -103,7 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
                           "material --prefix-ids later replays; needs the "
                           "sglang dialect).  With =IDSFILE also write the "
                           "{row: ids} map to that exact path")
-    run.add_argument("--prefix-ids", "--continuation", dest="prefix_ids",
+    run.add_argument("--prefix-ids", dest="prefix_ids",
                      action="append", default=None, metavar="IDSFILE",
                      help="forward tokpress --prefix-ids: a file of token ids "
                           "appended to each request's dataset slice (stage 2 "

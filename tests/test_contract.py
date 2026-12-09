@@ -108,8 +108,8 @@ def test_record_ids_then_continuation_extends_the_prefix(workdir, dataset,
     assert d2["dataset"]["prompt_tokens"] == 32
     assert [s["prompt_tokens_target"] for s in d2["samples"]] == [35, 35]
     assert [s["prefix2_tokens"] for s in d2["samples"]] == [3, 3]
-    assert (d2["config"]["prefix_ids"] == [str(r1)],
-            d2["config"]["prefix_ids"])
+    assert d2["config"]["prefix_ids"] == [str(r1)], \
+        d2["config"]["prefix_ids"]
 
 
 def test_result_file_without_recorded_ids_is_not_a_source(workdir, dataset,
@@ -125,22 +125,6 @@ def test_result_file_without_recorded_ids_is_not_a_source(workdir, dataset,
         cwd=str(workdir), capture_output=True, text=True)
     assert proc.returncode != 0
     assert "supplies no ids" in (proc.stdout + proc.stderr)
-
-
-def test_alias_continuation_still_accepted(workdir, dataset, sglang_server):
-    run_send(workdir, dataset, sglang_server, "--decode-tokens", "2",
-             "--record-output-ids")
-    r1 = _result_of(workdir, "contract")
-    proc = subprocess.run(
-        [str(TOKPRESS), "send", "--dataset", str(dataset),
-         "--prompt-tokens", "32", "--num-requests", "2",
-         "--endpoint", sglang_server.endpoint, "--model", "mock",
-         "--label", "alias", "--no-verify-dataset",
-         "--continuation", str(r1)],
-        cwd=str(workdir), capture_output=True, text=True)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    d = json.loads(_result_of(workdir, "alias").read_text(encoding="utf-8"))
-    assert [s["prompt_tokens_target"] for s in d["samples"]] == [34, 34]
 
 
 def test_stage2_from_plain_text_and_json_files(workdir, dataset,

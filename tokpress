@@ -748,7 +748,7 @@ def build_parser(defaults: Dict[str, Any],
                         "tokpress dataset make)")
     p.add_argument("--dataset-offset", type=int, default=defaults["dataset_offset"],
                    help="start row for this run; request i uses row offset+i")
-    p.add_argument("--prefix-ids", "--continuation", dest="prefix_ids",
+    p.add_argument("--prefix-ids", dest="prefix_ids",
                    action="append", default=None, metavar="IDSFILE",
                    help="second-stage prompt prefix (the prompt is "
                         "dataset-slice + these ids; the engine's decode is "
