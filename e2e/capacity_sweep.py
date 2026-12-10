@@ -54,6 +54,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 
+if str(ROOT) not in sys.path:
+    # the recommended-sampling-point maths lives in kvpress_pkg.sampling --
+    # the SAME functions `kvpress detect` prints from, so a plan and a
+    # detect can never disagree about where the knees are
+    sys.path.insert(0, str(ROOT))
+from kvpress_pkg.sampling import \
+    recommend as recommend_ladder, review as ladder_review
+
 
 def _load_core():
     """Import the sibling report script for its shared primitives (SVG chart
@@ -3435,6 +3443,62 @@ def plan_cost(args, cells: Sequence[Dict[str, Any]],
     return out
 
 
+def _ladder_issues_zh(user, rec):
+    """The Chinese voice of kvpress_pkg.sampling.review -- the grading
+    itself is that shared function (detect reviews ladders with the very
+    same findings), this only words them for the plan."""
+    issues = []
+    for f in ladder_review(user, rec):
+        if f["kind"] == "interval":
+            issues.append("%s 收益区间 %d-%d 只有 %d 点（建议 ≥%d）"
+                          % (f["tier"], f["lo"], f["hi"], f["have"],
+                             f["need"]))
+        elif f["kind"] == "below":
+            issues.append("%s 拐点 %d 之前没有样本" % (f["tier"], f["knee"]))
+        else:
+            issues.append("%s 拐点 %d 之后没有样本" % (f["tier"], f["knee"]))
+    return issues
+
+
+def _log_recommended_ladders(args) -> None:
+    """Recommended sampling points per workload, same maths as kvpress
+    detect; also grades the ladder the caller passed against the guarantees
+    the recommendation promises.  Works for --dry-run (caps fresh from the
+    live probe) and --dry-plan (caps from the cached detect)."""
+    if args.caps.get("device_tokens"):
+        cache = {"device_tokens": args.caps.get("device_tokens"),
+                 "host_tokens": args.caps.get("host_tokens"),
+                 "storage_total_tokens": args.caps.get("storage_tokens"),
+                 "storage_attached": "storage" in (
+                     args.caps.get("cache_layers") or [])}
+        log("# 推荐采样点（同 kvpress detect；可直接抄进 --concurrency）")
+        for wl in args.workloads.values():
+            rec = recommend_ladder(cache, wl["prompt"], wl["decode"],
+                                   turns=turns_of(wl),
+                                   new_prompt=int(wl.get("new_prompt") or 0),
+                                   safety=args.safety)
+            if rec["footprint_tokens"] <= 0:
+                continue      # a placeholder workload says nothing about
+                              # geometry; the workloads with one print below
+            sat = rec["saturation"]
+            log("#   %s 足迹 %s tok · K device=%s host=%s storage=%s"
+                " · 推荐 %s"
+                % (wl["id"], _thousands(rec["footprint_tokens"]),
+                   sat["device"] if sat["device"] is not None else "--",
+                   sat["host"] if sat["host"] is not None else "--",
+                   "∞" if (cache["storage_attached"]
+                           or cache["storage_total_tokens"]) else "未挂载",
+                   ",".join(str(p) for p in rec["concurrency"])))
+            issues = _ladder_issues_zh(args.concurrency, rec)
+            log("#     本次 %s：%s"
+                % (",".join(str(c) for c in args.concurrency),
+                   "与推荐保证一致 ✓" if not issues
+                   else "；".join(issues)))
+    else:
+        log("# 推荐采样点：容量未知（runs/ 下没有匹配的 cached detect），"
+            "跳过；--dry-run 现场探测（只读）或跑一场真实扫描后就有")
+
+
 def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
                     steps: Sequence[Dict[str, Any]],
                     chains: Sequence[Dict[str, Any]]) -> None:
@@ -3459,6 +3523,7 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
             else "仅给 --concurrency，长度退回默认",
             " ".join(str(w["prompt"]) + "x" + str(w["decode"])
                      for w in args.workloads.values()))))
+    _log_recommended_ladders(args)
     top_c = max(args.concurrency)
     asked = getattr(args, "plan_profiles", None) or args.profiles
     if asked != args.profiles:
@@ -3852,6 +3917,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # read-only: engine probed, nothing sent
         log("[capacity] dry-run：只探测与折算，不发送任何负载（并发 %s）"
             % ",".join(map(str, args.concurrency)))
+        _log_recommended_ladders(args)
         return 0
 
     stamp = getattr(args, "resume_stamp", None) or time.strftime(
@@ -3879,8 +3945,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.caps.get("device_tokens") is None and args.capacity is None:
             log("# WARNING: no cached detect found -- capacities unknown; "
                 "warm counts below assume every profile can hold all "
-                "concurrency.  Pass --capacity device=N,host=N,storage=N (or "
-                "run a real sweep once) for exact numbers.")
+                "concurrency.  Run `kvpress detect --endpoint <ep>` once "
+                "(read-only) or a real sweep, then re-plan for exact "
+                "numbers.")
         if getattr(args, "resume_rows", None):
             log("# 补跑 %s：沿用已有 %d 格（不重跑），本次待跑 %d 格"
                 % (args.resume_stamp, len(args.resume_rows), len(cells)))

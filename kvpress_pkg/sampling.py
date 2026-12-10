@@ -39,6 +39,33 @@ TIERS: Sequence[Tuple[str, str]] = (
 )
 
 
+def review(user_points: Sequence[int],
+           rec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Grade a ladder someone actually plans to run against the SAME
+    guarantees `recommend` enforces: min_points inside each finite benefit
+    interval, and a sample on both sides of every finite knee.  Returns
+    structured findings -- formatting is each caller's voice (the sweep
+    prints Chinese, detect English).  Adjacency is not demanded of a
+    hand-rolled ladder: one point below the knee and one above make the
+    slope measurable; adjacency is what the recommended ladder adds."""
+    pts = sorted(int(p) for p in user_points)
+    out: List[Dict[str, Any]] = []
+    for tier, iv in rec["benefit_intervals"].items():
+        if not iv or iv[1] is None:
+            continue                       # unknown/open band: nothing to
+        lo, hi = iv                        # grade against a finite promise
+        need = min(3, hi - lo + 1)
+        inside = [p for p in pts if lo <= p <= hi]
+        if len(inside) < need:
+            out.append({"tier": tier, "kind": "interval", "lo": lo,
+                        "hi": hi, "need": need, "have": len(inside)})
+        if not any(p <= hi - 1 for p in pts):
+            out.append({"tier": tier, "kind": "below", "knee": hi})
+        if not any(p >= hi + 1 for p in pts):
+            out.append({"tier": tier, "kind": "above", "knee": hi})
+    return out
+
+
 def footprint(prompt: int, decode: int, turns: int = 1,
               new_prompt: int = 0) -> int:
     """Tokens one conversation holds while its recorded (last) round runs:
@@ -98,6 +125,10 @@ def recommend(cache: Dict[str, Any], prompt: int, decode: int,
         "notes": [],
     }
     if per <= 0:
+        # degenerate geometry: keep the SHAPE complete (every consumer can
+        # read saturation[tier] unconditionally), carry only the empties
+        out["saturation"] = {n: None for n, _ in TIERS}
+        out["benefit_intervals"] = {n: None for n, _ in TIERS}
         out["notes"].append("footprint is not positive; nothing to plan")
         return out
     points = set()

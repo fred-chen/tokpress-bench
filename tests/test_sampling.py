@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from kvpress_pkg.cli import build_parser, detect_main
-from kvpress_pkg.sampling import footprint, recommend
+from kvpress_pkg.sampling import footprint, recommend, review
 
 CAPS = {"device_tokens": 262144, "host_tokens": 524352,
         "storage_total_tokens": None}
@@ -127,6 +127,20 @@ def test_attached_storage_without_convertible_size_probes_the_open_band():
     assert [p for p in rec["concurrency"] if p > 71] == [72, 107, 179]
 
 
+def test_review_grades_a_ladder_against_the_same_guarantees():
+    rec = recommend(CAPS, 8193, 128, turns=3, new_prompt=512)   # knees 24/73
+    assert review([1, 64], rec) == [
+        {"tier": "device", "kind": "interval", "lo": 1, "hi": 24,
+         "need": 3, "have": 1},
+        {"tier": "host", "kind": "interval", "lo": 25, "hi": 73,
+         "need": 3, "have": 1},
+        {"tier": "host", "kind": "above", "knee": 73}]
+    # the recommended ladder passes its own exam; a coarse one with both
+    # flanks and three points per band passes too
+    assert review(rec["concurrency"], rec) == []
+    assert review([1, 12, 23, 40, 50, 72, 74, 120], rec) == []
+
+
 # ------------------------------------------------------------ CLI wiring ----
 
 class _Det:
@@ -180,3 +194,25 @@ def test_cli_requires_decode_with_prompt(monkeypatch, capsys):
                                     "--prompt-tokens", "8193"])
     assert detect_main(ns) == 2
     assert "decode-tokens" in capsys.readouterr().err
+
+
+def test_cli_detect_reviews_a_planned_ladder(monkeypatch, capsys):
+    out = _run_cli(monkeypatch, capsys, [
+        "--json", "--prompt-tokens", "8193", "--decode-tokens", "128",
+        "--turns", "3", "--new-prompt-tokens", "512",
+        "--concurrency", "1,64"])
+    rv = json.loads(out)["recommend"]["review"]
+    assert rv["concurrency"] == [1, 64]
+    assert {"tier": "host", "kind": "above", "knee": 73} in rv["findings"]
+    plain = _run_cli(monkeypatch, capsys, [
+        "--prompt-tokens", "8193", "--decode-tokens", "128", "--turns", "3",
+        "--new-prompt-tokens", "512", "--concurrency",
+        "1,23,24,25,72,73,74,110,184"])
+    assert "satisfies the same guarantees" in plain
+    monkeypatch.setattr("kvpress_pkg.cli.detect", lambda *a, **k: _Det())
+    ns = build_parser().parse_args(["detect", "--endpoint", "http://e:1",
+                                    "--prompt-tokens", "8193",
+                                    "--decode-tokens", "128",
+                                    "--concurrency", "1,x"])
+    assert detect_main(ns) == 2
+    assert "integers" in capsys.readouterr().err

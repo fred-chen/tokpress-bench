@@ -2925,6 +2925,33 @@ def test_resume_refuses_a_different_new_prompt_length(tmp_path, monkeypatch,
     assert "新增提示词" in capsys.readouterr().err
 
 
+def test_dry_plan_recommends_a_ladder_and_grades_yours(tmp_path, monkeypatch,
+                                                       capsys):
+    """Same maths as `kvpress detect`, computed from the cached detection the
+    plan already read -- and the ladder the caller passed gets graded against
+    the very guarantees the recommendation promises."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    _cached_detect(tmp_path, "http://e:1", {
+        "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
+        "hicache_ratio": 1.2, "chunked_prefill_size": 4096, "page_size": 32})
+    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--scenario",
+                    "coding", "--concurrency", "1,64"]) == 0
+    out = capsys.readouterr().out
+    assert "推荐采样点" in out
+    assert "K device=12" in out            # floor(0.9*798848 / 56700)
+    assert "storage=未挂载" in out          # fixture has no L3 backend
+    assert "推荐 1," in out                 # a copyable ladder is printed
+    assert "只有 1 点" in out              # 1,64: one point in device band
+    assert "没有样本" not in out            # but both flanks are covered
+    # and a compliant ladder says so instead of nagging
+    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--scenario",
+                    "coding", "--concurrency",
+                    "1,11,12,13,26,27,28,34,41"]) == 0
+    out2 = capsys.readouterr().out
+    assert "与推荐保证一致 ✓" in out2
+
+
 def test_dry_plan_shows_the_rounds_it_will_send(tmp_path, monkeypatch,
                                                 capsys):
     monkeypatch.setattr(cs, "RUNS", tmp_path)

@@ -13,7 +13,7 @@ from .adaptors import ADAPTORS
 from .control import ACTION_HELP, SUPPORTED_ACTIONS, run_control
 from .mooncake import BenchError
 from .detect import DetectionError, detect
-from .sampling import recommend
+from .sampling import recommend, review
 from .run import (analyze_result, empty_experiment, load_experiment, run_experiment, validate_experiment)
 
 TOP_HELP = """usage: kvpress <command> [options]
@@ -81,6 +81,11 @@ def build_parser() -> argparse.ArgumentParser:
                    default=512,
                    help="drop recommended points above this concurrency "
                         "(default 512)")
+    p.add_argument("--concurrency", type=str, default=None, metavar="LIST",
+                   help="comma-separated concurrency points you plan to "
+                        "run; with a geometry given, detect grades that "
+                        "ladder against the same guarantees its "
+                        "recommendation enforces")
 
     p = sub.add_parser(
         "run", help="run one experiment end to end",
@@ -348,6 +353,20 @@ def detect_main(args: argparse.Namespace) -> int:
                         args.decode_tokens, turns=args.turns,
                         new_prompt=args.new_prompt_tokens,
                         safety=args.safety, cap=args.max_concurrency)
+    if rec is not None and getattr(args, "concurrency", None):
+        try:
+            planned = [int(x) for x in str(args.concurrency).split(",")
+                       if str(x).strip()]
+        except ValueError:
+            print("detect: --concurrency wants comma-separated integers",
+                  file=sys.stderr)
+            return 2
+        rec["review"] = {"concurrency": sorted(planned),
+                         "findings": review(planned, rec)}
+    elif getattr(args, "concurrency", None):
+        print("detect: --concurrency grading needs a geometry "
+              "(--prompt-tokens/--decode-tokens)", file=sys.stderr)
+        return 2
     if args.json:
         doc = detection.to_json()
         if rec:
@@ -442,6 +461,25 @@ def detect_main(args: argparse.Namespace) -> int:
         "%s:%s" % (t, _iv(t))
         for t in ("device", "host", "storage")))
     print("  points     %s" % ",".join(str(p) for p in rec["concurrency"]))
+    rv = rec.get("review")
+    if rv:
+        if not rv["findings"]:
+            print("  review     %s satisfies the same guarantees"
+                  % ",".join(str(p) for p in rv["concurrency"]))
+        else:
+            print("  review     %s:" % ",".join(str(p)
+                                                for p in rv["concurrency"]))
+            for f in rv["findings"]:
+                if f["kind"] == "interval":
+                    print("             %s band %d-%d holds %d point(s), "
+                          "want >=%d" % (f["tier"], f["lo"], f["hi"],
+                                         f["have"], f["need"]))
+                elif f["kind"] == "below":
+                    print("             %s knee %d: no sample below"
+                          % (f["tier"], f["knee"]))
+                else:
+                    print("             %s knee %d: no sample above"
+                          % (f["tier"], f["knee"]))
     for note in rec["notes"]:
         print("  note:      %s" % note)
     return 0
