@@ -461,6 +461,17 @@ function lineChart(opts) {
       '" text-anchor="middle" font-size="11" fill="#57606a">c' +
       esc(x) + "</text>";
   });
+  /* axis units live ON the axes: a titled card is scrolled away by the time
+     the eye reaches an axis, and a bare 15,000 answers to nobody */
+  if (opts.yUnit) {
+    const cy = (m.t + H - m.b) / 2;
+    out += '<text transform="rotate(-90 13 ' + cy.toFixed(1) + ')" x="13" y="' +
+      cy.toFixed(1) + '" text-anchor="middle" font-size="11">' +
+      esc(opts.yUnit) + "</text>";
+  }
+  if (opts.xUnit) out += '<text x="' + ((m.l + W - m.r) / 2).toFixed(1) +
+    '" y="' + (H - 6) + '" text-anchor="middle" font-size="11">' +
+    esc(opts.xUnit) + "</text>";
   (opts.series || []).forEach((ser) => {
     const dash = ser.dash ? ' stroke-dasharray="' + ser.dash + '"' : "";
     let d = "", pen = false;
@@ -847,19 +858,20 @@ function capLeak(cell, prof) {
   });
   return n;
 }
+const X_UNIT_CONC = "并发 C（一波同时装载的行数）";
 const CAP_METRICS = [
   { key: "agg_tps", head: "1. 总 tokens/s（prefill + decode，wall 口径）",
-    fmt: fmtTps, log: false, height: 300 },
+    fmt: fmtTps, log: false, height: 300, unit: "tokens/s" },
   { key: "prefill_tps_wall", head: "2. prefill tokens/s（wall 口径）",
-    fmt: fmtTps, log: false, height: 300 },
+    fmt: fmtTps, log: false, height: 300, unit: "tokens/s" },
   { key: "decode_tps_wall", head: "3. decode tokens/s（wall 口径，整波合计）",
-    fmt: fmtTps, log: false, height: 300 },
+    fmt: fmtTps, log: false, height: 300, unit: "tokens/s" },
   { key: "ttft_mean_ms", head: "4. 每请求 TTFT（首 token 时延，对数轴）",
-    fmt: fmtDur, log: true, height: 320 },
+    fmt: fmtDur, log: true, height: 320, unit: "ms" },
   { key: "tpot_mean_ms", head: "5. 每请求 TPOT（ms/token，对数轴）",
-    fmt: fmtMs, log: true, height: 300 },
+    fmt: fmtMs, log: true, height: 300, unit: "ms/token" },
   { key: "wall_s", head: "6. 完成所有请求的时间（该轮派发 → 全部结束，对数轴）",
-    fmt: fmtSpan, log: true, height: 300 },
+    fmt: fmtSpan, log: true, height: 300, unit: "s（秒）" },
 ];
 
 const CLIENT_TIMEOUT_S = 3600;  // kvpress's default; payload may override
@@ -949,6 +961,7 @@ function capRender(runs) {
       if (!series.length) return;
       charts.push("<h4>" + esc(met.head) + "</h4>" +
         chartBlock(xs, series, { log: met.log, yFmt: met.fmt,
+                                 yUnit: met.unit, xUnit: X_UNIT_CONC,
                                  height: met.height }) +
         capTable(runs, xs, wid, met.key, met.fmt,
                  met.key === "ttft_mean_ms"));
@@ -973,6 +986,7 @@ function capRender(runs) {
     if (hs.length) {
       hits = "<h4>7. 全命中请求占比</h4>" +
         chartBlock(xs, hs, { floor: 0, yFmt: (v) => v.toFixed(0) + "%",
+                             yUnit: "占比（%）", xUnit: X_UNIT_CONC,
                              height: 250 }) +
         "<h4>全命中请求 / 请求</h4><table><thead><tr><th>系列</th>" +
         xs.map((c) => "<th>c" + c + "</th>").join("") +
@@ -1130,9 +1144,11 @@ function benRender(runs) {
     if (!ttft.length) return;
     out.push("<h3>" + esc(f.label) + "</h3>" +
       "<h4>每请求 TTFT（对数轴）</h4>" +
-      chartBlock(uniq, ttft, { log: true, yFmt: fmtDur, height: 320 }) +
+      chartBlock(uniq, ttft, { log: true, yFmt: fmtDur, yUnit: "ms",
+                               xUnit: X_UNIT_CONC, height: 320 }) +
       "<h4>每请求 decode 速度</h4>" +
       chartBlock(uniq, tps, { yFmt: (v) => v.toFixed(0) + " tok/s",
+                              yUnit: "tok/s", xUnit: X_UNIT_CONC,
                               height: 240 }));
 
     ["ttft", "gain"].forEach((kind) => {
