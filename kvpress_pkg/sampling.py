@@ -63,7 +63,45 @@ def review(user_points: Sequence[int],
             out.append({"tier": tier, "kind": "below", "knee": hi})
         if not any(p >= hi + 1 for p in pts):
             out.append({"tier": tier, "kind": "above", "knee": hi})
+    # the tail is a guarantee too, not a stylistic choice: the recommended
+    # ladder always ends with >=3 geometric probes past the LAST finite
+    # knee -- that is what makes the beyond-the-knee slope measurable.  A
+    # ladder with nothing above the knee already gets the "above" finding;
+    # this one grades the thin case (some tail, but too few to see a trend).
+    finite = [(t, iv) for t, iv in rec["benefit_intervals"].items()
+              if iv and iv[1] is not None]
+    if finite:
+        last_tier, last_iv = finite[-1]
+        knee = last_iv[1]
+        need = min(3, sum(1 for p in rec["concurrency"] if p > knee))
+        have = sum(1 for p in pts if p > knee)
+        if need and 0 < have < need:
+            out.append({"tier": last_tier, "kind": "tail", "knee": knee,
+                        "need": need, "have": have})
     return out
+
+
+def guarantees(user_points: Sequence[int],
+               rec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """What a PASSED review actually checked, per finite benefit interval:
+    points inside the band, points on both sides of the knee, and (last
+    tier only) the thickness of the tail past the last knee.  Callers print
+    this next to their "ok" so a pass reads as "the guarantees are covered",
+    never as "identical to the recommended points" -- a hand-rolled ladder
+    passes by covering the same ground, not by copying the ladder."""
+    pts = sorted(int(p) for p in user_points)
+    rows: List[Dict[str, Any]] = []
+    for tier, iv in rec["benefit_intervals"].items():
+        if not iv or iv[1] is None:
+            continue
+        lo, hi = iv
+        rows.append({"tier": tier, "band": [lo, hi],
+                     "inside": [p for p in pts if lo <= p <= hi],
+                     "bracket": [sum(1 for p in pts if p <= hi - 1),
+                                 sum(1 for p in pts if p >= hi + 1)]})
+    if rows:
+        rows[-1]["tail"] = sum(1 for p in pts if p > rows[-1]["band"][1])
+    return rows
 
 
 def footprint(prompt: int, decode: int, turns: int = 1,

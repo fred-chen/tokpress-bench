@@ -13,7 +13,7 @@ from .adaptors import ADAPTORS
 from .control import ACTION_HELP, SUPPORTED_ACTIONS, run_control
 from .mooncake import BenchError
 from .detect import DetectionError, detect, load_detection
-from .sampling import recommend, review
+from .sampling import guarantees, recommend, review
 from .run import (analyze_result, empty_experiment, load_experiment, run_experiment, validate_experiment)
 
 TOP_HELP = """usage: kvpress <command> [options]
@@ -368,7 +368,8 @@ def detect_main(args: argparse.Namespace) -> int:
                   file=sys.stderr)
             return 2
         rec["review"] = {"concurrency": sorted(planned),
-                         "findings": review(planned, rec)}
+                         "findings": review(planned, rec),
+                         "guarantees": guarantees(planned, rec)}
     elif getattr(args, "concurrency", None):
         print("detect: --concurrency grading needs a geometry "
               "(--prompt-tokens/--decode-tokens)", file=sys.stderr)
@@ -470,8 +471,16 @@ def detect_main(args: argparse.Namespace) -> int:
     rv = rec.get("review")
     if rv:
         if not rv["findings"]:
-            print("  review     %s satisfies the same guarantees"
-                  % ",".join(str(p) for p in rv["concurrency"]))
+            gsum = "; ".join(
+                "%s band %d-%d: %d inside, %d/%d around knee %d%s"
+                % (r["tier"], r["band"][0], r["band"][1], len(r["inside"]),
+                   r["bracket"][0], r["bracket"][1], r["band"][1],
+                   ", tail %d past last knee" % r["tail"]
+                   if "tail" in r else "")
+                for r in (rv.get("guarantees") or []))
+            print("  review     %s satisfies the same guarantees%s"
+                  % (",".join(str(p) for p in rv["concurrency"]),
+                     " (%s)" % gsum if gsum else ""))
         else:
             print("  review     %s:" % ",".join(str(p)
                                                 for p in rv["concurrency"]))
@@ -483,9 +492,13 @@ def detect_main(args: argparse.Namespace) -> int:
                 elif f["kind"] == "below":
                     print("             %s knee %d: no sample below"
                           % (f["tier"], f["knee"]))
-                else:
+                elif f["kind"] == "above":
                     print("             %s knee %d: no sample above"
                           % (f["tier"], f["knee"]))
+                else:
+                    print("             %s knee %d: only %d tail probe(s) "
+                          "past it, want >=%d"
+                          % (f["tier"], f["knee"], f["have"], f["need"]))
     for note in rec["notes"]:
         print("  note:      %s" % note)
     return 0

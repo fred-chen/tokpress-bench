@@ -1462,7 +1462,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                           ("storage", "后端不上报总量")):
             tok = args.caps.get("%s_tokens" % tier)
             A(lines, "| %s | %s | %s |"
-                % (tier, "unbounded (backend does not report)" if tok is None
+                % (tier, "未上报（无此层或开放段）" if tok is None
                    else _thousands(tok), src))
         A(lines, "")
     else:
@@ -3462,9 +3462,27 @@ def _ladder_issues_zh(findings):
                              f["need"]))
         elif f["kind"] == "below":
             issues.append("%s 拐点 %d 之前没有样本" % (f["tier"], f["knee"]))
-        else:
+        elif f["kind"] == "above":
             issues.append("%s 拐点 %d 之后没有样本" % (f["tier"], f["knee"]))
+        else:
+            issues.append("%s 拐点 %d 之外只有 %d 个降段样本（建议 ≥%d，"
+                          "否则看不到越界后的劣化斜率）"
+                          % (f["tier"], f["knee"], f["have"], f["need"]))
     return issues
+
+
+def _guarantees_zh(rows):
+    """What a passed review verified -- printed so the ✓ enumerates its
+    guarantees instead of reading like "equals the recommended ladder"."""
+    parts = []
+    for r in rows:
+        seg = "%s 区间 %d-%d 内 %d 点（拐点上下 %d/%d）" % (
+            r["tier"], r["band"][0], r["band"][1], len(r["inside"]),
+            r["bracket"][0], r["bracket"][1])
+        if "tail" in r:
+            seg += "，最后拐点外降段 %d 点" % r["tail"]
+        parts.append(seg)
+    return " · ".join(parts)
 
 
 def _log_recommended_ladders(args) -> None:
@@ -3501,11 +3519,13 @@ def _log_recommended_ladders(args) -> None:
                    sat["host"] if sat["host"] is not None else "--",
                    "∞" if bands.get("storage") else "未挂载",
                    ",".join(str(p) for p in rec["concurrency"])))
-            issues = _ladder_issues_zh(
-                (rec.get("review") or {}).get("findings") or [])
+            rv = rec.get("review") or {}
+            issues = _ladder_issues_zh(rv.get("findings") or [])
+            gsum = _guarantees_zh(rv.get("guarantees") or [])
             log("#     本次 %s：%s"
                 % (",".join(str(c) for c in args.concurrency),
-                   "与推荐保证一致 ✓" if not issues
+                   ("保证达标 ✓（指逐条满足推荐的采样保证，不要求与推荐"
+                    "点逐点相同）：" + gsum) if not issues
                    else "；".join(issues)))
     finally:
         if replay:
@@ -3527,7 +3547,7 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
     log("# capacity : %s" % args.capacity_source)
     for tier in ("device", "host", "storage"):
         tok = args.caps.get("%s_tokens" % tier)
-        log("#   %-8s %s tokens" % (tier, "unbounded (backend does not report)"
+        log("#   %-8s %s tokens" % (tier, "未上报（无此层或开放段）"
                                     if tok is None else _thousands(tok)))
     custom = [w for w in args.workloads.values() if not w["scenario"]]
     log("# coverage   : %s" % (

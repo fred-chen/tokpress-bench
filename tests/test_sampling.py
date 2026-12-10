@@ -135,10 +135,16 @@ def test_review_grades_a_ladder_against_the_same_guarantees():
         {"tier": "host", "kind": "interval", "lo": 25, "hi": 73,
          "need": 3, "have": 1},
         {"tier": "host", "kind": "above", "knee": 73}]
-    # the recommended ladder passes its own exam; a coarse one with both
-    # flanks and three points per band passes too
+    # the recommended ladder passes its own exam
     assert review(rec["concurrency"], rec) == []
-    assert review([1, 12, 23, 40, 50, 72, 74, 120], rec) == []
+    # a coarse ladder with both flanks and three points per band but only
+    # two probes (74, 120) past the last knee 73: graded -- two points on
+    # the open tail cannot show a slope (this gap is what the tail
+    # guarantee closed)
+    assert review([1, 12, 23, 40, 50, 72, 74, 120], rec) == [
+        {"tier": "host", "kind": "tail", "knee": 73, "need": 3, "have": 2}]
+    # the same ladder with three tail probes passes
+    assert review([1, 12, 23, 40, 50, 72, 74, 120, 160, 200], rec) == []
 
 
 # ------------------------------------------------------------ CLI wiring ----
@@ -216,3 +222,38 @@ def test_cli_detect_reviews_a_planned_ladder(monkeypatch, capsys):
                                     "--concurrency", "1,x"])
     assert detect_main(ns) == 2
     assert "integers" in capsys.readouterr().err
+
+
+# ---- the tail is a graded guarantee, and a pass says WHAT it verified ------
+
+def _g1_rec():
+    """g1-shaped recommend: device only, knee at 4 (footprint 57,400)."""
+    from kvpress_pkg.sampling import recommend
+    return recommend({"device_tokens": 262144, "host_tokens": None,
+                      "storage_total_tokens": None}, 56000, 700, turns=2)
+
+
+def test_review_grades_thin_tail_but_not_a_passing_one():
+    from kvpress_pkg.sampling import review
+    rec = _g1_rec()
+    # the ladder the operator actually ran on the live box: 6 points past
+    # knee 4 -- covering the tail guarantee, so NO finding may fire even
+    # though the points differ wildly from 1,3,4,5,6,10
+    assert review([1, 3, 4, 5, 11, 12, 13, 18, 30], rec) == []
+    # a tail with one probe cannot show a slope: graded
+    assert review([1, 3, 4, 5], rec) == [
+        {"tier": "device", "kind": "tail", "knee": 4, "need": 3, "have": 1}]
+    # nothing above the knee at all: that is the "above" finding's job,
+    # the tail check must not fire on top of it
+    assert review([1, 3, 4], rec) == [{"tier": "device", "kind": "above",
+                                       "knee": 4}]
+
+
+def test_guarantees_summary_enumerates_a_pass():
+    from kvpress_pkg.sampling import guarantees, review
+    rec = _g1_rec()
+    plan = [1, 3, 4, 5, 11, 12, 13, 18, 30]
+    assert review(plan, rec) == []
+    g = guarantees(plan, rec)
+    assert g == [{"tier": "device", "band": [1, 4], "inside": [1, 3, 4],
+                  "bracket": [2, 6], "tail": 6}]

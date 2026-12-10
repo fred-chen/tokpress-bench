@@ -2763,7 +2763,7 @@ def test_dry_plan_can_ask_the_engine_instead_of_the_stale_cache(
     assert cs.main(list(argv)) == 0
     stale = capsys.readouterr()
     # yesterday's cache says there is no L2 at all -- the plan rides it
-    assert "unbounded (backend does not report)" in stale.out
+    assert "未上报（无此层或开放段）" in stale.out
 
     class P:
         returncode = 0
@@ -3029,7 +3029,7 @@ def test_dry_plan_recommends_a_ladder_and_grades_yours(tmp_path, monkeypatch,
                     "coding", "--concurrency",
                     "1,11,12,13,26,27,28,34,41"]) == 0
     out2 = capsys.readouterr().out
-    assert "与推荐保证一致 ✓" in out2
+    assert "保证达标 ✓" in out2
 
 
 def test_dry_plan_shows_the_rounds_it_will_send(tmp_path, monkeypatch,
