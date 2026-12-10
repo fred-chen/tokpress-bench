@@ -244,9 +244,13 @@ purge、整链重跑（最多 3 次尝试），修不干净就带 ⚠ 标记把�
 算出每层的饱和并发 `K_tier = floor(safety × 累计容量 ÷ 末轮足迹)`（足迹 =
 三段式模型的末轮前缀 + 本轮回吐，与报告 §0 的 K 线同源），并给出推荐并发梯
 子：**每层收益区间 (K_前一层, K_该层] 内至少 3 个点、每个饱和点前后各一个**
-（拐点两侧都有样本才能看出斜率），最后一个有限饱和点之后再加一个退化探针。
-L3 不上报容量时不编造拐点，只留说明。`--json` 里整段在 `recommend` 键下，
-`concurrency` 列表可直接喂 `--concurrency`。
+（拐点两侧都有样本才能看出斜率），最后一个有限饱和点之后**仍保持至少 3 个
+递远探针**（退化段的斜率也要量得出来）。L3 不经 `/server_info` 上报容量：
+引擎若挂着 mooncake，就用它自己的 `global_segment_size` 配引擎实测的每
+token 字节数（`hicache_size ↔ host_tokens`）折算出**标注为 estimated 的
+拐点**（`recommend.estimated` 列出估值层）；连折算依据都没有时不编造拐点，
+开区间 `(K_host, ∞)` 照撒 ≥3 个几何探针，note 说明。`--json` 里整段在
+`recommend` 键下，`concurrency` 列表可直接喂 `--concurrency`。
 
 ```
 # 先让 detect 按引擎现状给一条推荐梯子
