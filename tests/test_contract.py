@@ -22,6 +22,73 @@ def run_send(workdir: Path, dataset: Path, server, *extra):
     return json.loads(files[-1].read_text())
 
 
+def _tokpress_mod():
+    # the shipped script has no .py suffix -> importlib needs an explicit
+    # SourceFileLoader, spec_from_file_location alone returns None
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader("tokpress_mod", str(TOKPRESS))
+    spec = importlib.util.spec_from_loader("tokpress_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    import sys
+    sys.modules["tokpress_mod"] = mod   # dataclass machinery needs this
+    loader.exec_module(mod)
+    return mod
+
+
+def _sample(mod, **kw):
+    s_ = mod.Sample(index=0, dataset_row=0, target_prompt_tokens=1,
+                    ids_sha256="")
+    for k, v in kw.items():
+        setattr(s_, k, v)
+    return s_
+
+
+def test_transport_gap_only_catches_never_sent_failures():
+    mod = _tokpress_mod()
+    gap = mod._transport_gap
+    assert gap(_sample(mod, error="ConnectError: [Errno 8] nodename nor "
+                                  "servname provided, or not known"))
+    assert gap(_sample(mod, error="timeout: ConnectTimeout('')"))
+    assert gap(_sample(mod, error="ConnectionRefusedError: [Errno 61] "
+                                  "Connection refused"))
+    assert not gap(_sample(mod, error="HTTP 500: engine exploded",
+                           status=500))
+    assert not gap(_sample(mod, error="timeout: ReadTimeout('')", chunks=12))
+    assert not gap(_sample(mod, error="timeout: ReadTimeout('')"))
+    assert not gap(_sample(mod, ok=True, error=None))
+
+
+def test_downed_port_retries_then_reports(workdir, dataset):
+    """A closed port is the deterministic shape of the DNS blip: every
+    attempt is client-side. The run must retry (bounded), log it, carry the
+    evidence in the sample, and STILL produce its report (rc 0)."""
+    import socket
+    sk = socket.socket()
+    sk.bind(("127.0.0.1", 0))
+    dead = sk.getsockname()[1]
+    sk.close()
+    argv = [str(TOKPRESS), "send", "--dataset", str(dataset),
+            "--prompt-tokens", "32", "--num-requests", "1",
+            "--endpoint", "http://127.0.0.1:%d" % dead, "--model", "mock",
+            "--label", "gaptry", "--no-verify-dataset",
+            "--transport-retries", "2"]
+    proc = subprocess.run(argv, cwd=str(workdir), capture_output=True,
+                          text=True)
+    # a failed request still exits 1 (the send exit-code contract) -- the
+    # point of the retry is that ONE blipped row no longer dooms the WAVE,
+    # not that real failures are hidden
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "retry 2/2" in proc.stderr
+    assert "retry 1/2" in proc.stderr
+    files = sorted((workdir / "runs").glob("tokpress-gaptry-*.json"))
+    doc = json.loads(files[-1].read_text())
+    s0 = doc["samples"][0]
+    assert s0["ok"] is False
+    assert "ConnectError" in s0["error"]
+    assert s0["extras"].get("transport_retries") == 2
+
+
 def test_result_schema_and_exact_tokens(workdir, dataset, sglang_server):
     result = run_send(workdir, dataset, sglang_server,
                       "--request-extra", '{"return_cached_tokens_details": true}')

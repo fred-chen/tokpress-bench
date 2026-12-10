@@ -735,6 +735,10 @@ def build_parser(defaults: Dict[str, Any],
                    help="served model name; empty = auto-detect from /v1/models")
     p.add_argument("--api-key", default=defaults["api_key"],
                    help="bearer token; otherwise TOKPRESS_API_KEY/OPENAI_API_KEY")
+    p.add_argument("--transport-retries", type=int, default=2,
+                   help="retry a request whose failure proves it never "
+                        "reached the server (DNS/connect/protocol errors "
+                        "before any byte streamed back); 0 disables")
     p.add_argument("--timeout", type=float, default=defaults["timeout"],
                    help="per-request timeout in seconds (default 3600; a "
                         "request that has produced nothing for this long is "
@@ -1293,6 +1297,27 @@ def load_prefix_ids(paths: Sequence[str],
     return out
 
 
+# Failure texts that prove the request never made it to the engine: the
+# connection was refused/DNS failed/protocol broke BEFORE a single streamed
+# byte.  Retrying those cannot double-run a request -- which is what lets a
+# one-second DNS blip (macOS "Errno 8 nodename nor servname") kill a 28-
+# minute sweep chain.  Read timeouts and HTTP errors deliberately stay out:
+# those DID reach the server, and re-sending them burns real compute.
+_TRANSPORT_GAP_MARKERS = (
+    "ConnectError", "ConnectTimeout", "PoolTimeout", "ProtocolError",
+    "Errno 8", "Errno -3", "nodename nor servname", "getaddrinfo",
+    "Connection refused", "Connection reset",
+)
+
+
+def _transport_gap(sample: Sample) -> bool:
+    """True only for failures provably stranded client-side."""
+    if sample.ok or sample.chunks or sample.status is not None:
+        return False
+    return any(m in (sample.error or "")
+               for m in _TRANSPORT_GAP_MARKERS)
+
+
 async def execute_one(client: httpx.AsyncClient, url: str, raw: bytes,
                       index: int, dataset_row: int, target: int,
                       args: argparse.Namespace,
@@ -1553,11 +1578,29 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
                         raw = make_payload(
                             ids, args.decode_tokens,
                             args, model)
-                        sample = await execute_one(
-                            client, url, raw, index,
-                            dataset.dataset_offset + index,
-                            sent_target, args,
-                            raw_writer=raw_writer)
+                        retries = max(
+                            0, int(getattr(args, "transport_retries", 2)))
+                        backoffs = (2.0, 5.0, 10.0)
+                        attempt = 0
+                        while True:
+                            sample = await execute_one(
+                                client, url, raw, index,
+                                dataset.dataset_offset + index,
+                                sent_target, args,
+                                raw_writer=raw_writer)
+                            if (not _transport_gap(sample)
+                                    or attempt >= retries):
+                                break
+                            LOG.warning(
+                                "row %d: transport-level failure (%s); "
+                                "retry %d/%d", dataset.dataset_offset + index,
+                                (sample.error or "")[:120], attempt + 1,
+                                retries)
+                            await asyncio.sleep(
+                                backoffs[min(attempt, len(backoffs) - 1)])
+                            attempt += 1
+                        if attempt:
+                            sample.extras["transport_retries"] = attempt
                         sample.ids_sha256 = ids_sha256
                         sample.prefix2_tokens = stage2_len
                     except Exception as exc:

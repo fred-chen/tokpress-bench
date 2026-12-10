@@ -79,6 +79,7 @@ tokpress **不知道**引擎是 SGLang 还是 vLLM，不做缓存分层判断，
   预热波留在缓存里的是它**最后触碰**的尾部行；记录波若升序入场，前排未命中的
   行会现场重算，其写入按 LRU 把还没入场的尾部热行挤掉——升序 30 行在纯 HBM
   引擎实测 0/30 命中，降序先收驻留尾部 |
+| `--transport-retries` | `2`：重试**确定从未到达服务器**的失败（DNS 解析失败/连接被拒/连接超时，且未收到任何流式字节）——重试绝无重复执行之虞，一次网络抖动不再报废整波（c20 曾因 22ms 的 DNS 瞬断丢一行 ids 断送 28 分钟的链）。HTTP 错误与读超时不重试（已消耗服务端算力）；`0` 关闭 |
 | `--record-output-ids[=FILE]` | 把引擎生成的 ids 记进结果（`output_ids`）；completions 协议下自动带 `return_token_ids`（sglang 字段）。给 `=FILE` 时还把 `{行号: ids}` 写到**这个确切路径**——下一轮直接 `--prefix-ids FILE`，不用去找带时间戳的结果文件（路径必须用 `=` 绑定） |
 | `--request-extra` | 附加请求体字段（JSON），可重复、深合并；引擎专属字段只走这里 |
 | `--capture-raw` | `none` / `first`（默认，存首尾事件+usage/sglext/meta_info）/ `all`（另写 `-events.jsonl.gz`） |
