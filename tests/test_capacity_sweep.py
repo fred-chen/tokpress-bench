@@ -1671,7 +1671,7 @@ def test_write_index_lists_capacity_runs(tmp_path, monkeypatch):
         encoding="utf-8"))
     listed = [r for r in catalogue["runs"] if r["file"] == "e2e-capacity-S1.json"]
     assert listed and listed[0]["series"] == "capacity"
-    # (the per-run page's link into the browser is covered in tests/test_viewer.py)
+    # (deep links into the browser are the printed serve_report URL)
 
 
 def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
@@ -1696,8 +1696,8 @@ def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
     assert cs.render_only(jp) == 0
     md = (tmp_path / "e2e-capacity-S9.md").read_text(encoding="utf-8")
     assert "## 0. 速览" in md
-    html = (tmp_path / "e2e-capacity-S9.html").read_text(encoding="utf-8")
-    assert "<svg" in html          # charts inlined, not just linked
+    # no per-run HTML any more: the viewer page is the only renderer
+    assert not (tmp_path / "e2e-capacity-S9.html").exists()
     assert (tmp_path / "capacity-index.html").is_file()
 
 
@@ -3146,8 +3146,9 @@ def test_run_label_is_part_of_every_output_file(tmp_path, monkeypatch):
     main = [g for g in got if g.stem.endswith("-a100-l1-2")]
     assert len(main) == 1 and len(got) == 2
     stem = main[0].stem
-    for ext in (".md", ".html"):
-        assert (tmp_path / (stem + ext)).is_file(), stem + ext
+    assert (tmp_path / (stem + ".md")).is_file()
+    # a run produces data (+ text archive), never a page of its own
+    assert not (tmp_path / (stem + ".html")).exists()
 
 
 def test_resume_updates_the_same_file_even_under_a_new_label(tmp_path,

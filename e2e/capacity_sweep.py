@@ -2295,31 +2295,6 @@ CMP_METRICS = (
 )
 
 
-def emit_html(stamp: str, md: str, out_md: Path,
-              out_json: Path) -> Path:
-    banner = (
-        '<div class="banner">'
-        '<a href="%s" download>下载 Markdown 报告</a>'
-        '<a href="%s" download>下载 JSON 数据</a>'
-        '<a href="./capacity-viewer.html?run=%s">在数据浏览器里打开'
-        '（可与其他运行对比）</a>'
-        '<a href="./capacity-index.html">容量报表中心</a>'
-        '</div>'
-        '<div class="meta">本页由 <code>http.server</code> 从 '
-        '<code>runs/</code> 提供服务 · 生成于 %s</div>'
-        % (out_md.name, out_json.name, out_json.name,
-           time.strftime("%Y-%m-%d %H:%M:%S")))
-    body = cb._inline_chart_imgs(cb.md_to_html(md), stamp)
-    doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
-           "<meta name=viewport content='width=device-width,initial-scale=1'>"
-           "<title>e2e capacity sweep — %s</title><style>%s</style></head>"
-           "<body>%s\n%s\n%s\n</body></html>"
-           % (stamp, cb.HTML_CSS, rs.switcher_bar("capacity"), banner, body))
-    path = out_md.with_suffix(".html")
-    path.write_text(doc, encoding="utf-8")
-    return path
-
-
 def write_index(stamp: str) -> Path:
     """Refresh the catalogue and this series' page (runs/capacity-index.html).
 
@@ -2474,9 +2449,8 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
             % out_json.stem)
     out_md = out_json.with_suffix(".md")
     out_md.write_text(md, encoding="utf-8")
-    emit_html(stamp, md, out_md, out_json)
     index = write_index(stamp)
-    log("[capacity] report : %s" % out_md.with_suffix(".html"))
+    log("[capacity] report : %s" % out_md)
     log("[capacity] data   : %s" % out_json)
     log("[capacity] centre : %s" % index)
     log("[capacity] home   : %s  (文件索引：点一行进对应页面)"
@@ -3021,10 +2995,8 @@ def render_only(json_path: Path) -> int:
     out_json = json_path
     out_md = json_path.with_suffix(".md")
     out_md.write_text(md, encoding="utf-8")
-    emit_html(stamp, md, out_md, out_json)
     write_index(stamp)
     log("[capacity] re-rendered: %s" % out_md)
-    log("[capacity] re-rendered: %s" % out_md.with_suffix(".html"))
     return 0
 
 
@@ -3360,13 +3332,14 @@ def run_stem(stamp: str, label: Optional[str] = None,
 
 
 def serve_report(stamp: str, args) -> Optional[int]:
-    """Same detached http.server as the cache-benefit series: its probe
-    page answers from the shared runs/ root, so an already-running report
-    server is reused and both centres come up on one port."""
+    """Same detached report server as the cache-benefit series.  The printed
+    URL is a DEEP LINK into the viewer (`capacity-index.html?run=<file>`):
+    a finished sweep owns data, not a page -- one browser page draws every
+    run and lets several sit on the same chart."""
     stem = run_stem(stamp, getattr(args, "run_label", None),
                     getattr(args, "out_stem", None))
-    return cb.serve_report(RUNS, stem + ".html", args.serve_port,
-                           not args.no_serve)
+    return cb.serve_report(RUNS, "capacity-index.html?run=%s.json" % stem,
+                           args.serve_port, not args.no_serve)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

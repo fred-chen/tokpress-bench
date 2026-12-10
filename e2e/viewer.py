@@ -1,11 +1,13 @@
 """Shared data/presentation split for the two e2e report series.
 
-The generated `e2e-*.html` pages are frozen snapshots: markdown converted on
-the server, charts baked into SVG files.  That is right for an archive and
-wrong for exploring -- comparing runs used to mean regenerating a report on
-the server, and a run that appeared after the page was written was invisible
-to it.  (The server-side `--compare` route has been removed: the page IS the
-comparator.)
+There used to be one frozen `e2e-*.html` per run: markdown converted on the
+server, charts baked into SVG.  A snapshot is fine as an archive but useless
+for exploring -- comparing runs meant regenerating a report server-side, and a
+run that appeared after a page was written stayed invisible to it.  Both work-
+arounds are gone: `--compare` was removed (the page IS the comparator) and
+per-run HTML emission too, so a run is now pure data and THIS page is the only
+renderer.  Old per-run pages still open if they are on disk; nothing new
+writes them.
 
 This module carries only the PRESENTATION.  The page it writes contains no run
 data at all: it starts empty, lists whatever payloads the catalogue knows about,

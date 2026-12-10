@@ -8,7 +8,7 @@
 切换按钮与历史表渲染。
 """
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import html as html_mod
 import json
 import time
@@ -159,81 +159,6 @@ def capacity_pointer(runs_dir: Path) -> str:
                " · ⚠%d" % bad if bad else ""))
 
 
-def capacity_history_table(runs_dir: Path) -> str:
-    """History table for the capacity centre page (new → old)."""
-    runs = collect_capacity(runs_dir)
-    if not runs:
-        return ("<p>（暂无历史报告——跑一次 <code>capacity_sweep.py</code> "
-                "就会出现在这里）</p>")
-    rows = []
-    for r in runs:
-        if r["html"].is_file():
-            view = '<a href="%s">HTML</a>' % html_mod.escape(r["html"].name)
-        elif r["md"].is_file():
-            view = '<a href="%s">MD</a>' % html_mod.escape(r["md"].name)
-        else:
-            view = "—"
-        dl = []
-        if r["md"].is_file():
-            dl.append('<a href="%s" download>md</a>'
-                      % html_mod.escape(r["md"].name))
-        if r["json"].is_file():
-            dl.append('<a href="%s" download>json</a>'
-                      % html_mod.escape(r["json"].name))
-        gate = "—" if not r["cells"] else (
-            "⚠ %d/%d 格标记" % (r["flagged"], r["cells"]) if r["flagged"]
-            else "✅ %d 格" % r["cells"])
-        rows.append("<tr><td>%s</td><td><code>%s</code></td><td>%s</td>"
-                    "<td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
-                    % (html_mod.escape(r["stamp"]),
-                       html_mod.escape(str(r["endpoint"])),
-                       html_mod.escape(r["scenarios"]),
-                       html_mod.escape(r["concurrency"]),
-                       gate, view, " ".join(dl) or "—"))
-    return ("<table><thead><tr><th>运行 (stamp)</th><th>endpoint</th>"
-            "<th>场景</th><th>并发</th><th>门禁/标记</th><th>查看</th>"
-            "<th>下载</th></tr></thead><tbody>%s</tbody></table>"
-            % "".join(rows))
-
-
-def write_center(runs_dir: Path, *, css: str, title: str, heading: str,
-                 intro: str, active: str, current_stamp: str,
-                 inline: Callable[[str], str]) -> Path:
-    """A report centre page: switcher, latest run inlined, full history.
-
-    The latest capacity run's markdown is converted and passed through
-    ``inline(md_html_body)``, which rewrites relative chart <img> tags to
-    inline SVG (each caller passes its own _inline_chart_imgs).  A run
-    whose files cannot be read degrades to the history table alone.
-    """
-    body = ""
-    runs = collect_capacity(runs_dir)
-    md = runs_dir / ("%s%s.md" % (CAPACITY_PREFIX, current_stamp))
-    if current_stamp == "-" and runs:
-        md = runs[0]["md"]
-    if md.is_file():
-        try:
-            body = inline(md_html(md.read_text(encoding="utf-8")))
-        except Exception:                            # noqa: BLE001
-            body = ""
-    doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
-           "<meta name=viewport content='width=device-width,initial-scale=1'>"
-           "<title>%s</title><style>%s</style></head>"
-           "<body>%s<h1>%s</h1>"
-           '<div class="meta">%s · 服务器根目录 <code>runs/</code> · 生成于 %s'
-           "</div>"
-           "<h2>最近一次运行：%s</h2>%s"
-           "<h2>历史结果（新 → 旧）</h2>%s"
-           "</body></html>"
-           % (html_mod.escape(title), css, switcher_bar(active),
-              html_mod.escape(heading), intro,
-              time.strftime("%Y-%m-%d %H:%M:%S"),
-              html_mod.escape((runs[0]["stamp"] if runs else current_stamp)),
-              body,
-              capacity_history_table(runs_dir)))
-    path = runs_dir / "capacity-index.html"
-    path.write_text(doc, encoding="utf-8")
-    return path
 
 
 # ------------------------------------------------------- engine / detect --
@@ -453,14 +378,3 @@ def find_detection(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             if d:
                 return d
     return None
-
-
-def md_html(md_text: str) -> str:
-    """Markdown → HTML without importing the sibling script (kept lazy so
-    this module stays import-cheap and cycle-free)."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "cache_benefit", Path(__file__).resolve().parent / "cache_benefit.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)                       # type: ignore
-    return mod.md_to_html(md_text)

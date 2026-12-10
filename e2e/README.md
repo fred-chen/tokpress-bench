@@ -2,7 +2,8 @@
 
 系列脚本：每个都是**黑盒**——只通过 `./kvpress` / `./tokpress` CLI 驱动真实
 推理引擎端点（不 import kvpress 内部模块，内部重构不影响它们），
-产出控制台摘要 + `runs/e2e-<name>-<stamp>.md/.json/.html` 三件套报告。
+产出控制台摘要 + 数据文件 `runs/e2e-<name>-<stamp>.json`（外加 `.md` 文本
+存档与按场景切面）；展示统一走观察器页，**每次运行不再生成单独的 HTML**。
 
 ## #1 `cache_benefit.py` — 缓存层收益阶梯（TTFT + 端到端吞吐）
 
@@ -44,17 +45,17 @@ L3（Mooncake）全部 KV 键清空，因此重算轮是**真冷**，同一批 d
 ./e2e/cache_benefit.py --config ... --layers host,storage                   # 子集
 ```
 
-**HTML 汇报与报告中心**：跑完后自动生成同名 `.html`（总览矩阵、收益表、
-吞吐表、证据链的深色/自适应页面）+ 刷新 `runs/index.html` **报告中心**，
-并以 `python3 -m http.server --bind 0.0.0.0`（默认端口 8388，`--serve-port`
-可改，`--no-serve` 关闭）在 `runs/` 上起一个**脱离脚本存活**的报告服务器：
+**报告中心与观察器**：跑完刷新 `runs/index.html` **报告中心**与各系列观察器
+页，并以自带的 `e2e/report_server.py`（`http.server` 子类；目录请求按磁盘现况
+即时重建，手删/改名数据文件后刷新即真实；默认端口 8388，`--serve-port` 可改，
+`--no-serve` 关闭）在 `runs/` 上起一个**脱离脚本存活**的报告服务器：
 
-- **`http://<host>:8388/` = 报告中心**：最近一次运行整页内嵌（含本次
-  md/json 下载按钮与独立页链接），下方是**历史结果表**（新 → 旧）：每次
-  运行的 stamp、endpoint、扫描参数（len×conc×dec）、repeats、归属门禁
-  状态（✅ n/n 或 ⚠ 失败轮数）、查看（HTML/MD）与下载（md/json）链接
-  ——覆盖 cache-benefit 系列与其前身 ttft-benefit 的全部历史报告；
-- 每次运行自己的 `.html` 顶部有"返回报告中心"回链与本次产物下载按钮；
+- **`http://<host>:8388/` = 报告中心**：数据文件索引（一行一个运行，
+  最新在前，带排序/筛选），点一行进对应系列观察器页并预选该文件；
+- 每次运行不再产自己的 `.html`：跑完打印的查看 URL 就是观察器深链
+  （`capacity-index.html?run=<file>` / `cache-benefit.html?run=<file>`），
+  图表和表格全部由观察器页从 JSON 现场绘制；历史上的每场独立页仍可直接
+  访问文件路径，但已无入口引用，想清掉直接删即可；
 - **按场景的数据切面**：每次运行（以及每次 `--render-only` 重渲染）还会写
   `runs/e2e-capacity-<运行名>-<场景>.json`——每个负载一份、文件名含场景名，
   `cells` 只含该负载，`split_of` 指回正身 bundle。中心页把切面从列表里跳过，
@@ -102,10 +103,9 @@ TPOT/总时延；不触引擎，JSON 为事实源不改写）。
 - 一次可以选多个文件：**每个系列一种颜色**（同一部署的不同运行也会各自分到
   一种颜色），图例里能直接对上每条线。
   所以「这次和上次比」「有 L2 和没 L2 比」都不需要另行生成对比报表。
-- 静态的 `e2e-capacity-<stamp>.html` 仍作为存档产物保留，页首有
-  「在数据浏览器里打开（可与其他运行对比）」，链接是
-  `capacity-viewer.html?run=<file>` / `benefit-viewer.html?run=<file>`，
-  打开即预选该文件。
+- 一次运行只产数据（bundle json + 场景切面 + `.md` 文本存档与图表 svg）：
+  观察器页就是唯一渲染器，完成 URL 即深链
+  `capacity-index.html?run=<file>` / `cache-benefit.html?run=<file>`。
 - 必须走 `http.server`（根目录 `runs/`）：`fetch()` 同源，`file://` 打不开
   JSON。跑完脚本会自动起/复用服务器并打印地址。
 
@@ -555,7 +555,7 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
   | 首页 `/` | `index.html` | **按 e2e 脚本类型分类**，每个系列一张卡片：测什么、哪个脚本产出、共几次运行、最近一次的 stamp/endpoint/并发/负载/格数，以及进入中心页与直连最新明细（HTML/md/json） |
   | 首页 `/` | `index.html` | 数据文件索引：一行一个运行（默认最新在前，带排序/筛选），**点一行进对应系列页** |
   | 系列页 | `cache-benefit.html` · `capacity-index.html` | 该系列的数据浏览器：勾选一个或多个数据文件，同图对比 |
-  | 单份报告 | `e2e-<series>-<stamp>.html` | 单次运行的静态存档（图表 + 证据链） |
+  | 文本存档 | `e2e-<series>-<stamp>.md` | 单次运行的纯文本报告（引用图表 svg 与证据链）；展示层是系列观察器页，不再产每场独立 html |
   三层之间顶部共享同一组按钮（报告首页 · 缓存收益阶梯 · 缓存扩容性能，当前
   项高亮）。新增第三个 e2e 脚本只需在 `e2e/report_series.py` 的 `SERIES`
   加一条，切换按钮与首页的系列筛选自动出现（数据文件属于哪一类由 payload

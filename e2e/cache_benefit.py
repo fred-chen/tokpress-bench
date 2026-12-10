@@ -1824,92 +1824,6 @@ def _f0(v: Optional[float]) -> str:
 REPORT_SERVER_PORT = 8388
 
 
-def out_html_name(out_md: Path) -> str:
-    return out_md.name
-
-
-def md_to_html(md: str) -> str:
-    """Tiny deterministic Markdown subset -> HTML.  Covers exactly what
-    render_markdown emits: h1/h2, bullet lists, pipe tables, bold, inline
-    code.  No third-party deps (e2e stays stdlib-only)."""
-    out: List[str] = []
-    in_ul = False
-    in_table = False
-
-    def close_ul():
-        nonlocal in_ul
-        if in_ul:
-            out.append("</ul>")
-            in_ul = False
-
-    def close_table():
-        nonlocal in_table
-        if in_table:
-            out.append("</tbody></table>")
-            in_table = False
-
-    def inline(text: str) -> str:
-        esc = html_mod.escape(text, quote=False)
-        esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
-        esc = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", esc)
-        esc = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)",
-                     r'<a href="\2">\1</a>', esc)
-        return esc
-
-    for line in md.splitlines():
-        t = line.strip()
-        if not t:
-            close_ul(); close_table()
-            continue
-        m_img = re.fullmatch(r"!\[([^\]]*)\]\(([^)\s]+)\)", t)
-        if m_img:
-            close_ul(); close_table()
-            out.append('<figure style="margin:16px 0"><img class="chart" '
-                       'src="%s" alt="%s" style="max-width:100%%;'
-                       'height:auto"><figcaption class="meta">%s'
-                       '</figcaption></figure>'
-                       % (html_mod.escape(m_img.group(2), quote=True),
-                          html_mod.escape(m_img.group(1)),
-                          html_mod.escape(m_img.group(1))))
-            continue
-        if t.startswith("# "):
-            close_ul(); close_table()
-            out.append("<h1>%s</h1>" % inline(t[2:]))
-        elif t.startswith("#### "):
-            close_ul(); close_table()
-            out.append("<h4>%s</h4>" % inline(t[5:]))
-        elif t.startswith("### "):
-            close_ul(); close_table()
-            out.append("<h3>%s</h3>" % inline(t[4:]))
-        elif t.startswith("## "):
-            close_ul(); close_table()
-            out.append("<h2>%s</h2>" % inline(t[3:]))
-        elif t.startswith("- "):
-            close_table()
-            if not in_ul:
-                out.append("<ul>"); in_ul = True
-            out.append("<li>%s</li>" % inline(t[2:]))
-        elif t.startswith("|"):
-            close_ul()
-            cells = [c.strip() for c in t.strip("|").split("|")]
-            if all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
-                continue                      # separator row
-            if not in_table:
-                out.append("<table><thead><tr>"
-                           + "".join("<th>%s</th>" % inline(c)
-                                     for c in cells)
-                           + "</tr></thead><tbody>")
-                in_table = True
-            else:
-                out.append("<tr>" + "".join("<td>%s</td>" % inline(c)
-                                            for c in cells) + "</tr>")
-        else:
-            close_ul(); close_table()
-            out.append("<p>%s</p>" % inline(t))
-    close_ul(); close_table()
-    return "\n".join(out)
-
-
 HTML_CSS = """
 :root { color-scheme: light dark; }
 body { font: 15px/1.65 -apple-system, 'PingFang SC', 'Microsoft YaHei',
@@ -1961,19 +1875,6 @@ ul { padding-left: 22px; }
 """
 
 
-def _inline_chart_imgs(body: str, stamp: str) -> str:
-    """Replace <img class="chart" src="charts/..."> with the SVG content
-    inlined so the page cascade (and the SVG's own dark-mode <style>)
-    definitely applies in the web report."""
-    def _sub(m):
-        try:
-            svg = (RUNS / m.group(1)).read_text(encoding="utf-8")
-        except OSError:
-            return m.group(0)
-        return '<div class="chart">%s</div>' % svg
-    return re.sub(r'<img class="chart" src="([^"]+)"[^>]*>', _sub, body)
-
-
 def _load_viewer():
     """Sibling module, imported by path like report_series (no package)."""
     import importlib.util as _ilu
@@ -1987,34 +1888,6 @@ def _load_viewer():
 
 
 vw = _load_viewer()
-
-
-def emit_html(stamp: str, args, md: str, out_md: Path, out_json: Path,
-              served_name: str) -> Path:
-    banner = (
-        '<div class="banner">'
-        '<a href="%s" download>下载 Markdown 报告</a>'
-        '<a href="%s" download>下载 JSON 数据</a>'
-        '<a href="./benefit-viewer.html?run=%s">在数据浏览器里打开'
-        '（可与其他运行对比）</a>'
-        '<a href="./cache-benefit.html">返回本系列中心（缓存收益阶梯）</a>'
-        '</div>'
-        '<div class="meta">本页面与下载链接由 <code>http.server</code> 从 '
-        '<code>runs/</code> 目录提供服务；直接以文件打开时相对链接同样有效。'
-        '· 生成于 %s</div>' % (html_mod.escape(out_md.name),
-                               html_mod.escape(out_json.name),
-                               html_mod.escape(out_json.name),
-                               time.strftime("%Y-%m-%d %H:%M:%S")))
-    body = _inline_chart_imgs(md_to_html(md), stamp)
-    doc = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
-           "<meta name=viewport content='width=device-width,initial-scale=1'>"
-           "<title>e2e cache benefit — %s</title><style>%s</style></head>"
-           "<body>%s\n%s\n%s\n</body></html>"
-           % (stamp, HTML_CSS, report_series.switcher_bar("cache-benefit"),
-              banner, body))
-    path = out_md.with_suffix(".html")
-    path.write_text(doc, encoding="utf-8")
-    return path
 
 
 def collect_history(runs_dir: Path) -> List[Dict[str, Any]]:
@@ -2286,11 +2159,8 @@ def render_only(json_path: Path) -> int:
     md = render_markdown(stamp, args, cells, order)
     out_md = json_path.with_suffix(".md")
     out_md.write_text(md, encoding="utf-8")
-    out_html = emit_html(stamp, args, md, out_md, json_path,
-                         out_html_name(out_md))
     emit_index(RUNS, out_md, json_path)
     log("re-rendered: %s" % out_md)
-    log("re-rendered: %s" % out_html)
     return 0
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -2630,16 +2500,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                   for c in cells},
     }, ensure_ascii=False, indent=2, default=str))
 
-    out_html = emit_html(stamp, args, md, out_md, out_json,
-                         out_html_name(out_md))
     index_path = emit_index(RUNS, out_md, out_json)
-    port = serve_report(RUNS, out_html.name, args.serve_port,
-                        enabled=not args.no_serve)
+    port = serve_report(RUNS, "cache-benefit.html?run=%s" % out_json.name,
+                        args.serve_port, enabled=not args.no_serve)
 
     print(md)
     log("report: %s" % out_md)
     log("data:   %s" % out_json)
-    log("html:   %s" % out_html)
     log("index:  %s  (报告中心：最近一次 + 历史列表)" % index_path)
     if port:
         host = lan_ips()[0] if lan_ips() else "127.0.0.1"

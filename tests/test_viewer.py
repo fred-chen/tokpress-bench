@@ -207,36 +207,6 @@ def test_pages_work_over_the_report_server(runs):
         proc.wait(timeout=10)
 
 
-def test_per_run_pages_point_into_the_browser(runs):
-    """The archive snapshot keeps working, but gains a one-click hop into the
-    browser page with that file preselected."""
-    md = runs / "e2e-capacity-C1-a100-l1-l2.md"
-    jp = runs / "e2e-capacity-C1-a100-l1-l2.json"
-    md.write_text("# 报告\n", encoding="utf-8")
-    html = cs.emit_html("C1", "# 报告\n", md, jp).read_text(encoding="utf-8")
-    assert "capacity-viewer.html?run=e2e-capacity-C1-a100-l1-l2.json" in html
-
-    class _A:                      # the benefit emitter takes the parsed args
-        pass
-    bmd = runs / "e2e-cache-benefit-B1.md"
-    bjp = runs / "e2e-cache-benefit-B1.json"
-    bmd.write_text("# 报告\n", encoding="utf-8")
-    bjp.write_text(json.dumps(_benefit_payload()), encoding="utf-8")
-    args = _A()
-    args.layers = ["device", "host"]
-    args.concurrency_list = [1]
-    args.prompt_list = [56000]
-    args.decode_list = [700]
-    args.scenario_ids = ["coding"]
-    args.spec_labels = {}
-    args.repeats = 1
-    args.tier_threshold = None
-    args.tier_page = None
-    got = cb.emit_html("B1", args, "# 报告\n", bmd, bjp, "e2e-cache-benefit-B1.html")
-    assert "benefit-viewer.html?run=e2e-cache-benefit-B1.json" in got.read_text(
-        encoding="utf-8")
-
-
 def test_the_renderers_actually_draw_payloads(runs):
     """Not just syntax: run the page's own renderer over both payload kinds and
     assert it produces charts and tables. A runtime error here is exactly what
