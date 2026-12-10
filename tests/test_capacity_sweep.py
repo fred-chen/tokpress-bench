@@ -643,11 +643,10 @@ def test_allow_unproven_runs_anyway_and_flags_them(tmp_path, monkeypatch):
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
                   "--concurrency", "4", "--allow-unproven"])
     assert rc == 0
-    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
-                     .read_text(encoding="utf-8"))
+    jp = next(tmp_path.glob("e2e-capacity-*.json"))
+    doc = json.loads(jp.read_text(encoding="utf-8"))
     assert next(iter(doc["cells"].values()))["unproven"] == 4
-    md = (tmp_path / ("e2e-capacity-%s.md" % doc["stamp"])).read_text(
-        encoding="utf-8")
+    md = jp.with_suffix(".md").read_text(encoding="utf-8")
     assert "无法证明归属" in md
 
 
@@ -970,8 +969,9 @@ def test_replay_flat_chains_the_whole_ladder_behind_one_reset():
             assert all("order" not in st for st in r)   # warm stays asc
 
 
-def test_per_scenario_split_files(tmp_path, monkeypatch):
-    """每场景一份数据切面：文件名含场景名；bundle 仍是唯一正身。"""
+def test_every_scenario_owns_its_result_file(tmp_path, monkeypatch):
+    """按场景一个结果文件：文件名带场景名，它就是正身（无 split_of、
+    无合并 bundle）。"""
     _fake_main_args(tmp_path, monkeypatch)
 
     def fake(args, step):
@@ -985,25 +985,90 @@ def test_per_scenario_split_files(tmp_path, monkeypatch):
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--turns", "2", "--concurrency",
                     "1,2"]) == 0
-    # the bundle is the payload WITHOUT split_of (glob order is directory-
-    # order, and the facet name starts identically -- never next() here)
-    bundle = next(b for b in tmp_path.glob("e2e-capacity-2*.json")
-                  if "split_of" not in json.loads(
-                      b.read_text(encoding="utf-8")))
-    doc = json.loads(bundle.read_text(encoding="utf-8"))
+    files = sorted(tmp_path.glob("e2e-capacity-2*.json"))
+    assert len(files) == 1, [f.name for f in files]
+    doc = json.loads(files[0].read_text(encoding="utf-8"))
     wid = list(doc["workloads"])[0]
-    split_path = tmp_path / ("%s-%s.json" % (bundle.stem, wid))
-    assert split_path.is_file(), sorted(p.name for p in tmp_path.iterdir())
-    split = json.loads(split_path.read_text(encoding="utf-8"))
-    assert split["split_of"] == bundle.stem
-    assert list(split["workloads"]) == [wid]
-    assert set(split["cells"]) == {k for k, v in doc["cells"].items()
-                                   if v.get("workload") == wid}
-    # the report centre lists the bundle as ONE run, never the facets
+    assert files[0].stem == "e2e-capacity-%s-%s" % (doc["stamp"], wid)
+    assert "split_of" not in doc and doc["scenario_set"] == [wid]
+    assert doc["cells"] and all(c.get("workload") == wid
+                                for c in doc["cells"].values())
+    assert (tmp_path / (files[0].stem + ".md")).is_file()
+    # the report centre lists this file as the run
     rows = cs.rs._scan(tmp_path, [cs.rs.CAPACITY_PREFIX])
-    stamps = [r.get("stamp") for r in rows]
-    assert bundle.stem[len(cs.rs.CAPACITY_PREFIX):] in stamps
-    assert all(not str(x).endswith("-" + wid) for x in stamps), stamps
+    assert doc["stamp"] in [r.get("stamp") for r in rows]
+
+
+def test_rendering_a_migrated_file_relative_does_not_delete_it(
+        tmp_path, monkeypatch, capsys):
+    """regression: a relative --render-only path resolved against the same
+    file must be recognised as the file itself -- never as a legacy bundle
+    to migrate (which deleted the file it was handed)."""
+    monkeypatch.chdir(tmp_path)         # order-independent relative spelling
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    args = _render_args()
+    doc = {"schema": cs.SCHEMA, "stamp": "REL", "endpoint": "http://e:1",
+           "capacities": CAPS, "capacity_source": "s",
+           "per_request_tokens": PER_REQ, "safety": 0.9, "settle": 5,
+           "grace": 30, "warm_chunk": 8, "warm_cap": None,
+           "capacity_override": None, "concurrency": [1],
+           "profiles": ["device"], "mode": "scenario",
+           "scenario_set": ["coding-t2"],
+           "workloads": {"coding-t2": {"id": "coding-t2",
+                                       "scenario": "coding",
+                                       "label": "编程 (Coding)",
+                                       "prompt": 56000, "decode": 700,
+                                       "turns": 2}},
+           "cells": {c["cell"]: dict(c, workload="coding-t2")
+                     for c in _cells()
+                     if c["conc"] == 1 and c.get("profile") == "device"}}
+    jp = tmp_path / "e2e-capacity-REL-coding-t2.json"
+    jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    rel = Path(jp.name)                # same file, spelled relative
+    assert cs.render_only(Path(rel)) == 0
+    assert jp.is_file()                # not migrated away, not deleted
+    assert jp.with_suffix(".md").is_file()
+    assert "移除" not in (capsys.readouterr().out + capsys.readouterr().err)
+
+
+def test_bare_stamp_resume_reads_scenario_files_early(tmp_path, monkeypatch):
+    """`_resume_doc` runs BEFORE load_resume (it inherits the regime).  A run
+    identified per-scenario must resolve there too, or the bare stamp resumes
+    on the wrong continuation and the gate rejects after the fact."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    doc = {"schema": cs.SCHEMA, "stamp": "EARLY", "endpoint": "http://e",
+           "continuation": "replay",
+           "workloads": {"coding-t2": {"id": "coding-t2",
+                                       "label": "编程 (Coding)"}},
+           "cells": {"c": {"cell": "c", "workload": "coding-t2", "conc": 1,
+                           "measure": {"requests": 1}}}}
+    (tmp_path / "e2e-capacity-EARLY-coding-t2.json").write_text(
+        json.dumps(doc), encoding="utf-8")
+    got = cs._resume_doc("EARLY")
+    assert got and got.get("continuation") == "replay"
+
+
+def test_M_plus_N_combo_lives_in_every_file_name(tmp_path, monkeypatch):
+    """M+N 混跑：每场景一份文件，运行名段携带完整组合，
+    文件尾是它自己的场景。"""
+    _fake_main_args(tmp_path, monkeypatch)
+    _fake_engine(monkeypatch)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
+                    "4096+128,8193+128", "--concurrency", "1"]) == 0
+    files = sorted(tmp_path.glob("e2e-capacity-2*.json"))
+    assert len(files) == 2, [f.name for f in files]
+    assert all("len4096xd128-t2+len8193xd128-t2" in f.name for f in files)
+    assert files[0].name.endswith("-len4096xd128-t2.json")
+    assert files[1].name.endswith("-len8193xd128-t2.json")
+    for f in files:
+        d = json.loads(f.read_text(encoding="utf-8"))
+        assert d["scenario_set"] == ["len4096xd128-t2", "len8193xd128-t2"]
+        assert list(d["workloads"]) == [
+            "len4096xd128-t2" if "-len4096xd128-t2.json" in f.name
+            else "len8193xd128-t2"]
+        assert d["cells"] and all(c.get("workload") == list(d["workloads"])[0]
+                                  for c in d["cells"].values())
 
 
 def test_resume_and_render_refuse_split_files(tmp_path):
@@ -1229,7 +1294,9 @@ def test_render_only_upgrades_pre_workload_json(tmp_path, monkeypatch):
     jp = tmp_path / "e2e-capacity-OLD.json"
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     assert cs.render_only(jp) == 0
-    md = (tmp_path / "e2e-capacity-OLD.md").read_text(encoding="utf-8")
+    out = next(tmp_path.glob("e2e-capacity-OLD-*.json"))
+    assert not jp.exists()     # legacy bundle superseded by scenario files
+    md = out.with_suffix(".md").read_text(encoding="utf-8")
     assert "≤ 8" in md and "10/64" in md          # real values, not dashes
     assert "|---|---|---|---|" in md               # tier table well formed
 
@@ -1558,7 +1625,8 @@ def test_render_only_backfills_geometry_from_analysis_files(tmp_path,
     jp = tmp_path / "e2e-capacity-GEO.json"
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     assert cs.render_only(jp) == 0
-    md = (tmp_path / "e2e-capacity-GEO.md").read_text(encoding="utf-8")
+    out = next(tmp_path.glob("e2e-capacity-GEO-*.json"))
+    md = out.with_suffix(".md").read_text(encoding="utf-8")
     assert "注意（不可命中负载）" in md
 
 
@@ -1694,7 +1762,8 @@ def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
     jp = tmp_path / "e2e-capacity-S9.json"
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     assert cs.render_only(jp) == 0
-    md = (tmp_path / "e2e-capacity-S9.md").read_text(encoding="utf-8")
+    out = next(tmp_path.glob("e2e-capacity-S9-*.json"))
+    md = out.with_suffix(".md").read_text(encoding="utf-8")
     assert "## 0. 速览" in md
     # no per-run HTML any more: the viewer page is the only renderer
     assert not (tmp_path / "e2e-capacity-S9.html").exists()
@@ -2029,7 +2098,8 @@ def test_legacy_payloads_normalise_to_the_current_vocabulary(tmp_path,
     jp = tmp_path / "e2e-capacity-OLDV.json"
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     assert cs.render_only(jp) == 0
-    md = (tmp_path / "e2e-capacity-OLDV.md").read_text(encoding="utf-8")
+    out = next(tmp_path.glob("e2e-capacity-OLDV-*.json"))
+    md = out.with_suffix(".md").read_text(encoding="utf-8")
     assert "仅 HBM" in md and "KeyError" not in md
     args = cs._args_from_doc(doc)
     assert args.profiles == ["device", "device+host",
@@ -2078,7 +2148,7 @@ def test_resume_merges_into_the_same_stamp(tmp_path, monkeypatch, capsys):
                   "--tiers", "device", "--prompt-tokens", "16385",
                   "--decode-tokens", "1", "--concurrency", "1,2,4"])
     assert rc == 0
-    doc = json.loads((tmp_path / "e2e-capacity-MERGE1.json")
+    doc = json.loads((tmp_path / "e2e-capacity-MERGE1-len16385xd1.json")
                      .read_text(encoding="utf-8"))
     rows = doc["cells"]
     assert doc["stamp"] == "MERGE1" and doc["kept_cells"] == 2
@@ -2087,7 +2157,8 @@ def test_resume_merges_into_the_same_stamp(tmp_path, monkeypatch, capsys):
     assert {r["conc"] for r in carried} == {1, 2}
     assert all(r["origin"] == "MERGE1" for r in carried)
     assert doc["resumed_runs"] and doc["resumed_runs"][0]["stamp"] == "MERGE1"
-    md = (tmp_path / "e2e-capacity-MERGE1.md").read_text(encoding="utf-8")
+    md = (tmp_path / "e2e-capacity-MERGE1-len16385xd1.md").read_text(
+        encoding="utf-8")
     assert "本运行含补跑合并" in md
     assert "补跑（`--resume`）只跑缺的格" in md
     assert "沿用 MERGE1" in md                   # §6 wave-source column
@@ -2170,10 +2241,11 @@ def test_resume_with_nothing_left_to_run_renders_the_merged_report(
                   "--tiers", "device", "--prompt-tokens", "16385",
                   "--decode-tokens", "1", "--concurrency", "1,2,4"])
     assert rc == 0
-    doc = json.loads((tmp_path / "e2e-capacity-DONE1.json")
+    doc = json.loads((tmp_path / "e2e-capacity-DONE1-len16385xd1.json")
                      .read_text(encoding="utf-8"))
     assert doc["kept_cells"] == 3 and len(doc["cells"]) == 3
-    merged_md = (tmp_path / "e2e-capacity-DONE1.md").read_text(encoding="utf-8")
+    merged_md = (tmp_path / "e2e-capacity-DONE1-len16385xd1.md"
+                 ).read_text(encoding="utf-8")
     assert "本运行含补跑合并" in merged_md
 
 
@@ -2194,11 +2266,17 @@ def test_resume_can_add_a_workload_to_the_same_run(tmp_path, monkeypatch,
                   "--tiers", "device", "--prompt-tokens", "16385,32001",
                   "--decode-tokens", "1", "--concurrency", "1"])
     assert rc == 0
-    doc = json.loads((tmp_path / "e2e-capacity-ADDW.json")
-                     .read_text(encoding="utf-8"))
-    assert len(doc["workloads"]) == 2 and len(doc["cells"]) == 2
-    md = (tmp_path / "e2e-capacity-ADDW.md").read_text(encoding="utf-8")
-    assert "32001" in md and "沿用 ADDW" in md
+    js = sorted(tmp_path.glob("e2e-capacity-ADDW-*.json"))
+    assert [x.name for x in js] == [
+        "e2e-capacity-ADDW-len16385xd1+len32001xd1-len16385xd1.json",
+        "e2e-capacity-ADDW-len16385xd1+len32001xd1-len32001xd1.json"]
+    docs = [json.loads(x.read_text(encoding="utf-8")) for x in js]
+    assert all(d["scenario_set"] == ["len16385xd1", "len32001xd1"]
+               for d in docs)
+    assert sum(len(d["cells"]) for d in docs) == 2
+    mds = [x.with_suffix(".md").read_text(encoding="utf-8") for x in js]
+    assert any("32001" in m for m in mds)
+    assert any("沿用 ADDW" in m for m in mds)
 
 
 def test_resume_rejects_a_compare_report_and_unknown_file(tmp_path,
@@ -2281,7 +2359,8 @@ def test_legacy_cumulative_rows_land_on_the_reference_line(tmp_path,
     jp = tmp_path / "e2e-capacity-OLDL3.json"
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     assert cs.render_only(jp) == 0
-    md = (tmp_path / "e2e-capacity-OLDL3.md").read_text(encoding="utf-8")
+    out = next(tmp_path.glob("e2e-capacity-OLDL3-*.json"))
+    md = out.with_suffix(".md").read_text(encoding="utf-8")
     assert "HBM + L2 + L3（全开）" in md
     # cumulative legacy rows may never be presented as the no-L2 deployment
     assert "HBM + L3（device+storage）" not in md
@@ -2406,7 +2485,8 @@ def test_render_only_writes_the_recounted_payload_back(tmp_path, monkeypatch):
     jp = tmp_path / "e2e-capacity-RECOUNT.json"
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     assert cs.render_only(jp) == 0
-    stored = json.loads(jp.read_text(encoding="utf-8"))
+    out = next(tmp_path.glob("e2e-capacity-RECOUNT-*.json"))
+    stored = json.loads(out.read_text(encoding="utf-8"))
     # no analysis file on disk -> nothing to re-derive from, counts untouched
     assert stored["cells"][cell]["hits"] == 1
     # with the evidence present, the payload is rewritten with the new count
@@ -2417,9 +2497,9 @@ def test_render_only_writes_the_recounted_payload_back(tmp_path, monkeypatch):
                            "storage": 0}]}), encoding="utf-8")
     stored["cells"][cell]["measure"]["analysis_path"] = str(
         tmp_path / "real.analysis.json")
-    jp.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
-    assert cs.render_only(jp) == 0
-    again = json.loads(jp.read_text(encoding="utf-8"))
+    out.write_text(json.dumps(stored, ensure_ascii=False), encoding="utf-8")
+    assert cs.render_only(out) == 0
+    again = json.loads(out.read_text(encoding="utf-8"))
     assert again["cells"][cell]["hits"] == 2
     assert again["cells"][cell]["all_served"] is True
 
@@ -3141,11 +3221,10 @@ def test_run_label_is_part_of_every_output_file(tmp_path, monkeypatch):
                     "8193+128", "--concurrency", "1", "--run-label",
                     "a100 l1/2"]) == 0
     got = sorted(tmp_path.glob("e2e-capacity-*.json"))
-    # the bundle plus one per-scenario facet, and EVERY name carries the label
-    assert all("-a100-l1-2" in g.stem for g in got), got
-    main = [g for g in got if g.stem.endswith("-a100-l1-2")]
-    assert len(main) == 1 and len(got) == 2
-    stem = main[0].stem
+    # ONE file for the single scenario; the name carries label AND scenario
+    assert len(got) == 1 and all("-a100-l1-2" in g.stem for g in got), got
+    stem = got[0].stem
+    assert stem.endswith("-a100-l1-2-len8193xd128-t2"), stem
     assert (tmp_path / (stem + ".md")).is_file()
     # a run produces data (+ text archive), never a page of its own
     assert not (tmp_path / (stem + ".html")).exists()
@@ -3160,8 +3239,8 @@ def test_resume_updates_the_same_file_even_under_a_new_label(tmp_path,
                     "8193+128", "--concurrency", "1", "--run-label",
                     "first"]) == 0
     before = sorted(tmp_path.glob("e2e-capacity-*.json"))
-    bundle = [x for x in before if x.stem.endswith("-first")]
-    assert len(bundle) == 1 and len(before) == 2   # bundle + its facet
+    bundle = [x for x in before if "-first-" in x.stem]
+    assert len(bundle) == 1 and len(before) == 1   # one scenario, one file
     bundle = bundle[0]
     capsys.readouterr()
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
@@ -3186,7 +3265,7 @@ def test_render_only_keeps_the_name_and_refreshes_the_label(tmp_path,
                     "8193+128", "--concurrency", "1", "--run-label",
                     "keep"]) == 0
     js = next(x for x in tmp_path.glob("e2e-capacity-*.json")
-              if x.stem.endswith("-keep"))
+              if "-keep-" in x.stem)
     doc = json.loads(js.read_text(encoding="utf-8"))
     for w in doc["workloads"].values():
         w["label"] = "自定义 8193×128 tok"      # what a mid-change build wrote
@@ -3200,8 +3279,8 @@ def test_render_only_keeps_the_name_and_refreshes_the_label(tmp_path,
     # no parallel unlabeled copy was created (the facet hangs off the SAME
     # stem, so a re-render refreshes it in place instead of forking a family)
     names = sorted(x.name for x in tmp_path.glob("e2e-capacity-*.json"))
-    assert [n for n in names if not n.startswith(js.stem + "-")] == [js.name]
-    assert any(n.startswith(js.stem + "-") for n in names)
+    # re-rendering touches exactly this file: no fork, no facet family
+    assert names == [js.name]
 
 
 def test_section0_says_shared_waves_are_one_measurement(tmp_path, monkeypatch):

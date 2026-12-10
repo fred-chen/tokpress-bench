@@ -2377,35 +2377,62 @@ def build_payload(args, stamp: str, cells: List[Dict[str, Any]],
     return payload
 
 
+def _wid_slug(wid: str) -> str:
+    return re.sub(r"[^0-9A-Za-z._+-]+", "-", str(wid))
+
+
+def run_files(args, stamp: str,
+              set_wids: Optional[List[str]] = None) -> Dict[str, Path]:
+    """ONE RESULT FILE PER SCENARIO, named after what it carries.
+
+    Single scenario:  e2e-capacity-<运行名>-<场景>.json
+    M+N combined run: e2e-capacity-<运行名>-<M+N>-<场景>.json for every
+    scenario -- the combo segment names the RUN (so the files of one mixed
+    sweep group together and carry the full specification in their names),
+    the tail names WHICH scenario this file is.  A run is no longer one
+    bundle plus hidden facets: these files are the canonical records.
+    """
+    base = run_stem(stamp, getattr(args, "run_label", None),
+                    getattr(args, "out_stem", None))
+    wids = sorted(set_wids if set_wids is not None
+                  else (getattr(args, "workloads", None) or {}))
+    if not wids:
+        return {}
+    slugs = {w: _wid_slug(w) for w in wids}
+    combo = "+".join(slugs[w] for w in wids)
+    if len(wids) == 1:
+        return {wids[0]: RUNS / ("%s-%s.json" % (base, combo))}
+    return {w: RUNS / ("%s-%s-%s.json" % (base, combo, slugs[w]))
+            for w in wids}
+
+
+def payload_for(payload: Dict[str, Any], wid: str) -> Dict[str, Any]:
+    """One scenario's file out of the whole-run payload.  `scenario_set`
+    records the run's full combination -- the same fact the file name's
+    combo segment spells -- so a lone file still says what run made it."""
+    p = dict(payload)
+    p["scenario_set"] = sorted(payload.get("scenario_set")
+                               or payload.get("workloads") or {})
+    wls = payload.get("workloads") or {}
+    p["workloads"] = {wid: dict(wls[wid])} if wid in wls else {}
+    p["cells"] = {k: v for k, v in (payload.get("cells") or {}).items()
+                  if (v.get("workload") or "") == wid}
+    return p
+
+
+def _legacy_paths(args, stamp: str) -> List[Path]:
+    """Pre-contract combined bundle (+ its md): one file for the whole run.
+    Superseded by the per-scenario files; write paths delete them on sight."""
+    stem = run_stem(stamp, getattr(args, "run_label", None),
+                    getattr(args, "out_stem", None))
+    return [RUNS / (stem + ".json"), RUNS / (stem + ".md")]
+
+
 def run_json_path(args, stamp: str) -> Path:
+    # legacy single-bundle name; kept only so old call sites keep compiling
     stem = run_stem(stamp, getattr(args, "run_label", None),
                     getattr(args, "out_stem", None))
     return RUNS / (stem + ".json")
-
-
-def _write_splits(payload: Dict[str, Any], out_json: Path) -> None:
-    """Per-scenario data files: <bundle-stem>-<workload>.json holding ONLY
-    that workload's cells.  The bundle stays the single canonical record
-    (resume and the index read it); the splits are read-only data facets
-    named after the scenario they carry -- one JSON per scenario, as the
-    per-scenario analysis wants.  They are skipped by the report centre and
-    refused by --resume."""
-    if payload.get("split_of"):
-        return
-    wls = payload.get("workloads") or {}
-    if not wls:
-        return
-    for wid, wl in wls.items():
-        split = dict(payload)
-        split["cells"] = {k: v
-                          for k, v in (payload.get("cells") or {}).items()
-                          if v.get("workload") == wid}
-        split["workloads"] = {wid: wl}
-        split["split_of"] = out_json.stem
-        (out_json.parent /
-         ("%s-%s.json" % (out_json.stem, wid))).write_text(
-            json.dumps(split, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8")
 
 
 def checkpoint_run(args, stamp: str,
@@ -2428,34 +2455,55 @@ def checkpoint_run(args, stamp: str,
         return run_json_path(args, stamp)
     payload = build_payload(args, stamp, rows)
     payload["partial"] = True
-    out = run_json_path(args, stamp)
-    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2)
-                   + "\n", encoding="utf-8")
-    _write_splits(payload, out)
-    return out
+    paths = run_files(args, stamp,
+                      sorted({(r.get("workload") or "") for r in rows}
+                             | set(payload.get("workloads") or {})))
+    out = None
+    for wid, jp in paths.items():
+        p = payload_for(payload, wid)
+        jp.write_text(json.dumps(p, ensure_ascii=False, indent=2)
+                      + "\n", encoding="utf-8")
+        out = out or jp
+    return out or run_json_path(args, stamp)
 
 
 def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
-    charts = write_charts(args, stamp, cells)
-    md = render_markdown(args, stamp, cells, charts)
-    payload = build_payload(args, stamp, cells, charts)
+    payload = build_payload(args, stamp, cells)
     payload.pop("partial", None)
-    out_json = run_json_path(args, stamp)
-    out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2)
-                        + "\n", encoding="utf-8")
-    _write_splits(payload, out_json)
-    if len(payload.get("workloads") or {}):
-        log("[capacity] 场景数据: %s-<场景>.json（每个负载一份切面）"
-            % out_json.stem)
-    out_md = out_json.with_suffix(".md")
-    out_md.write_text(md, encoding="utf-8")
+    paths = run_files(args, stamp)
+    first = None
+    for wid, jp in sorted(paths.items()):
+        args_w = _args_scoped(args, wid)
+        cells_w = [c for c in cells if (c.get("workload") or "") == wid]
+        # per-scenario chart dir: two workloads must not overwrite each
+        # other's single-facet panels under one shared filename
+        scope = "%s/%s" % (stamp, _wid_slug(wid))
+        charts = write_charts(args_w, scope, cells_w)
+        p = payload_for(payload, wid)
+        p["charts"] = list(charts)
+        jp.write_text(json.dumps(p, ensure_ascii=False, indent=2)
+                      + "\n", encoding="utf-8")
+        md = render_markdown(args_w, scope, cells_w, charts)
+        jp.with_suffix(".md").write_text(md, encoding="utf-8")
+        log("[capacity] 场景数据: %s（+%s）" % (jp.name, jp.stem + ".md"))
+        first = first or jp
+    for old in _legacy_paths(args, stamp):
+        if old.is_file():
+            old.unlink()
+            log("[capacity] 旧合并文件已移除: %s（按场景文件取代）"
+                % old.name)
     index = write_index(stamp)
-    log("[capacity] report : %s" % out_md)
-    log("[capacity] data   : %s" % out_json)
     log("[capacity] centre : %s" % index)
     log("[capacity] home   : %s  (文件索引：点一行进对应页面)"
         % (RUNS / rs.HOME_FILE))
-    return out_json
+    return first or run_json_path(args, stamp)
+
+
+def _args_scoped(args, wid: str):
+    import copy as _copy
+    a = _copy.copy(args)
+    a.workloads = {wid: args.workloads[wid]}
+    return a
 
 
 # ----------------------------------------------------------------- render --
@@ -2560,7 +2608,14 @@ def _resume_doc(path: str) -> Optional[Dict[str, Any]]:
     try:
         return json.loads(cand.read_text(encoding="utf-8"))
     except Exception:                                # noqa: BLE001
-        return None
+        pass
+    if "/" not in str(path) and not str(path).endswith(".json"):
+        # a run IS its per-scenario files now: a bare stamp resolves
+        # through their merged payload (read-only; load_resume stays the
+        # loud version with the salvage fallback)
+        merged = _merge_scenario_files(str(path))
+        return merged[0] if merged else None
+    return None
 
 
 def _payload_turns(path: str) -> int:
@@ -2714,6 +2769,50 @@ def salvage_from_analysis(args, stamp: str) -> Optional[Dict[str, Any]]:
     return doc
 
 
+def _merge_scenario_files(tok: str):
+    """Every per-scenario file of one run, merged back into a whole.
+
+    A run IS its scenario files now; `--resume <stamp-or-stem>` therefore
+    collects `e2e-capacity-<tok>*.json`, drops legacy facets (`split_of`)
+    and foreign schemas, and unions their cells/workloads.  Legacy single
+    bundles match the same glob and need no special case: one file, one
+    doc.  Metadata comes from the file that measured the most cells.
+    """
+    docs = []
+    for c in [RUNS / ("e2e-capacity-%s.json" % tok)] + sorted(
+            RUNS.glob("e2e-capacity-%s-*.json" % tok)):
+        if not c.is_file():
+            continue
+        try:
+            d = json.loads(c.read_text(encoding="utf-8"))
+        except Exception:                             # noqa: BLE001
+            continue
+        if d.get("split_of") or d.get("kind") == "compare":
+            continue
+        if not str(d.get("schema", "")).startswith(
+                "kvpress.e2e.capacity-sweep/"):
+            continue
+        docs.append((c, d))
+    if not docs:
+        return None
+    if len(docs) == 1:
+        c, d = docs[0]
+        return d, c                        # same (doc, path) shape as below
+    doc = dict(max(docs, key=lambda t: len(t[1].get("cells") or {}))[1])
+    cells, wls = {}, {}
+    for _, d in docs:
+        wls.update(d.get("workloads") or {})
+        cells.update(d.get("cells") or {})
+    doc["workloads"] = wls
+    doc["cells"] = cells
+    doc["scenario_set"] = sorted(wls) or sorted(
+        {(c or {}).get("workload") or "" for c in cells.values()} - {""})
+    path = min((c for c, _ in docs), key=lambda p: p.name)
+    log("[capacity] --resume 合并 %d 份按场景结果文件：%s"
+        % (len(docs), "、".join(sorted(c.name for c, _ in docs))))
+    return doc, path
+
+
 def load_resume(args) -> None:
     """`--resume <run>`: continue an existing run instead of repeating it.
 
@@ -2729,10 +2828,14 @@ def load_resume(args) -> None:
     produce a curve that no single engine configuration ever produced.
     """
     salvaged = False
+    doc = None
     path = Path(str(args.resume))
-    if not path.is_file() and "/" not in str(args.resume):
-        path = RUNS / ("e2e-capacity-%s.json" % args.resume)
-    if not path.is_file():
+    tok = str(args.resume)
+    if not path.is_file() and "/" not in tok and not tok.endswith(".json"):
+        merged = _merge_scenario_files(tok)
+        if merged is not None:
+            doc, path = merged
+    if doc is None and not path.is_file():
         # no bundle JSON -- typical after a crash (or Ctrl-C) mid-run: the
         # per-chain checkpoint covers NEW crashes, but a run killed before
         # this feature, or between checkpoint and first chain, leaves only
@@ -2750,13 +2853,19 @@ def load_resume(args) -> None:
                  "崩溃运行的 stamp -- 有 kvpress-cap-<stamp>-* 分析文件即可"
                  "salvage）" % args.resume)
         salvaged = True
-    else:
+    elif doc is None:
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except Exception as exc:                      # noqa: BLE001
             _die("--resume 读不了 %s：%s" % (path, exc))
     if not str(doc.get("schema", "")).startswith("kvpress.e2e.capacity-sweep/"):
         _die("%s 不是 capacity-sweep 的运行 JSON" % path.name)
+    if salvaged:
+        # the waves ARE the record: salvage rebuilt the regime from their
+        # run configs (--prefix-ids or not).  the pre-load default cannot
+        # know -- adopt what the evidence says before the gate compares
+        args.continuation = (str(doc.get("continuation") or "")
+                             or args.continuation)
     if doc.get("kind") == "compare":
         _die("%s 是对比报表，不能被补跑" % path.name)
     if doc.get("split_of"):
@@ -2841,11 +2950,17 @@ def load_resume(args) -> None:
         args.out_stem = "e2e-capacity-%s%s" % (
             doc.get("stamp"), ("-" + _slug) if _slug else "")
     else:
-        args.out_stem = path.stem
-        if _slug and not path.stem.endswith("-" + _slug):
+        # the resumed file IS the run's identity; under the per-scenario
+        # naming its BASE (stem without the combo/scenario segments) is what
+        # out_stem must pin, so the merge lands on the same family
+        args.out_stem = _base_stem_of(
+            path.stem, sorted(doc.get("scenario_set")
+                              or (doc.get("workloads") or {})))
+        if _slug and not args.out_stem.endswith("-" + _slug):
             log("NOTE: 本次 --run-label=%s 与文件名后缀不一致 —— 合并后的报告仍"
-                "写回 %s（运行身份不变），新名字只进报表标题与 JSON 的 label 字段"
-                % (args.run_label, path.name))
+                "写回 %s*.json 这一族（运行身份不变），新名字只进报表标题与"
+                " JSON 的 label 字段"
+                % (args.run_label, args.out_stem))
     args.resume_stamp = str(doc.get("stamp") or path.stem.replace(
         "e2e-capacity-", ""))
     args.resume_rows = old_rows
@@ -2946,8 +3061,11 @@ def render_only(json_path: Path) -> int:
     stamp = doc.get("stamp") or json_path.stem.replace("e2e-capacity-", "")
     normalise_doc_profiles(doc)
     args = _args_from_doc(doc)
-    # re-rendering rewrites THIS report, not a parallel unlabeled copy of it
-    args.out_stem = json_path.stem
+    # re-rendering rewrites THIS run's per-scenario files: the run's own
+    # stem is rebuilt from stamp+label (custom --out-stem runs are handled
+    # below by trimming the scenario segments off the given filename)
+    args.run_label = doc.get("label")
+    args.out_stem = None
     stale = 0
     for w in (doc.get("workloads") or {}).values():
         # a payload written before the round count reached the display name
@@ -2978,7 +3096,6 @@ def render_only(json_path: Path) -> int:
     if recounted:
         log("[capacity] 按逐请求证据重算命中数：%d 格（mixed 行此前被算作未命中）"
             % recounted)
-    _write_splits(doc, json_path)
     cells = list((doc.get("cells") or {}).values())
     if not cells:
         _die("render-only: JSON has no cells")
@@ -2990,14 +3107,68 @@ def render_only(json_path: Path) -> int:
             c["workload"] = c.get("scenario") or workload_id(
                 None, pr, 0)
         c.setdefault("per_request", args.per_request_tokens)
-    charts = write_charts(args, stamp, cells)
-    md = render_markdown(args, stamp, cells, charts)
-    out_json = json_path
-    out_md = json_path.with_suffix(".md")
-    out_md.write_text(md, encoding="utf-8")
+    wls = doc.setdefault("workloads", {})
+    for c in cells:
+        wid = c.get("workload") or ""
+        if wid and wid not in wls:
+            # pre-workload payloads: synthesise the workload record from
+            # its cells so naming and rendering have what they need
+            pr = int(c.get("per_request") or args.per_request_tokens)
+            wls[wid] = {"id": wid, "label": wid,
+                        "scenario": c.get("scenario"),
+                        "prompt": pr, "decode": int(c.get("decode") or 0)}
+    args.workloads = wls
+    set_wids = sorted(doc.get("scenario_set") or wls)
+    # identity is by RESOLVED path: a relative invocation of an already
+    # migrated file must not read as "some other file" and delete itself
+    paths = run_files(args, stamp, set_wids)
+    here = json_path.resolve()
+    if here not in {p.resolve() for p in paths.values()}:
+        args.out_stem = _base_stem_of(json_path.stem, set_wids)
+        paths = run_files(args, stamp, set_wids)
+    written = []
+    for wid, jp in sorted(paths.items()):
+        cells_w = [c for c in cells if (c.get("workload") or "") == wid]
+        if not cells_w:
+            continue
+        args_w = _args_scoped(args, wid)
+        scope = "%s/%s" % (stamp, _wid_slug(wid))
+        charts_w = write_charts(args_w, scope, cells_w)
+        p = payload_for(doc, wid)
+        p["charts"] = list(charts_w)
+        jp.write_text(json.dumps(p, ensure_ascii=False, indent=2)
+                      + "\n", encoding="utf-8")
+        jp.with_suffix(".md").write_text(
+            render_markdown(args_w, scope, cells_w, charts_w))
+        written.append(jp.name)
+        log("[capacity] re-rendered: %s（+%s）"
+            % (jp.name, jp.stem + ".md"))
+    if not written:
+        _die("render-only: JSON has no cells")
+    if here not in {p.resolve() for p in paths.values()}:
+        # the input was the legacy combined bundle: the per-scenario files
+        # just written supersede it
+        for old in (json_path, json_path.with_suffix(".md")):
+            if old.is_file():
+                old.unlink()
+                log("[capacity] 旧合并文件已移除: %s（按场景文件取代）"
+                    % old.name)
     write_index(stamp)
-    log("[capacity] re-rendered: %s" % out_md)
     return 0
+
+
+def _base_stem_of(stem: str, wids: List[str]) -> str:
+    """Recover the run stem from a per-scenario filename: trim the own
+    scenario tail, then the M+N combo segment."""
+    for w in sorted(wids, key=len, reverse=True):
+        suf = "-" + _wid_slug(w)
+        if stem.endswith(suf):
+            stem = stem[:-len(suf)]
+            break
+    combo = "+".join(_wid_slug(w) for w in sorted(wids))
+    if len(wids) > 1 and stem.endswith("-" + combo):
+        stem = stem[:-len("-" + combo)]
+    return stem
 
 
 # --------------------------------------------------------------------- main --
@@ -3336,10 +3507,12 @@ def serve_report(stamp: str, args) -> Optional[int]:
     URL is a DEEP LINK into the viewer (`capacity-index.html?run=<file>`):
     a finished sweep owns data, not a page -- one browser page draws every
     run and lets several sit on the same chart."""
-    stem = run_stem(stamp, getattr(args, "run_label", None),
-                    getattr(args, "out_stem", None))
-    return cb.serve_report(RUNS, "capacity-index.html?run=%s.json" % stem,
-                           args.serve_port, not args.no_serve)
+    names = [p.name for p in run_files(args, stamp).values()]
+    page = "capacity-index.html"
+    if names:
+        from urllib.parse import quote
+        page += "?run=" + quote(min(names))
+    return cb.serve_report(RUNS, page, args.serve_port, not args.no_serve)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -4042,8 +4215,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         ck = checkpoint_run(args, stamp, _ordered_rows())
         if not state.get("ck_logged"):
             state["ck_logged"] = True
-            log("[capacity] 崩溃保险：运行 JSON 按链增量落盘于 %s，"
-                "中断后 --resume %s 可续跑" % (ck.name, stamp))
+            log("[capacity] 崩溃保险：按场景的结果 JSON 随链增量落盘"
+                "（首份 %s），中断后 --resume %s 可续跑"
+                % (ck.name, stamp))
 
     args.l3_clears = int(state.get("l3_clears", 0))
     args.l3_clear_failures = int(state.get("l3_clear_failures", 0))

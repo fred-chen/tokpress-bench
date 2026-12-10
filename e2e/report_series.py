@@ -64,8 +64,11 @@ def _scan(runs_dir: Path, prefixes: List[str]) -> List[Dict[str, Any]]:
                         " · %s" % d["label"] if d.get("label") else ""),
                 })
                 continue
-            if d.get("split_of"):          # per-scenario data facet
-                continue                   # not a run of its own
+            if d.get("split_of"):          # legacy data facet, no longer
+                continue                   # written and never a run
+            # per-scenario files spell stamp+combo+scenario in their names;
+            # the stamp LISTED is the payload's own, not the filename tail
+            stamp = str(d.get("stamp") or stamp)
             wls = d.get("workloads") or d.get("scenarios") or {}
             out.append({
                 "stamp": stamp,
@@ -118,8 +121,9 @@ def collect_capacity(runs_dir: Path) -> List[Dict[str, Any]]:
             d = json.loads(jp.read_text(encoding="utf-8"))
         except Exception:                            # noqa: BLE001
             d = {}
-        if d.get("split_of"):              # data facet, not its own run
-            continue
+        if d.get("split_of"):              # legacy data facet, no longer
+            continue                       # written and never a run
+        stamp = str(d.get("stamp") or stamp)
         wls = d.get("workloads") or d.get("scenarios") or {}
         scenarios = "、".join(
             (v or {}).get("label", k) for k, v in wls.items()) or "—"

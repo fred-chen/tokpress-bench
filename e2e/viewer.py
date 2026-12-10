@@ -714,7 +714,8 @@ async function loadFiles(files) {
     if (target) {
       setStatus("按数据类型转到 " + target + " …");
       const files = STATE.runs.map((r) => encodeURIComponent(r.file));
-      location.replace(target + "?runs=" + files.join(","));
+      location.replace(target + "?runs=" + files.map(encodeURIComponent)
+          .join(","));
       return;
     }
     if (STATE.runs.length > 1) {
