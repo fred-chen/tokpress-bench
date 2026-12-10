@@ -55,6 +55,7 @@ from __future__ import annotations
 import argparse
 import html as html_mod
 import json
+import os
 import re
 import socket
 import statistics
@@ -2113,11 +2114,43 @@ def lan_ips() -> List[str]:
     return sorted(ips)
 
 
+def _retire_report_server(runs_dir: Path, port: int) -> None:
+    """Free the port from OUR previous detached server (an older bare
+    `http.server`, or a self-healing one from an interrupted session whose
+    pid file survived).  Only the recorded pid is touched, and only when its
+    command line still says it is a report server; anything else that merely
+    holds the port is left alone and serve_report walks up instead."""
+    try:
+        pid = int((runs_dir / "report-server.pid").read_text().strip())
+    except (OSError, ValueError):
+        return
+    try:
+        cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                             capture_output=True, text=True,
+                             timeout=2).stdout
+    except Exception:                              # noqa: BLE001
+        return
+    if "http.server" not in cmd and "report_server.py" not in cmd:
+        return
+    try:
+        os.kill(pid, 15)
+    except OSError:
+        return
+    for _ in range(12):
+        if not _port_open(port):
+            log("report server pid %d 已让位（清单自愈版接管）" % pid)
+            return
+        time.sleep(0.25)
+
+
 def serve_report(runs_dir: Path, page_name: str, want_port: int,
                  enabled: bool) -> Optional[int]:
-    """Detached `python3 -m http.server 0.0.0.0` over runs/.  Reuses an
-    existing report server (probes our page); otherwise binds want_port,
-    walking a few ports up on collision.  Returns the serving port."""
+    """Detached catalogue-aware report server (`e2e/report_server.py`, our
+    `http.server` subclass) over runs/.  Reuses an existing report server
+    ONLY when the probe answers with our marker header -- a bare
+    `http.server` from an older build serves a frozen catalogue and is
+    retired instead.  Otherwise binds want_port, walking a few ports up on
+    collision.  Returns the serving port."""
     if not enabled:
         return None
     def _urls(port: int) -> List[str]:
@@ -2133,12 +2166,14 @@ def serve_report(runs_dir: Path, page_name: str, want_port: int,
             from urllib.request import urlopen
             with urlopen("http://127.0.0.1:%d/%s" % (port, page_name),
                          timeout=1.5) as resp:
-                if resp.status == 200:
+                if (resp.status == 200
+                        and resp.headers.get("X-KVPress-Report")):
                     log("reusing report server on port %d" % port)
                     _print_urls(_urls, port)
                     return port
         except Exception:
             pass                            # port busy with something else
+        _retire_report_server(runs_dir, port)
     for candidate in range(want_port, want_port + 10):
         if _port_open(candidate):
             continue
@@ -2150,8 +2185,9 @@ def serve_report(runs_dir: Path, page_name: str, want_port: int,
         return None
     log_file = open(runs_dir / "report-server.log", "ab")
     proc = subprocess.Popen(
-        [sys.executable, "-m", "http.server", str(port),
-         "--bind", "0.0.0.0", "--directory", str(runs_dir)],
+        [sys.executable,
+         str(Path(__file__).resolve().parent / "report_server.py"),
+         str(runs_dir), str(port)],
         stdout=log_file, stderr=log_file, start_new_session=True)
     (runs_dir / "report-server.pid").write_text(str(proc.pid))
     for _ in range(20):
