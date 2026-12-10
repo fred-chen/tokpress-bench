@@ -239,7 +239,21 @@ purge、整链重跑（最多 3 次尝试），修不干净就带 ⚠ 标记把�
 产物与 `--resume`/`--render-only` 的按场景文件契约见上文「报表页」一节
 （每个场景一份结果 JSON，M+N 组合进运行名段）。
 
+**采样点不用猜**：`kvpress detect --endpoint … --prompt-tokens M
+--decode-tokens N [--turns K] [--new-prompt-tokens L]` 会按**现测的层级容量**
+算出每层的饱和并发 `K_tier = floor(safety × 累计容量 ÷ 末轮足迹)`（足迹 =
+三段式模型的末轮前缀 + 本轮回吐，与报告 §0 的 K 线同源），并给出推荐并发梯
+子：**每层收益区间 (K_前一层, K_该层] 内至少 3 个点、每个饱和点前后各一个**
+（拐点两侧都有样本才能看出斜率），最后一个有限饱和点之后再加一个退化探针。
+L3 不上报容量时不编造拐点，只留说明。`--json` 里整段在 `recommend` 键下，
+`concurrency` 列表可直接喂 `--concurrency`。
+
 ```
+# 先让 detect 按引擎现状给一条推荐梯子
+./kvpress detect --endpoint http://ai4090:30000 --prompt-tokens 8193 \
+    --decode-tokens 128 --turns 2
+# → points 1,3,4,5,9,10,11,15 …（直接抄进 --concurrency）
+
 # 现状引擎跑一条默认梯子（10 档并发 × 场景负载，每场自动起报告服务器）
 ./e2e/capacity_sweep.py --config configs/x.toml --scenario coding --turns 2
 

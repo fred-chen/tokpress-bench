@@ -13,6 +13,7 @@ from .adaptors import ADAPTORS
 from .control import ACTION_HELP, SUPPORTED_ACTIONS, run_control
 from .mooncake import BenchError
 from .detect import DetectionError, detect
+from .sampling import recommend
 from .run import (analyze_result, empty_experiment, load_experiment, run_experiment, validate_experiment)
 
 TOP_HELP = """usage: kvpress <command> [options]
@@ -57,6 +58,29 @@ def build_parser() -> argparse.ArgumentParser:
                    help="print the detection document as JSON")
     p.add_argument("--timeout", type=float, default=5.0,
                    help="per-probe timeout in seconds")
+    p.add_argument("--prompt-tokens", dest="prompt_tokens", type=int,
+                   default=None, metavar="M",
+                   help="initial prompt length of the workload you plan to "
+                        "sweep; with it, detect also computes a recommended "
+                        "concurrency ladder for the reported cache tiers")
+    p.add_argument("--decode-tokens", dest="decode_tokens", type=int,
+                   default=None, metavar="N",
+                   help="generated tokens per round (required together "
+                        "with --prompt-tokens)")
+    p.add_argument("--turns", type=int, default=1, metavar="K",
+                   help="conversation rounds; the LAST round's footprint "
+                        "sizes the ladder (default 1)")
+    p.add_argument("--new-prompt-tokens", dest="new_prompt_tokens",
+                   type=int, default=0, metavar="L",
+                   help="fresh user tokens appended after each round's "
+                        "answer (three-segment model, default 0)")
+    p.add_argument("--safety", type=float, default=0.9,
+                   help="capacity derating factor for the saturation maths "
+                        "(default 0.9)")
+    p.add_argument("--max-concurrency", dest="max_concurrency", type=int,
+                   default=512,
+                   help="drop recommended points above this concurrency "
+                        "(default 512)")
 
     p = sub.add_parser(
         "run", help="run one experiment end to end",
@@ -313,8 +337,22 @@ def detect_main(args: argparse.Namespace) -> int:
     detection = detect(args.endpoint, api_key=args.api_key,
                        insecure=args.insecure,
                        timeout=args.timeout)
+    rec = None
+    if args.prompt_tokens is not None:
+        if not args.decode_tokens or args.decode_tokens < 1 \
+                or args.prompt_tokens < 1:
+            print("detect: --prompt-tokens needs a positive --decode-tokens",
+                  file=sys.stderr)
+            return 2
+        rec = recommend(detection.cache or {}, args.prompt_tokens,
+                        args.decode_tokens, turns=args.turns,
+                        new_prompt=args.new_prompt_tokens,
+                        safety=args.safety, cap=args.max_concurrency)
     if args.json:
-        print(json.dumps(detection.to_json(), ensure_ascii=False, indent=2))
+        doc = detection.to_json()
+        if rec:
+            doc["recommend"] = rec
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
         return 0
     print("endpoint:  %s" % detection.endpoint)
     print("engine:    %s (%s)" % (detection.engine, detection.confidence))
@@ -379,6 +417,28 @@ def detect_main(args: argparse.Namespace) -> int:
     print("evidence:")
     for line in detection.evidence:
         print("  - %s" % line)
+    if rec is None:
+        print("tip: --prompt-tokens M --decode-tokens N [--turns K "
+              "--new-prompt-tokens L] adds a recommended concurrency ladder")
+        return 0
+    g = rec["geometry"]
+    print("recommended concurrency ladder "
+          "(for --concurrency of the capacity sweep):")
+    print("  footprint  %s tok/conversation  (M=%d N=%d K=%d L=%d, safety"
+          " %g)" % ("{:,}".format(rec["footprint_tokens"]), g["prompt"],
+                    g["decode"], g["turns"], g["new_prompt_tokens"],
+                    rec["safety"]))
+    print("  saturation %s" % "  ".join(
+        "%s K=%s" % (t, rec["saturation"][t] if rec["saturation"][t]
+                     is not None else "--")
+        for t in ("device", "host", "storage")))
+    print("  benefit    %s" % "  ".join(
+        "%s:%s" % (t, "%d-%d" % tuple(rec["benefit_intervals"][t])
+                   if rec["benefit_intervals"][t] else "--")
+        for t in ("device", "host", "storage")))
+    print("  points     %s" % ",".join(str(p) for p in rec["concurrency"]))
+    for note in rec["notes"]:
+        print("  note:      %s" % note)
     return 0
 
 
