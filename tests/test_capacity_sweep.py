@@ -1101,11 +1101,13 @@ def test_replay_rounds_chain_answers_and_record_every_round():
     w2, w3 = entry["waves"]
     st2, st3 = w2["step"], w3["step"]
     # every recorded round: dataset stage = the ORIGINAL M, prompt = the
-    # round's own growing length, dispatch desc
-    for st, want in ((st2, 56700), (st3, 57400)):
+    # round's own growing length; entry direction ALTERNATES (round 2
+    # descends into the ascending warm tail, round 3 ascends into round
+    # 2's descending tail)
+    for st, want, want_order in ((st2, 56700, "desc"), (st3, 57400, "asc")):
         assert st["slice_tokens"] == 56000
         assert st["prompt_tokens"] == want
-        assert st["order"] == "desc"
+        assert st["order"] == want_order
         assert st["turn"] in (2, 3)
     assert w2["needs_cont"] and w3["needs_cont"]
     # only the middle round records forward; the last round is the end
@@ -1118,6 +1120,19 @@ def test_replay_rounds_chain_answers_and_record_every_round():
     ch2 = _replay_plan(turns=2, concurrency=[10])[0]
     assert not ch2["cells_seq"][0]["waves"][0]["step"]["label"].endswith(
         "-r2")
+
+
+def test_record_rounds_alternate_entry_direction():
+    """Round t must enter in the direction that meets the residency tail
+    round t-1 left -- warm asc -> 2 desc -> 3 asc -> 4 desc.  A round that
+    repeats the previous direction front-loads the EVICTED head and its full
+    re-prefill eats the resident tail (measured: 0/30).  K == 2 keeps the
+    historic single descending wave."""
+    ch = _replay_plan(turns=4, concurrency=[10])[0]
+    orders = [w["step"]["order"] for w in ch["cells_seq"][0]["waves"]]
+    assert orders == ["desc", "asc", "desc"]
+    ch2 = _replay_plan(turns=2, concurrency=[10])[0]
+    assert ch2["cells_seq"][0]["waves"][0]["step"]["order"] == "desc"
 
 
 def test_replay_chain_prices_only_the_frontier_growth():

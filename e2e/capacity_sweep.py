@@ -672,12 +672,20 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                 st["new_prompt_tokens"] = npl
             if t < turns_n:
                 st["record_output_ids"] = True
-            # dispatch from the HIGHEST row down: the previous round left its
-            # LAST-touched rows resident (LRU), and an ascending wave spends
-            # its front recomputes evicting that tail before those rows are
-            # themselves admitted (20261210 g1 c30: 0/30 hits although ~4.6
-            # rows were resident at wave start; desc banks them first)
-            st["order"] = "desc"
+            # entry direction ALTERNATES with the round, because a round
+            # must hit against the residency tail the PREVIOUS round left
+            # -- the rows it touched LAST.  Warm (round 1) runs ascending,
+            # its tail sits at the high rows, so round 2 descends into it;
+            # round 2 then leaves its tail at the LOW rows, so round 3 must
+            # ascend -- descending again would front-load the evicted head,
+            # whose full re-prefill evicts the resident tail before those
+            # rows themselves arrive (20261210 g1 c30 measured exactly that
+            # asymmetry: ascending after ascending warmed = 0/30 hits with
+            # ~4.6 rows resident).  Inside capacity every order hits
+            # everything; past the knee this keeps the measurement
+            # conservative and deterministic.  K == 2 therefore keeps the
+            # historic single descending wave byte-identical.
+            st["order"] = "desc" if t % 2 == 0 else "asc"
             return w
 
         def _wave(cid: str, k: int, conc: int, cells: List[str],
@@ -3595,8 +3603,9 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         "分层 --tiers %s" % ",".join(args.profiles)))
     log("# 执行策略：%s" % (
         "replay 链：每个负载一次冷重置，之后每格 预热(第1..K-1轮)→记录(第K轮) "
-        "按并发升序连着跑，格间不清缓存，记录波按行降序入场（保住预热留下的"
-        "驻留尾部）——记录轮请求的正是自己预热轮刚写进树的内容，更早格子留下"
+        "按并发升序连着跑，格间不清缓存，记录波按轮次奇偶交替入场方向（偶数轮"
+        "降序、奇数轮升序——每一轮都先打上一轮留在驻留尾的行）——记录轮请求的"
+        "正是自己预热轮刚写进树的内容，更早格子留下"
         "的只是同会话的等深/更深副本，不改变命中深度"
         if conv else
         "每格自成一条链：格内按轮发（第 1..K-1 轮预热 → 第 K 轮记录），格与格"
