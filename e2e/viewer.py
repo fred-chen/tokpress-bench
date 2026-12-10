@@ -858,7 +858,7 @@ function capLeak(cell, prof) {
   });
   return n;
 }
-const X_UNIT_CONC = "并发 C（一波同时装载的行数）";
+const X_UNIT_CONC = "并发请求数";
 const CAP_METRICS = [
   { key: "agg_tps", head: "1. 总 tokens/s（prefill + decode，wall 口径）",
     fmt: fmtTps, log: false, height: 300, unit: "tokens/s" },
