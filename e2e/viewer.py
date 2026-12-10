@@ -32,6 +32,7 @@ renderer also accepts a payload of the other series.
 from __future__ import annotations
 
 import json
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -1384,6 +1385,42 @@ def write_page(runs_dir: Path, series: Optional[str], *, css: str,
         path.write_text(html, encoding="utf-8")
         paths[name] = path
     return paths
+
+
+def clean_runs_facets(runs_dir: Path) -> int:
+    """Keep runs/ a directory of JSON results and nothing else.
+
+    No e2e path writes the markdown facet, the chart files, the series pages
+    or the catalogue any more: the report server answers every page and the
+    catalogue FROM THIS CODE at request time -- the viewer HTML ships in
+    the repo, it is not a run artefact.  Builds before that rule left those
+    files behind, so the sweep removes the whole legacy set (per-run .md,
+    both series' pages and aliases, the home loader, the catalogue
+    snapshot, the chart dirs) -- idempotent, returns how many went away."""
+    runs_dir = Path(runs_dir)
+    removed = 0
+
+    def _gone(f: Path) -> None:
+        nonlocal removed
+        if f.is_file():
+            f.unlink()
+            removed += 1
+
+    for f in sorted(runs_dir.glob("*.md")):
+        _gone(f)
+    names = {"index.html", CATALOGUE_NAME}
+    for ser in SERIES:
+        names.add(ser["page"])
+        if ser.get("alias"):
+            names.add(ser["alias"])
+    for name in names:
+        _gone(runs_dir / name)
+    for chart_dir in (runs_dir / "charts-capacity",
+                      runs_dir / "charts-benefit"):
+        if chart_dir.is_dir():
+            shutil.rmtree(chart_dir, ignore_errors=True)
+            removed += 1
+    return removed
 
 
 def refresh(runs_dir: Path, series: str, *, css: str, switcher: str = "",

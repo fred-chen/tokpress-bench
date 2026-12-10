@@ -622,7 +622,7 @@ def test_allow_unproven_runs_anyway_and_flags_them(tmp_path, monkeypatch):
     jp = next(tmp_path.glob("e2e-capacity-*.json"))
     doc = json.loads(jp.read_text(encoding="utf-8"))
     assert next(iter(doc["cells"].values()))["unproven"] == 4
-    md = jp.with_suffix(".md").read_text(encoding="utf-8")
+    md = _md_of(jp)
     assert "无法证明归属" in md
 
 
@@ -968,7 +968,7 @@ def test_every_scenario_owns_its_result_file(tmp_path, monkeypatch):
     assert "split_of" not in doc and doc["scenario_set"] == [wid]
     assert doc["cells"] and all(c.get("workload") == wid
                                 for c in doc["cells"].values())
-    assert (tmp_path / (files[0].stem + ".md")).is_file()
+    assert not (tmp_path / (files[0].stem + ".md")).exists()
     # the report centre lists this file as the run
     rows = cs.rs._scan(tmp_path, [cs.rs.CAPACITY_PREFIX])
     assert doc["stamp"] in [r.get("stamp") for r in rows]
@@ -1003,7 +1003,7 @@ def test_rendering_a_migrated_file_relative_does_not_delete_it(
     rel = Path(jp.name)                # same file, spelled relative
     assert cs.render_only(Path(rel)) == 0
     assert jp.is_file()                # not migrated away, not deleted
-    assert jp.with_suffix(".md").is_file()
+    assert not jp.with_suffix(".md").exists()
     assert "移除" not in (capsys.readouterr().out + capsys.readouterr().err)
 
 
@@ -1122,27 +1122,35 @@ def test_replay_rounds_chain_answers_and_record_every_round():
         "-r2")
 
 
-def test_json_only_writes_no_markdown_no_charts(tmp_path, monkeypatch):
-    """The runs/ facet rule the user asked for: JSON only -- the viewer
-    renders everything from the payload; even a --render-only refresh must
-    not resurrect the md/chart facets (the payload remembers the promise)."""
+def test_runs_keep_only_json_never_md_html_or_charts(tmp_path, monkeypatch):
+    """The runs/ rule, unconditionally: JSON results only.  No markdown
+    facet, no chart files, no static pages or catalogue snapshot -- the
+    viewer HTML and the catalogue are CODE the report server renders per
+    request.  A --render-only refresh obeys the same rule, and leftovers of
+    older builds are swept away."""
     _fake_main_args(tmp_path, monkeypatch)
     _fake_engine(monkeypatch)
+    (tmp_path / "e2e-capacity-OLD.md").write_text("stale",
+                                                  encoding="utf-8")
+    (tmp_path / "capacity-index.html").write_text("<stale/>",
+                                                  encoding="utf-8")
+    (tmp_path / "report-catalogue.json").write_text("{}",
+                                                    encoding="utf-8")
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
-                    "8193+128", "--concurrency", "1", "--json-only",
-                    "--run-label", "json", "--no-serve"]) == 0
+                    "8193+128", "--concurrency", "1", "--run-label",
+                    "json", "--no-serve"]) == 0
     js = next(x for x in tmp_path.glob("e2e-capacity-*.json")
               if "-json-" in x.stem)
-    assert not list(tmp_path.glob("e2e-capacity-*.md"))
-    assert not (tmp_path / "charts-capacity").exists()
     doc = json.loads(js.read_text(encoding="utf-8"))
-    assert doc["json_only"] is True and doc["charts"] == []
-    # a stray md from an older non-json run is removed, and re-rendering
-    # the payload honours json_only instead of rebuilding facets
-    js.with_suffix(".md").write_text("stale", encoding="utf-8")
+    assert doc["charts"] == [] and "json_only" not in doc
+    assert not list(tmp_path.glob("*.md"))
+    assert not list(tmp_path.glob("*.html"))
+    assert not (tmp_path / "report-catalogue.json").exists()
+    assert not (tmp_path / "charts-capacity").exists()
+    # re-rendering is just as shy: JSON rewritten, no facets resurrected
     assert cs.render_only(js) == 0
-    assert not js.with_suffix(".md").exists()
-    assert not list(tmp_path.glob("e2e-capacity-*.md"))
+    assert not list(tmp_path.glob("*.md"))
+    assert not list(tmp_path.glob("*.html"))
 
 
 def test_record_rounds_alternate_entry_direction():
@@ -1324,7 +1332,7 @@ def test_render_only_upgrades_pre_workload_json(tmp_path, monkeypatch):
     assert cs.render_only(jp) == 0
     out = next(tmp_path.glob("e2e-capacity-OLD-*.json"))
     assert not jp.exists()     # legacy bundle superseded by scenario files
-    md = out.with_suffix(".md").read_text(encoding="utf-8")
+    md = _md_of(out)
     assert "≤ 8" in md and "10/64" in md          # real values, not dashes
     assert "|---|---|---|---|" in md               # tier table well formed
 
@@ -1491,7 +1499,8 @@ def test_report_documents_the_chain_strategy(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     cs.main(["--endpoint", "http://ai4090:30000", "--concurrency", "1,4,8"])
-    md = next(tmp_path.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
+    assert not list(tmp_path.glob("e2e-capacity-*.md"))
+    md = _md_of(next(tmp_path.glob("e2e-capacity-*.json")))
     assert "replay 链" in md                 # ascending K rides one cold reset
     assert "grace **30s 不缩短**" in md
     assert "本场执行账" in md
@@ -1654,7 +1663,7 @@ def test_render_only_backfills_geometry_from_analysis_files(tmp_path,
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     assert cs.render_only(jp) == 0
     out = next(tmp_path.glob("e2e-capacity-GEO-*.json"))
-    md = out.with_suffix(".md").read_text(encoding="utf-8")
+    md = _md_of(out)
     assert "注意（不可命中负载）" in md
 
 
@@ -1739,7 +1748,38 @@ def vw_catalogue_name():
     return "report-catalogue.json"
 
 
-def test_write_index_lists_capacity_runs(tmp_path, monkeypatch):
+def _md_of(jp):
+    """The markdown report for one scenario file, rendered IN MEMORY.
+
+    e2e runs no longer write .md facets -- runs/ keeps JSON results only --
+    but the renderer is code that stays under test: what a report would say
+    is still exactly what these files assert."""
+    doc = json.loads(Path(jp).read_text(encoding="utf-8"))
+    a = cs._args_from_doc(doc)
+    wid = next(iter(doc["workloads"]))
+    cells_w = [c for c in doc["cells"].values()
+               if (c.get("workload") or "") == wid]
+    scope = "%s/%s" % (doc["stamp"], cs._wid_slug(wid))
+    return cs.render_markdown(cs._args_scoped(a, wid), scope, cells_w, {})
+
+
+def _srv():
+    """The report server module by path (pages come from CODE, and its page
+    builders are exactly what the tests need to inspect)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "_report_server_test",
+        Path(str(cs.__file__)).parent / "report_server.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_pages_are_served_from_code_and_list_the_runs_on_disk(tmp_path,
+                                                              monkeypatch):
+    """The viewer pages are part of the e2e CODE, not of runs/: the server
+    renders them per request, and the catalogue it answers with is scanned
+    from whatever JSON is on disk right now."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     doc = {"stamp": "S1", "endpoint": "http://ai4090:30000",
@@ -1748,26 +1788,24 @@ def test_write_index_lists_capacity_runs(tmp_path, monkeypatch):
            "cells": {"a": {"beyond": 1}}}
     (tmp_path / "e2e-capacity-S1.json").write_text(json.dumps(doc),
                                                    encoding="utf-8")
-    (tmp_path / "e2e-capacity-S1.md").write_text("# S1 报告\n\n正文\n",
-                                                 encoding="utf-8")
-    (tmp_path / "e2e-capacity-S1.html").write_text("<html>S1</html>",
-                                                   encoding="utf-8")
-    path = cs.write_index("S1")
-    html = path.read_text(encoding="utf-8")
-    # the centre page is now a DATA BROWSER: no run data is baked in, it reads
-    # the catalogue and fetches whatever the reader picks
-    assert "capacity-index.html" in str(path)
+    srv = _srv()
+    html = srv.page_html("/capacity-index.html")
+    assert html and srv.page_html("/capacity-viewer.html") == html
+    # a data browser: no run data baked in, the catalogue fetched live
     assert vw_catalogue_name() in html
-    # nothing from the run is inlined: no endpoint string, no report body
-    assert "http://ai4090:30000" not in html and "正文" not in html
-    assert 'class="series"' in html and '<span class="on">缓存扩容性能</span>' in html
+    assert "http://ai4090:30000" not in html
+    assert 'class="series"' in html
+    assert '<span class="on">缓存扩容性能</span>' in html
     assert "./index.html" in html
-    assert (tmp_path / "capacity-viewer.html").is_file()   # stable alias
-    catalogue = json.loads((tmp_path / vw_catalogue_name()).read_text(
-        encoding="utf-8"))
-    listed = [r for r in catalogue["runs"] if r["file"] == "e2e-capacity-S1.json"]
+    assert srv.page_html("/") is not None          # home loader too
+    assert srv.page_html("/whatever.json") is None  # not a page route
+    # ... and none of it touched the filesystem
+    assert not list(tmp_path.glob("*.html"))
+    assert not (tmp_path / vw_catalogue_name()).exists()
+    catalogue = cs.vw.build_catalogue(tmp_path)
+    listed = [r for r in catalogue["runs"] if r["file"]
+              == "e2e-capacity-S1.json"]
     assert listed and listed[0]["series"] == "capacity"
-    # (deep links into the browser are the printed serve_report URL)
 
 
 def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
@@ -1791,11 +1829,12 @@ def test_render_only_round_trips_a_saved_run(tmp_path, monkeypatch):
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     assert cs.render_only(jp) == 0
     out = next(tmp_path.glob("e2e-capacity-S9-*.json"))
-    md = out.with_suffix(".md").read_text(encoding="utf-8")
+    md = _md_of(out)
     assert "## 0. 速览" in md
-    # no per-run HTML any more: the viewer page is the only renderer
+    # no per-run HTML, and no written pages either: the viewer page is the
+    # only renderer, and the report server SERVES it from the viewer code
     assert not (tmp_path / "e2e-capacity-S9.html").exists()
-    assert (tmp_path / "capacity-index.html").is_file()
+    assert not (tmp_path / "capacity-index.html").exists()
 
 
 def test_home_page_is_a_one_click_file_index(tmp_path):
@@ -1807,12 +1846,8 @@ def test_home_page_is_a_one_click_file_index(tmp_path):
     """
     cb = cs.cb
     vw = cs.vw
-    paths = vw.refresh(tmp_path, "capacity", css=cb.HTML_CSS,
-                       switcher=cs.rs.switcher_bar("capacity"),
-                       home_switcher=cs.rs.switcher_bar("home"))
-    home = tmp_path / "index.html"
-    assert home.is_file() and paths.is_file()
-    html = home.read_text(encoding="utf-8")
+    html = vw.render_page(series=None, css=cb.HTML_CSS,
+                          switcher=cs.rs.switcher_bar("home"))
     # no two-card menu, no per-series entry buttons -- just the loader
     assert "进入容量阶梯中心" not in html
     assert "进入缓存收益阶梯中心" not in html
@@ -1830,21 +1865,21 @@ def test_home_page_is_a_one_click_file_index(tmp_path):
     # newest-first is the default sort
     assert 'sort: "time_desc"' in html
 
-    # an empty runs/ still yields a usable page ("暂无运行" in the list)
-    (tmp_path / "index.html").unlink()
-    vw.refresh(tmp_path, "capacity", css=cb.HTML_CSS,
-               home_switcher=cs.rs.switcher_bar("home"))
-    assert "暂无运行" in (tmp_path / "index.html").read_text(encoding="utf-8")
+    # the empty-state hint ships in the page itself: an empty runs/ still
+    # yields a usable list (the rows are fetched at view time, never baked)
+    assert "暂无运行" in html
 
 
 def test_cache_benefit_centre_and_home(tmp_path):
-    """emit_index writes THIS series' browser page (cache-benefit.html) and
-    refreshes the home file index (index.html); the switcher keeps both
-    reachable from either page."""
+    """emit_index keeps runs/ clean (JSON only) and points at the page the
+    SERVER renders from code; the viewer HTML stays in the repo, the switch
+    bar keeps both centres reachable."""
     cb = cs.cb
     centre = cb.emit_index(tmp_path)
     assert centre.name == "cache-benefit.html"
-    html = centre.read_text(encoding="utf-8")
+    assert not centre.exists()          # served, never written
+    html = cs.vw.render_page(series="benefit", css=cb.HTML_CSS,
+                             switcher=cs.rs.switcher_bar("cache-benefit"))
     assert '<span class="on">缓存收益阶梯</span>' in html
     assert "./capacity-index.html" in html                # sibling centre
     assert "./index.html" in html                         # home pill
@@ -1856,16 +1891,19 @@ def test_cache_benefit_centre_and_home(tmp_path):
                               "cells": {"a": {}, "b": {"beyond": 1}}}),
                   encoding="utf-8")
     cb.emit_index(tmp_path)
-    # the centre is a browser page: the run is in the catalogue, not inlined
-    html2 = centre.read_text(encoding="utf-8")
-    assert "report-catalogue.json" in html2
-    assert "http://e:1" not in html2          # no run data baked into the page
-    cat = json.loads((tmp_path / "report-catalogue.json").read_text(
-        encoding="utf-8"))
+    # emit_index CLEANED, it wrote nothing: runs stays JSON-only and the
+    # page -- the same browser code the server serves -- bakes in no data
+    assert not centre.exists() and not (tmp_path / "benefit-viewer.html").exists()
+    assert not list(tmp_path.glob("*.html"))
+    assert not (tmp_path / "report-catalogue.json").exists()
+    cat = cs.vw.build_catalogue(tmp_path)     # the server's per-request scan
     assert any(r["stamp"] == "S3" for r in cat["runs"])
-    assert (tmp_path / "benefit-viewer.html").is_file()   # stable alias
-    # the landing page is the unified loader, refreshed by the same call
-    home = (tmp_path / "index.html").read_text(encoding="utf-8")
+    page = cs.vw.render_page(series="benefit", css=cb.HTML_CSS,
+                             switcher=cs.rs.switcher_bar("cache-benefit"))
+    assert "report-catalogue.json" in page
+    assert "http://e:1" not in page          # no run data baked into the page
+    home = cs.vw.render_page(series=None, css=cb.HTML_CSS,
+                             switcher=cs.rs.switcher_bar("home"))
     assert 'id=picker' in home and "data-sort=time_desc" in home
     assert "进入容量阶梯中心" not in home
 
@@ -2047,7 +2085,7 @@ def test_flat_run_reports_without_tier_claims(tmp_path, monkeypatch):
     rc = cs.main(["--endpoint", "http://ai4090:30000",
                   "--scenario", "coding", "--concurrency", "1,4"])
     assert rc == 0
-    md = next(tmp_path.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
+    md = _md_of(next(tmp_path.glob("e2e-capacity-*.json")))
     assert "直跑模式（默认）" in md
     # flat = one deployment: no 部署 / K columns, no repeated label
     assert "—（不分层，不预热）" not in md
@@ -2094,7 +2132,7 @@ def test_legacy_payloads_normalise_to_the_current_vocabulary(tmp_path,
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     assert cs.render_only(jp) == 0
     out = next(tmp_path.glob("e2e-capacity-OLDV-*.json"))
-    md = out.with_suffix(".md").read_text(encoding="utf-8")
+    md = _md_of(out)
     assert "仅 HBM" in md and "KeyError" not in md
     args = cs._args_from_doc(doc)
     assert args.profiles == ["device", "device+host",
@@ -2150,8 +2188,7 @@ def test_resume_merges_into_the_same_stamp(tmp_path, monkeypatch, capsys):
     assert {r["conc"] for r in carried} == {1, 2}
     assert all(r["origin"] == "MERGE1" for r in carried)
     assert doc["resumed_runs"] and doc["resumed_runs"][0]["stamp"] == "MERGE1"
-    md = (tmp_path / "e2e-capacity-MERGE1-len16385xd1.md").read_text(
-        encoding="utf-8")
+    md = _md_of(next(tmp_path.glob("e2e-capacity-MERGE1-*.json")))
     assert "本运行含补跑合并" in md
     assert "补跑（`--resume`）只跑缺的格" in md
     assert "沿用 MERGE1" in md                   # §6 wave-source column
@@ -2254,7 +2291,7 @@ def test_no_warmup_run_records_the_regime(tmp_path, monkeypatch):
     assert doc["warmup"] is False
     assert doc["profiles"] == ["nocache"]
     assert doc["continuation"] == "dataset"
-    md = jp.with_suffix(".md").read_text(encoding="utf-8")
+    md = _md_of(jp)
     assert "无预热·全量重算" in md
 
 
@@ -2287,8 +2324,7 @@ def test_resume_with_nothing_left_to_run_renders_the_merged_report(
     doc = json.loads((tmp_path / "e2e-capacity-DONE1-len16385xd1.json")
                      .read_text(encoding="utf-8"))
     assert doc["kept_cells"] == 3 and len(doc["cells"]) == 3
-    merged_md = (tmp_path / "e2e-capacity-DONE1-len16385xd1.md"
-                 ).read_text(encoding="utf-8")
+    merged_md = _md_of(tmp_path / "e2e-capacity-DONE1-len16385xd1.json")
     assert "本运行含补跑合并" in merged_md
 
 
@@ -2316,7 +2352,7 @@ def test_resume_can_add_a_workload_to_the_same_run(tmp_path, monkeypatch,
     assert all(d["scenario_set"] == ["len16385xd1", "len32001xd1"]
                for d in docs)
     assert sum(len(d["cells"]) for d in docs) == 2
-    mds = [x.with_suffix(".md").read_text(encoding="utf-8") for x in js]
+    mds = [_md_of(x) for x in js]
     assert any("32001" in m for m in mds)
     assert any("沿用 ADDW" in m for m in mds)
 
@@ -2402,7 +2438,7 @@ def test_legacy_cumulative_rows_land_on_the_reference_line(tmp_path,
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     assert cs.render_only(jp) == 0
     out = next(tmp_path.glob("e2e-capacity-OLDL3-*.json"))
-    md = out.with_suffix(".md").read_text(encoding="utf-8")
+    md = _md_of(out)
     assert "HBM + L2 + L3（全开）" in md
     # cumulative legacy rows may never be presented as the no-L2 deployment
     assert "HBM + L3（device+storage）" not in md
@@ -2951,7 +2987,7 @@ def test_three_segment_run_records_the_mean_of_rounds(tmp_path, monkeypatch):
     rec = [st for st in steps if st["kind"] == "measure"]
     assert len(rec) == 2
     assert all(st.get("new_prompt_tokens") == 64 for st in rec)
-    md = jp.with_suffix(".md").read_text(encoding="utf-8")
+    md = _md_of(jp)
     assert "逐轮明细" in md and "每轮新增提示 64" in md
 
 
@@ -3096,7 +3132,7 @@ def test_flat_two_turn_run_end_to_end(tmp_path, monkeypatch):
     assert [c["warm_target"] for c in cells] == [1, 4]
     assert [c["hits"] for c in cells] == [1, 4]
     assert all(c["cell"].endswith("t2") for c in cells)
-    md = js.with_suffix(".md").read_text(encoding="utf-8")
+    md = _md_of(js)
     assert "×2 轮（记录第 2 轮，前缀 8321）" in md
     assert "每格是一场 2 轮对话" in md
     assert "引擎上一轮实际回吐的那 N 个" in md      # replay: real answers
@@ -3180,7 +3216,7 @@ def test_run_label_is_part_of_every_output_file(tmp_path, monkeypatch):
     assert len(got) == 1 and all("-a100-l1-2" in g.stem for g in got), got
     stem = got[0].stem
     assert stem.endswith("-a100-l1-2-len8193xd128-t2"), stem
-    assert (tmp_path / (stem + ".md")).is_file()
+    assert not (tmp_path / (stem + ".md")).exists()
     # a run produces data (+ text archive), never a page of its own
     assert not (tmp_path / (stem + ".html")).exists()
 
@@ -3229,7 +3265,7 @@ def test_render_only_keeps_the_name_and_refreshes_the_label(tmp_path,
     assert cs.main(["--render-only", str(js)]) == 0
     got = capsys.readouterr()
     assert "重写负载标签" in (got.out + got.err)
-    assert js.with_suffix(".md").read_text(encoding="utf-8").count(
+    assert _md_of(js).count(
         "×2 轮（记录第 2 轮，前缀 8321）") > 0
     # no parallel unlabeled copy was created (the facet hangs off the SAME
     # stem, so a re-render refreshes it in place instead of forking a family)

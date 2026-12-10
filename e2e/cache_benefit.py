@@ -1954,10 +1954,10 @@ def emit_index(runs_dir: Path, current_md: Optional[Path] = None,
     `current_md`/`current_json` are kept for call-site compatibility: the
     catalogue is rebuilt from what is on disk, so the newest run is always in it.
     """
-    path = vw.refresh(runs_dir, "benefit", css=HTML_CSS,
-                      switcher=report_series.switcher_bar("cache-benefit"),
-                      home_switcher=report_series.switcher_bar("home"))
-    return path
+    # the page is SERVED from the viewer code now -- runs/ keeps JSON only
+    vw.clean_runs_facets(runs_dir)
+    ser = next(s for s in vw.SERIES if s["id"] == "benefit")
+    return Path(runs_dir) / ser["page"]
 
 
 def _port_open(port: int, host: str = "127.0.0.1") -> bool:
