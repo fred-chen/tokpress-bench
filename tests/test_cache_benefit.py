@@ -147,6 +147,9 @@ def test_serve_report_prints_urls_when_reusing(tmp_path, monkeypatch, capsys):
 
     class _Resp:
         status = 200
+        # the catalogue-aware marker: without it a 200 means "some other
+        # thing owns the port", never "our server is up"
+        headers = {"X-KVPress-Report": "1"}
 
         def __enter__(self):
             return self
@@ -164,6 +167,30 @@ def test_serve_report_prints_urls_when_reusing(tmp_path, monkeypatch, capsys):
     assert "view: http://127.0.0.1:8388/e2e-capacity-S.html" in out
     assert "view: http://10.0.0.9:8388/e2e-capacity-S.html" in out
     assert "首页: http://127.0.0.1:8388/" in out
+
+
+def test_serve_report_refuses_a_bare_http_server(tmp_path, monkeypatch,
+                                                 capsys):
+    """An old plain `http.server` answers 200 but serves a FROZEN catalogue
+    (the exact bug of hand-deleted payloads still being listed).  It must not
+    be treated as reusable, and with no recorded pid it must not be killed
+    either -- the port walk takes over instead."""
+    import urllib.request
+
+    class _Bare:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _Bare())
+    monkeypatch.setattr(cb, "_port_open", lambda port: True)
+    monkeypatch.setattr(cb, "lan_ips", lambda: [])
+    assert cb.serve_report(tmp_path, "x.html", 8388, True) is None
+    assert "no free port" in capsys.readouterr().err
 
 
 def test_serve_report_disabled_prints_nothing(tmp_path, monkeypatch, capsys):
