@@ -713,6 +713,34 @@ def test_run_step_sends_scenario_length_and_verifies_it(tmp_path, monkeypatch,
     assert "容量折算" in capsys.readouterr().err
 
 
+def test_run_step_forwards_request_order(tmp_path, monkeypatch):
+    seen = {}
+
+    class P:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(argv, capture_output, text):
+        seen["argv"] = list(argv)
+        return P()
+
+    monkeypatch.setattr(cs.subprocess, "run", fake_run)
+    monkeypatch.setattr(cs.cb, "latest_analysis",
+                        lambda label, since: tmp_path / "a.analysis.json")
+    (tmp_path / "a.analysis.json").write_text(json.dumps(
+        {"run": {"summary": {}, "result_path": None,
+                 "config": {"prompt_tokens": 56000}},
+         "attributions": []}), encoding="utf-8")
+    monkeypatch.setattr(cs.time, "sleep", lambda *_: None)
+    step = {"kind": "measure", "cell": "coding-live-len56000xc2xd700",
+            "label": "x", "n": 2, "warm": 1,
+            "order": "desc"}
+    cs.run_step(_plan_args(), step)
+    argv = seen["argv"]
+    assert argv[argv.index("--order") + 1] == "desc"
+
+
 # ----------------------------------------------------- coverage / manual ---
 def _cov(**kw):
     a = _args()
@@ -1068,6 +1096,33 @@ def test_replay_flat_chains_the_whole_ladder_behind_one_reset():
     for e in ch["cells_seq"]:
         assert e["wave"]["step"]["slice_tokens"] == 56000
         assert e["wave"]["step"]["prompt_tokens"] == 56700
+        # the recorded wave enters from the high row: the warm wave leaves its
+        # LAST-touched rows resident; ascending entry lets front recomputes
+        # evict them before they are admitted (g1 c30 hit 0/30 that way)
+        assert e["wave"]["step"]["order"] == "desc"
+    for e in ch["cells_seq"]:
+        for r in e["rounds"]:
+            assert all("order" not in st for st in r)   # warm stays asc
+
+
+def test_replay_record_wave_dispatches_desc(tmp_path, monkeypatch):
+    _fake_main_args(tmp_path, monkeypatch)
+    got = []
+
+    def fake(args, step):
+        if step["kind"] == "control":
+            return {"cleared": True}
+        got.append((step["kind"], step.get("order")))
+        if step["kind"] == "measure":
+            return _mk_meas(step["n"], tiers=["device"] * step["n"])
+        return _mk_replay_meas(step)
+
+    monkeypatch.setattr(cs, "run_step", fake)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
+                    "8193+128", "--turns", "2", "--concurrency",
+                    "1,4"]) == 0
+    assert got == [("warm", None), ("measure", "desc"),
+                   ("warm", None), ("measure", "desc")]
 
 
 def test_replay_rounds_slice_the_previous_answer_and_chain_by_offset():

@@ -75,6 +75,10 @@ tokpress **不知道**引擎是 SGLang 还是 vLLM，不做缓存分层判断，
 | `--mode` | `prefill`（`max_tokens=1`）或 `decode` |
 | `--decode-tokens` | decode 的 `max_tokens` |
 | `--prefix-ids` | 第二段的 ids 文件，可重复；见「三段式前缀」 |
+| `--order asc\|desc` | 一波内各行的**发出**顺序（默认 asc）。回放场景用 desc：
+  预热波留在缓存里的是它**最后触碰**的尾部行；记录波若升序入场，前排未命中的
+  行会现场重算，其写入按 LRU 把还没入场的尾部热行挤掉——升序 30 行在纯 HBM
+  引擎实测 0/30 命中，降序先收驻留尾部 |
 | `--record-output-ids[=FILE]` | 把引擎生成的 ids 记进结果（`output_ids`）；completions 协议下自动带 `return_token_ids`（sglang 字段）。给 `=FILE` 时还把 `{行号: ids}` 写到**这个确切路径**——下一轮直接 `--prefix-ids FILE`，不用去找带时间戳的结果文件（路径必须用 `=` 绑定） |
 | `--request-extra` | 附加请求体字段（JSON），可重复、深合并；引擎专属字段只走这里 |
 | `--capture-raw` | `none` / `first`（默认，存首尾事件+usage/sglext/meta_info）/ `all`（另写 `-events.jsonl.gz`） |

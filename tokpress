@@ -795,6 +795,16 @@ def build_parser(defaults: Dict[str, Any],
                    help="extra request-body fields as a JSON object; repeatable "
                         "and deep-merged in order (engine-specific flags such "
                         "belong here)")
+    p.add_argument("--order", choices=("asc", "desc"), default="asc",
+                   help="dispatch order inside the wave: asc = dataset rows "
+                        "low to high (default); desc = high to low.  desc "
+                        "matters when a wave replays what an earlier wave "
+                        "warmed: the rows warmed LAST are the ones still "
+                        "resident, so a replay wave entering from the high "
+                        "end collects those hits before the unavoidable "
+                        "recomputes LRU-evict them (measured: an ascending "
+                        "30-row replay on an HBM-only engine hit 0/30 "
+                        "although ~4 rows were resident at wave start)")
     p.add_argument("--capture-raw", choices=("none", "first", "all"),
                    default=defaults["capture_raw"],
                    help="raw reply fields to keep: 'first' keeps first/last SSE "
@@ -1555,7 +1565,11 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
                         sample.ok = False
                     return sample
 
-            samples = await asyncio.gather(*(one(i) for i in range(args.num_requests)))
+            seq = list(range(args.num_requests))
+            if getattr(args, "order", "asc") == "desc":
+                seq.reverse()
+            samples = await asyncio.gather(*(one(i) for i in seq))
+            samples = sorted(samples, key=lambda s_: s_.index)
             wall_s = time.perf_counter() - started
     finally:
         if raw_fh is not None:
@@ -1627,6 +1641,7 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
             "model": model,
             "model_source": model_source,
             "config_digest": run_digest(args, dataset, model),
+            "request_order": getattr(args, "order", "asc"),
         },
         "config": config,
         "server": {

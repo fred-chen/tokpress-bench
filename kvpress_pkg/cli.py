@@ -108,6 +108,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="forward tokpress --prefix-ids: a file of token ids "
                           "appended to each request's dataset slice (stage 2 "
                           "of the prompt); repeatable, later files override")
+    run.add_argument("--order", choices=("asc", "desc"), default=None,
+                     help="forward tokpress --order: desc dispatches dataset "
+                          "rows high-to-low, so a replay wave collects the "
+                          "rows an earlier wave warmed LAST (the resident "
+                          "tail) before recomputes evict them")
     run.add_argument("--cache-layer", choices=("device", "host", "storage"),
                      default=None,
                      help="after the run, place its KV in the given tier; "
@@ -382,6 +387,7 @@ _RUN_OVERRIDES = {
     "capture_raw": "capture_raw",
     "prefix_ids": "prefix_ids",
     "record_output_ids": "record_output_ids",
+    "order": "order",
     "request_extra": "request_extra",
     "verify_dataset": "verify_dataset",
     "cache_layer": "cache_layer",

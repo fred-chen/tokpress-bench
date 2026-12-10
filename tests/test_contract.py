@@ -244,6 +244,19 @@ def test_prefix_ids_shape_is_sniffed_from_content(workdir, dataset,
     assert [s["prompt_tokens_target"] for s in d["samples"]] == [33, 34]
 
 
+def test_order_desc_echoes_and_keeps_row_order(workdir, dataset,
+                                               sglang_server):
+    _send(workdir, dataset, sglang_server, "--order", "desc",
+          "--decode-tokens", "2", "--label", "orddesc")
+    doc = json.loads(_result_of(workdir, "orddesc").read_text(
+        encoding="utf-8"))
+    assert doc["run"]["request_order"] == "desc"
+    # dispatch order is reversed, the REPORT is not: rows stay ascending and
+    # every prefix/stage mapping keeps addressing the same row
+    rows = [s["dataset_row"] for s in doc["samples"]]
+    assert rows == sorted(rows) and len(rows) == 2
+
+
 def test_argv_forwards_record_ids_file_binding():
     from kvpress_pkg.contract import tokspress_argv
     base = {"dataset": "d.ids", "prompt_tokens": 8, "num_requests": 1}
@@ -253,3 +266,8 @@ def test_argv_forwards_record_ids_file_binding():
     argv = tokspress_argv(dict(base, record_output_ids="state/tails.json"),
                           {"endpoint": "http://e"}, {})
     assert "--record-output-ids=state/tails.json" in argv
+    argv = tokspress_argv(dict(base, order="desc"), {"endpoint": "http://e"},
+                          {})
+    assert argv[argv.index("--order") + 1] == "desc"
+    assert "--order" not in tokspress_argv(base, {"endpoint": "http://e"},
+                                           {})

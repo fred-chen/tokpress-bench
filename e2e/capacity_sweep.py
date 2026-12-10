@@ -985,6 +985,13 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                 # decode beyond it (20261210: 56700+700=57400, caught by the
                 # engine-echo guard before any cell was written)
                 wave["step"]["slice_tokens"] = turn_prompt(wl, turns_n - 1)
+                # dispatch the recorded wave from the HIGHEST row down: the
+                # warm wave leaves its LAST-touched rows resident (LRU), and
+                # an ascending replay spends its front recomputes evicting
+                # that tail before those rows are themselves admitted
+                # (20261210 g1 c30: 0/30 hits although ~4.6 rows were
+                # resident at wave start; desc banks them first)
+                wave["step"]["order"] = "desc"
                 waves_all.append(wave)
                 warm_rows_total += conc
                 cells_seq.append({"conc": conc, "k": conc, "cells": names,
@@ -1164,6 +1171,8 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
         extra += ["--prefix-ids", str(cf)]
     if step.get("record_output_ids"):
         extra += ["--record-output-ids"]
+    if step.get("order"):
+        extra += ["--order", str(step["order"])]
     argv = _kvpress_argv(args, extra)
     log("$ " + " ".join("./kvpress" if a == str(KVPRESS) else a
                         for a in argv))
@@ -1864,7 +1873,10 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         A(lines, "- **直跑模式（默认，不加 `--tiers`）**，replay 续写：不折算 "
               "K，**一条链只做一次冷重置**——`drop_cache --include-storage` → "
               "grace 之后，各并发档按升序连着跑：每格 = 第 1..K-1 轮预热波 → 第 "
-              "K 轮记录波，**格间不清缓存**。这在 replay 口径下是干净的：记录轮"
+              "K 轮记录波，**格间不清缓存**；记录波按行号**从高到低**入场——"
+              "预热在树上留住的是最后触碰的尾部行，升序入场会让前排重算在尾部"
+              "行被准入前就把它们挤出（g1 c30 实测 0/30，理论保底本有 ~4 行）。"
+              "这在 replay 口径下是干净的：记录轮"
               "请求的前缀由**本格的预热轮刚刚写成**，早先格子留下的是同一批会话"
               "的等深/更深副本——命中深度由请求自身封顶，多出来的树内容既进不了"
               "这次命中、也只是同一会话的旁支；旧行的预热因此变成便宜的恢复，省"
@@ -3800,8 +3812,9 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         "分层 --tiers %s" % ",".join(args.profiles)))
     log("# 执行策略：%s" % (
         "replay 链：每个负载一次冷重置，之后每格 预热(第1..K-1轮)→记录(第K轮) "
-        "按并发升序连着跑，格间不清缓存——记录轮请求的正是自己预热轮刚写进树"
-        "的内容，更早格子留下的只是同会话的等深/更深副本，不改变命中深度"
+        "按并发升序连着跑，格间不清缓存，记录波按行降序入场（保住预热留下的"
+        "驻留尾部）——记录轮请求的正是自己预热轮刚写进树的内容，更早格子留下"
+        "的只是同会话的等深/更深副本，不改变命中深度"
         if conv else
         "每格自成一条链：格内按轮发（第 1..K-1 轮预热 → 第 K 轮记录），格与格"
         "之间一律冷重置" if getattr(args, "flat", False) and max(

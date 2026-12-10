@@ -92,6 +92,8 @@ def tokspress_argv(run_cfg: Dict[str, Any], target: Dict[str, Any],
         # True = flag only; a string = flag + exact target file (= binds)
         argv += ["--record-output-ids"
                  + ("=" + str(roi) if not isinstance(roi, bool) else "")]
+    if run_cfg.get("order"):
+        argv += ["--order", str(run_cfg["order"])]
     for key, flag in (("prompt_tokens", "--prompt-tokens"),
                       ("num_requests", "--num-requests"),
                       ("decode_tokens", "--decode-tokens"),
