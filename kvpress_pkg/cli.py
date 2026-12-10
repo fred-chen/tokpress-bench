@@ -432,9 +432,14 @@ def detect_main(args: argparse.Namespace) -> int:
         "%s K=%s" % (t, rec["saturation"][t] if rec["saturation"][t]
                      is not None else "--")
         for t in ("device", "host", "storage")))
+    def _iv(t):
+        iv = rec["benefit_intervals"][t]
+        if not iv:
+            return "--"
+        return "%d-%d" % tuple(iv) if iv[1] is not None \
+            else "%d-inf" % iv[0]
     print("  benefit    %s" % "  ".join(
-        "%s:%s" % (t, "%d-%d" % tuple(rec["benefit_intervals"][t])
-                   if rec["benefit_intervals"][t] else "--")
+        "%s:%s" % (t, _iv(t))
         for t in ("device", "host", "storage")))
     print("  points     %s" % ",".join(str(p) for p in rec["concurrency"]))
     for note in rec["notes"]:

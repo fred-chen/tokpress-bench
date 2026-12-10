@@ -18,20 +18,14 @@ with a finite interval:
     (the knee is between them; a point ON it is included too when it is a
     legal concurrency).
 
-Storage reports no total through the engine (mooncake is bounded by its
-cluster config, not by anything /server_info will say).  Two rules keep its
-benefit band sampled anyway:
-
-  * if the backend config names its segment size (mooncake's
-    `global_segment_size`) and the engine anchored bytes-per-token elsewhere
-    (hicache_size GiB <-> host_tokens), the budget is CONVERTED -- an
-    estimated knee, clearly labelled and included in `estimated`;
-  * when the size truly cannot be known, the open-ended band past the last
-    finite knee still gets at least `min_points` geometric probes -- a
-    benefit interval with one point is a coin flip, not a measurement.
-
-Either way at least `min_points` samples land past the last finite knee
-(degradation slope), within --max-concurrency.
+Storage is UNBOUNDED SPACE (the user's rule): its real capacity is never
+sized -- not by /server_info, not by converting the backend's segment
+config.  Where an L3 exists, its hit band (K_last_finite, inf) simply owes
+`min_points` geometric probes -- a benefit interval with one point is a
+coin flip, not a measurement -- and the probe walk stops only at
+--max-concurrency (with a note saying how many fit).  The same "min_points
+past the last finite knee" promise holds for fully bounded ladders too, so
+the degradation slope is always measurable.
 """
 from __future__ import annotations
 
@@ -43,41 +37,6 @@ TIERS: Sequence[Tuple[str, str]] = (
     ("host", "host_tokens"),
     ("storage", "storage_total_tokens"),
 )
-
-
-def _parse_size(text: Any) -> Optional[float]:
-    """16e9 bytes from "16gb", "16 GiB", "16" or a bare number; None if the
-    string is not a size at all."""
-    if isinstance(text, (int, float)) and not isinstance(text, bool):
-        return float(text)
-    t = str(text or "").strip().lower().replace(" ", "")
-    if not t:
-        return None
-    for suf, mult in (("tib", 1024.0 ** 4), ("gib", 1024.0 ** 3),
-                      ("mib", 1024.0 ** 2), ("kib", 1024.0),
-                      ("tb", 1e12), ("gb", 1e9), ("mb", 1e6), ("kb", 1e3),
-                      ("b", 1.0)):
-        if t.endswith(suf):
-            t = t[:-len(suf)]
-            try:
-                return float(t) * mult
-            except ValueError:
-                return None
-    try:
-        return float(t)
-    except ValueError:
-        return None
-
-
-def _bytes_per_token(cache: Dict[str, Any]) -> Optional[float]:
-    """The engine's OWN bytes/token ratio: hicache_size sized the host pool
-    that reports host_tokens -- the same KV layout every tier stores."""
-    ht = cache.get("host_tokens")
-    gib = cache.get("hicache_size_gib")
-    if (isinstance(ht, (int, float)) and ht > 0
-            and isinstance(gib, (int, float)) and gib > 0):
-        return gib * (1024.0 ** 3) / float(ht)
-    return None
 
 
 def footprint(prompt: int, decode: int, turns: int = 1,
@@ -137,7 +96,6 @@ def recommend(cache: Dict[str, Any], prompt: int, decode: int,
         "benefit_intervals": {},
         "concurrency": [],
         "notes": [],
-        "estimated": [],
     }
     if per <= 0:
         out["notes"].append("footprint is not positive; nothing to plan")
@@ -155,47 +113,30 @@ def recommend(cache: Dict[str, Any], prompt: int, decode: int,
         if isinstance(tok, (int, float)) and tok > 0:
             total += float(tok)
             k = max(1, int(math.floor(safety * total / per)))
-        elif name == "storage" and cache.get("storage_attached"):
-            bpt = _bytes_per_token(cache)
-            seg = _parse_size((cache.get("storage_config") or {}).get(
-                "global_segment_size"))
-            if bpt and seg:
-                est_tokens = seg / bpt
-                total += est_tokens
-                k = max(1, int(math.floor(safety * total / per)))
-                out["estimated"].append("storage")
-                out["notes"].append(
-                    "storage K is ESTIMATED: global_segment_size=%s at "
-                    "%.1f KiB/token (engine's own hicache_size %s GiB = %s "
-                    "host tokens) -> ~%s tok of L3 budget"
-                    % ((cache.get("storage_config") or {}).get(
-                        "global_segment_size"), bpt / 1024.0,
-                       cache.get("hicache_size_gib"),
-                       "{:,}".format(int(cache["host_tokens"])),
-                       "{:,.0f}".format(est_tokens)))
-                if str((cache.get("storage_config") or {}).get(
-                        "enable_ssd_offload")).lower() in ("true", "1"):
-                    out["notes"].append(
-                        "ssd offload is on: the SSD tier sits BEYOND the "
-                        "estimated segment budget; probes past K also "
-                        "sample it")
-        if k is None:
+        if name == "storage":
+            # unbounded space by policy: even a reported total is not a knee
+            # to plan against -- the hit band is open and gets its probes
             out["saturation"][name] = None
-            if name == "storage" and cache.get("storage_attached"):
-                # present but unmeasurable: an OPEN benefit band -- it still
-                # owes the caller min_points of probes past the last knee
+            if cache.get("storage_attached") or (
+                    isinstance(tok, (int, float)) and tok > 0):
                 out["benefit_intervals"][name] = [prev + 1, None]
                 open_band = name
                 out["notes"].append(
-                    "storage is attached but reports no size and no "
-                    "convertible segment config: its benefit band "
-                    "(%d, inf) is sampled by geometric probes only"
-                    % prev)
+                    "storage is treated as unbounded space (its capacity is "
+                    "not modeled): its hit band (%d, inf) is sampled by %d "
+                    "geometric probes" % (prev, min_points))
             else:
                 out["benefit_intervals"][name] = None
                 out["notes"].append(
-                    "%s reports no size: no saturation, no benefit interval"
-                    % name)
+                    "no storage tier reported: nothing past the last knee "
+                    "but the degradation probes")
+            continue
+        if k is None:
+            out["saturation"][name] = None
+            out["benefit_intervals"][name] = None
+            out["notes"].append(
+                "%s reports no size: no saturation, no benefit interval"
+                % name)
             continue
         out["saturation"][name] = k
         if k <= prev:

@@ -51,8 +51,8 @@ def test_standard_three_tier_engine():
     assert rec["saturation"]["host"] == 73
     assert rec["saturation"]["storage"] is None
     _props(rec)
-    # the storage tier is unbounded: it gets a note, never a fake knee
-    assert any("storage" in n for n in rec["notes"])
+    # no storage tier reported at all: a note, not a fake band
+    assert any("no storage tier" in n for n in rec["notes"])
     # and min_points probes past the last finite knee, geometric
     assert [p for p in rec["concurrency"] if p > 73] == [74, 110, 184]
 
@@ -85,35 +85,32 @@ def test_cap_truncates_and_says_so():
     assert 1 in rec["concurrency"]
 
 
-def test_deep_engine_with_reported_storage():
+def test_reported_storage_total_is_still_treated_as_unbounded():
+    """A future engine that DOES report an L3 total changes nothing: the
+    reported number is not planned against, the band stays open."""
     rec = recommend({"device_tokens": 262144, "host_tokens": 524352,
                      "storage_total_tokens": 1048576}, 8193, 128)
-    assert rec["saturation"]["storage"] == (
-        int(0.9 * (262144 + 524352 + 1048576) // 8321))
+    assert rec["saturation"] == {"device": 28, "host": 85, "storage": None}
+    assert rec["benefit_intervals"]["storage"] == [86, None]
     _props(rec)
-    assert rec["benefit_intervals"]["storage"][0] == \
-        rec["benefit_intervals"]["host"][1] + 1
+    assert [p for p in rec["concurrency"] if p > 85] == [86, 128, 214]
 
 
-def test_attached_storage_size_is_estimated_from_the_backend_config():
-    """The engine never reports an L3 total, but mooncake's segment size is
-    in its config and the engine anchors bytes/token via hicache_size <->
-    host_tokens.  That converts to a REAL (labelled estimated) knee, so the
-    storage band gets a bounded interval, brackets and fill like any other."""
+def test_storage_capacity_is_never_turned_into_a_knee():
+    """Even with a convertible backend config AND an anchor present, L3 is
+    unbounded space by policy: no knee, just the open hit band with its
+    probes (the user asked for exactly this -- no capacity modelling)."""
     cache = {"device_tokens": 262144, "host_tokens": 395392,
              "hicache_size_gib": 16, "storage_attached": True,
              "storage_backend": "mooncake",
              "storage_config": {"global_segment_size": "16gb",
                                 "enable_ssd_offload": True}}
     rec = recommend(cache, 8193, 128, turns=3, new_prompt=512)
-    # 16e9 B / (16 GiB / 395,392 tok = 43,451 B/tok) ~= 368,237 tok
-    assert rec["saturation"] == {"device": 24, "host": 61, "storage": 96}
-    assert rec["estimated"] == ["storage"]
-    assert rec["benefit_intervals"]["storage"] == [62, 96]
-    assert any("ESTIMATED" in n for n in rec["notes"])
-    assert any("ssd" in n for n in rec["notes"])
+    assert rec["saturation"] == {"device": 24, "host": 61, "storage": None}
+    assert rec["benefit_intervals"]["storage"] == [62, None]
+    assert any("unbounded" in n for n in rec["notes"])
     _props(rec)
-    assert [p for p in rec["concurrency"] if p > 96] == [97, 144, 240]
+    assert [p for p in rec["concurrency"] if p > 61] == [62, 92, 154]
 
 
 def test_attached_storage_without_convertible_size_probes_the_open_band():
