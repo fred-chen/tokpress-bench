@@ -1105,6 +1105,60 @@ def test_replay_flat_chains_the_whole_ladder_behind_one_reset():
             assert all("order" not in st for st in r)   # warm stays asc
 
 
+def test_per_scenario_split_files(tmp_path, monkeypatch):
+    """每场景一份数据切面：文件名含场景名；bundle 仍是唯一正身。"""
+    _fake_main_args(tmp_path, monkeypatch)
+
+    def fake(args, step):
+        if step["kind"] == "control":
+            return {"cleared": True}
+        if step["kind"] == "measure":
+            return _mk_meas(step["n"], tiers=["device"] * step["n"])
+        return _mk_replay_meas(step)
+
+    monkeypatch.setattr(cs, "run_step", fake)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
+                    "8193+128", "--turns", "2", "--concurrency",
+                    "1,2"]) == 0
+    bundle = next(b for b in tmp_path.glob("e2e-capacity-2*.json"))
+    doc = json.loads(bundle.read_text(encoding="utf-8"))
+    wid = list(doc["workloads"])[0]
+    split_path = tmp_path / ("%s-%s.json" % (bundle.stem, wid))
+    assert split_path.is_file(), sorted(p.name for p in tmp_path.iterdir())
+    split = json.loads(split_path.read_text(encoding="utf-8"))
+    assert split["split_of"] == bundle.stem
+    assert list(split["workloads"]) == [wid]
+    assert set(split["cells"]) == {k for k, v in doc["cells"].items()
+                                   if v.get("workload") == wid}
+    # the report centre lists the bundle as ONE run, never the facets
+    rows = cs.rs._scan(tmp_path, [cs.rs.CAPACITY_PREFIX])
+    stamps = [r.get("stamp") for r in rows]
+    assert bundle.stem[len(cs.rs.CAPACITY_PREFIX):] in stamps
+    assert all(not str(x).endswith("-" + wid) for x in stamps), stamps
+
+
+def test_resume_and_render_refuse_split_files(tmp_path):
+    doc = {"schema": cs.SCHEMA, "stamp": "S", "endpoint": "http://e",
+           "flat": True, "safety": 0.9, "turns": 2,
+           "continuation": "replay", "split_of": "e2e-capacity-S",
+           "capacities": {"device_tokens": 262144.0,
+                          "host_tokens": 524352.0,
+                          "storage_tokens": None, "version": "0.5.20"},
+           "cells": {"c": {"cell": "c", "profile": "live", "conc": 1,
+                           "workload": None, "rep_kinds": ["wave"],
+                           "measure": {"requests": 1,
+                                       "prompt_tokens": 16513}}}}
+    path = tmp_path / "e2e-capacity-S-coding-t2.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    a = _salv_args()
+    a.resume = str(path)
+    a.continuation = "replay"
+    with pytest.raises(SystemExit):
+        cs.load_resume(a)
+    with pytest.raises(SystemExit):
+        cs.render_only(path)
+
+
 def test_replay_record_wave_dispatches_desc(tmp_path, monkeypatch):
     _fake_main_args(tmp_path, monkeypatch)
     got = []
@@ -3361,8 +3415,11 @@ def test_run_label_is_part_of_every_output_file(tmp_path, monkeypatch):
                     "8193+128", "--concurrency", "1", "--run-label",
                     "a100 l1/2"]) == 0
     got = sorted(tmp_path.glob("e2e-capacity-*.json"))
-    assert len(got) == 1 and got[0].stem.endswith("-a100-l1-2")
-    stem = got[0].stem
+    # the bundle plus one per-scenario facet, and EVERY name carries the label
+    assert all("-a100-l1-2" in g.stem for g in got), got
+    main = [g for g in got if g.stem.endswith("-a100-l1-2")]
+    assert len(main) == 1 and len(got) == 2
+    stem = main[0].stem
     for ext in (".md", ".html"):
         assert (tmp_path / (stem + ext)).is_file(), stem + ext
 
@@ -3376,17 +3433,20 @@ def test_resume_updates_the_same_file_even_under_a_new_label(tmp_path,
                     "8193+128", "--concurrency", "1", "--run-label",
                     "first"]) == 0
     before = sorted(tmp_path.glob("e2e-capacity-*.json"))
-    assert len(before) == 1 and before[0].stem.endswith("-first")
+    bundle = [x for x in before if x.stem.endswith("-first")]
+    assert len(bundle) == 1 and len(before) == 2   # bundle + its facet
+    bundle = bundle[0]
     capsys.readouterr()
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--concurrency", "1,4", "--resume",
-                    str(before[0]), "--run-label", "renamed"]) == 0
+                    str(bundle), "--run-label", "renamed"]) == 0
     after = sorted(tmp_path.glob("e2e-capacity-*.json"))
-    # merging into a run must not spawn a second copy of it under the new name
-    assert [p.name for p in after] == [before[0].name]
+    # merging into a run must not spawn a second copy of it under the new
+    # name -- and the facet family (same stem) moves with it, never forks
+    assert [x.name for x in after] == [x.name for x in before]
     got = capsys.readouterr()
     assert "仍写回" in (got.out + got.err)      # and it says so out loud
-    doc = json.loads(before[0].read_text(encoding="utf-8"))
+    doc = json.loads(bundle.read_text(encoding="utf-8"))
     assert sorted(int(c["conc"]) for c in doc["cells"].values()) == [1, 4]
 
 
@@ -3398,7 +3458,8 @@ def test_render_only_keeps_the_name_and_refreshes_the_label(tmp_path,
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--concurrency", "1", "--run-label",
                     "keep"]) == 0
-    js = next(tmp_path.glob("e2e-capacity-*.json"))
+    js = next(x for x in tmp_path.glob("e2e-capacity-*.json")
+              if x.stem.endswith("-keep"))
     doc = json.loads(js.read_text(encoding="utf-8"))
     for w in doc["workloads"].values():
         w["label"] = "自定义 8193×128 tok"      # what a mid-change build wrote
@@ -3409,9 +3470,11 @@ def test_render_only_keeps_the_name_and_refreshes_the_label(tmp_path,
     assert "重写负载标签" in (got.out + got.err)
     assert js.with_suffix(".md").read_text(encoding="utf-8").count(
         "×2 轮（记录第 2 轮，前缀 8321）") > 0
-    # no parallel unlabeled copy was created
-    assert sorted(p.name for p in tmp_path.glob("e2e-capacity-*.json")) == [
-        js.name]
+    # no parallel unlabeled copy was created (the facet hangs off the SAME
+    # stem, so a re-render refreshes it in place instead of forking a family)
+    names = sorted(x.name for x in tmp_path.glob("e2e-capacity-*.json"))
+    assert [n for n in names if not n.startswith(js.stem + "-")] == [js.name]
+    assert any(n.startswith(js.stem + "-") for n in names)
 
 
 def test_section0_says_shared_waves_are_one_measurement(tmp_path, monkeypatch):

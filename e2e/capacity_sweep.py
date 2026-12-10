@@ -2977,6 +2977,31 @@ def run_json_path(args, stamp: str) -> Path:
     return RUNS / (stem + ".json")
 
 
+def _write_splits(payload: Dict[str, Any], out_json: Path) -> None:
+    """Per-scenario data files: <bundle-stem>-<workload>.json holding ONLY
+    that workload's cells.  The bundle stays the single canonical record
+    (resume/compare/index all read it); the splits are read-only data facets
+    named after the scenario they carry -- one JSON per scenario, as the
+    per-scenario analysis wants.  They are skipped by the report centre and
+    refused by --resume."""
+    if (payload.get("kind") == "compare" or payload.get("split_of")):
+        return
+    wls = payload.get("workloads") or {}
+    if not wls:
+        return
+    for wid, wl in wls.items():
+        split = dict(payload)
+        split["cells"] = {k: v
+                          for k, v in (payload.get("cells") or {}).items()
+                          if v.get("workload") == wid}
+        split["workloads"] = {wid: wl}
+        split["split_of"] = out_json.stem
+        (out_json.parent /
+         ("%s-%s.json" % (out_json.stem, wid))).write_text(
+            json.dumps(split, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+
+
 def checkpoint_run(args, stamp: str,
                    cells: List[Dict[str, Any]]) -> Path:
     """Crash insurance, called after every completed chain: rewrite ONLY the
@@ -3000,6 +3025,7 @@ def checkpoint_run(args, stamp: str,
     out = run_json_path(args, stamp)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2)
                    + "\n", encoding="utf-8")
+    _write_splits(payload, out)
     return out
 
 
@@ -3011,6 +3037,10 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
     out_json = run_json_path(args, stamp)
     out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2)
                         + "\n", encoding="utf-8")
+    _write_splits(payload, out_json)
+    if len(payload.get("workloads") or {}):
+        log("[capacity] 场景数据: %s-<场景>.json（每个负载一份切面）"
+            % out_json.stem)
     out_md = out_json.with_suffix(".md")
     out_md.write_text(md, encoding="utf-8")
     emit_html(stamp, md, out_md, out_json)
@@ -3324,6 +3354,11 @@ def load_resume(args) -> None:
         _die("%s 不是 capacity-sweep 的运行 JSON" % path.name)
     if doc.get("kind") == "compare":
         _die("%s 是对比报表，不能被补跑" % path.name)
+    if doc.get("split_of"):
+        _die("%s 是按场景切分的数据切面（split_of=%s），不能作补跑起点；"
+             "请用完整 bundle：--resume %s"
+             % (path.name, doc["split_of"],
+                str(doc["split_of"]).replace("e2e-capacity-", "", 1)))
     # carried rows are keyed by (workload, profile, conc); a run written under
     # the old vocabulary would otherwise never match the plan and every cell
     # would be re-measured while the stale-named one is merged in as a duplicate
@@ -3500,6 +3535,9 @@ def render_only(json_path: Path) -> int:
     if not str(doc.get("schema", "")).startswith(
             "kvpress.e2e.capacity-sweep/"):
         _die("render-only: %s is not a capacity-sweep JSON" % json_path)
+    if doc.get("split_of"):
+        _die("render-only: %s 是数据切面，渲染请用完整 bundle（%s）"
+             % (json_path.name, doc["split_of"]))
     stamp = doc.get("stamp") or json_path.stem.replace("e2e-capacity-", "")
     normalise_doc_profiles(doc)
     args = _args_from_doc(doc)
@@ -3535,6 +3573,7 @@ def render_only(json_path: Path) -> int:
     if recounted:
         log("[capacity] 按逐请求证据重算命中数：%d 格（mixed 行此前被算作未命中）"
             % recounted)
+    _write_splits(doc, json_path)
     cells = list((doc.get("cells") or {}).values())
     if not cells:
         _die("render-only: JSON has no cells")
