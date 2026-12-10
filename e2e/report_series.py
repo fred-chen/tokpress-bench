@@ -26,8 +26,8 @@ SERIES: List[Dict[str, str]] = [
      "index": "capacity-index.html", "prefix": "e2e-capacity-",
      "desc": "每加一层缓存（HBM → +L2 → +L3）能多撑多少并发、越界后推理性能"
              "（TTFT / 吞吐 / TPOT / 整波完成时间）怎么退化。默认直跑（不假设"
-             "层级配置，一条「当前部署」曲线，适合改引擎参数前后各跑一次再 "
-             "--compare 合并）；加 --tiers device,host,storage 则按容量分层测。",
+             "层级配置，一条「当前部署」曲线，适合改引擎参数前后各跑一次、"
+             "在浏览器页叠加对比）；加 --tiers device,host,storage 则按容量分层测。",
      "script": "e2e/capacity_sweep.py"},
 ]
 
@@ -243,8 +243,8 @@ def write_center(runs_dir: Path, *, css: str, title: str, heading: str,
 # comes from one read-only `kvpress detect`, stored in the payload.
 LAYER_LABELS = (("device", "HBM（device）"), ("host", "L2（host）"),
                 ("storage", "L3（storage）"))
-# stable display order: a transposed compare table must not reorder itself
-# depending on which run happens to have which layer
+# stable display order: an engine table must not reorder itself
+# depending on which layer the probed engine happens to have
 ENGINE_ROW_ORDER = ("引擎 / 版本", "端点", "模型", "推理配置", "HBM（device）",
                     "L2（host）", "L3（storage）", "分层缓存（L2/L3）",
                     "页 / 预填充块", "可控制项", "探测")
@@ -422,35 +422,6 @@ def engine_block(det: Optional[Dict[str, Any]],
                                  "报告里的 K（预热行数）就是按这些数字折算的。"))
     head.append("")
     return head
-
-
-def engine_compare_block(runs: List[Tuple[str, Dict[str, Any],
-                                           Dict[str, Any]]],
-                         sources: Optional[Dict[str, str]] = None) -> List[str]:
-    """Transposed engine table for a --compare report: one column per run."""
-    sources = sources or {}
-    rows_by_run = [engine_rows(det, caps, sources.get(name))
-                   for name, det, caps in runs]
-    labels: List[str] = []
-    for rows in rows_by_run:
-        for k, _v in rows:
-            if k not in labels:
-                labels.append(k)
-    labels.sort(key=_row_rank)
-    if not labels:
-        return []
-    out = ["**引擎与缓存（detect 结果）**", "",
-           "| 项 | %s |" % " | ".join(name for name, _d, _c in runs),
-           "|" + "---|" * (len(runs) + 1)]
-    for label in labels:
-        cells = []
-        for rows in rows_by_run:
-            val = next((v for k, v in rows if k == label), "—")
-            cells.append(val)
-        out.append("| %s | %s |" % (label, " | ".join(cells)))
-    out += ["", "> 每列是那次运行自带的 detect 结果；容量决定每档部署的 K，"
-            "所以跨引擎/跨容量的对比必须先对齐这张表。", ""]
-    return out
 
 
 def find_detection(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:

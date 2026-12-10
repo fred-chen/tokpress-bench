@@ -119,7 +119,7 @@ PROFILES: Dict[str, Dict[str, Any]] = {
                                       "引擎只有 device+host 一起清的 /flush_cache，"
                                       "没有只清 host 的路由（tree_cache.evict_host 未被暴露）。"
                                       "要做这条线请重启引擎时关掉 host 层（不开 hierarchical cache "
-                                      "或 host 仅作搬运），然后跑默认直跑模式，再用 --compare 合并。"},
+                                      "或 host 仅作搬运），然后跑默认直跑模式，在浏览器页多选对比。"},
     "device+host+storage": {"label": "HBM + L2 + L3（全开）",
                             "tiers": ("device", "host", "storage"),
                             "budget": ("device", "host", "storage"),
@@ -972,8 +972,8 @@ def workload_id(scenario: Optional[str], prompt: int, decode: int,
     """Stable key for one workload: a scenario name, or a manual length.
 
     The round count belongs in the IDENTITY: 2 rounds of M/N measures a
-    different experiment than 1 round of the same M/N, and a --compare must
-    never fold the two into one facet (nor a --resume treat one as the other).
+    different experiment than 1 round of the same M/N, and no report may
+    fold the two into one facet (nor may a --resume treat one as the other).
     """
     base = scenario or ("len%dxd%d" % (prompt, decode))
     return base if turns <= 1 else "%s-t%d" % (base, turns)
@@ -1624,7 +1624,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "这次命中、也只是同一会话的旁支；旧行的预热因此变成便宜的恢复，省"
               "下的正是这些重复 prefill。tier 归属照实记录（那是**真命中**：上一"
               "轮回吐的 KV 被这一轮读到），但直跑没有「部署」概念，不作层级结论；"
-              "跨配置比较用 `--compare` 合并；dataset 口径是分层模式的口径，"
+              "跨配置比较在浏览器页多选曲线；dataset 口径是分层模式的口径，"
               "`--resume` 按各运行自己的记录沿用其口径。"
               if conv else
               "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、**格间不复"
@@ -1633,7 +1633,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "绝不相同的 row。每格自带一次冷重置是语义要求而非浪费：上一格留下的"
               "副本会污染下一个并发档的起点。tier 归属照实记录（多轮形态下那是"
               "**真命中**：上一轮写进去的 KV 被这一轮读到），但直跑没有「部署」概"
-              "念，不作层级结论；跨配置比较用 `--compare` 合并。"
+              "念，不作层级结论；跨配置比较在浏览器页多选曲线。"
               if max((turns_of(wl) for wl in args.workloads.values()),
                      default=1) > 1 else
               "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、不预热。"
@@ -1641,7 +1641,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "相同的前缀）。链式条件 `K ≥ M` 在 K=0 时只有 M=0 成立 ⇒ **每格自带"
               "一次冷重置**，这是语义要求而非浪费：任何残留副本都会污染下一个并发"
               "档。tier 归属照实记录，只当「清理是否彻底」的证据，不作层级结论；"
-              "跨运行比较用 `--compare`。")
+              "跨运行比较在浏览器页多选进行。")
     if runs_hist and kept:
         A(lines, "- **补跑（`--resume`）只跑缺的格**：沿用格不进规划，所以没有"
               " purge、没有预热、没有波。链式复用**只在本次新测的格之间**成立——"
@@ -1729,8 +1729,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                               % fails if fails else "、全部成功"))
         A(lines, "- `device+storage`（HBM+L3，无 L2）需要上述能力，因此本脚本"
               "**暂不提供**：`--tiers device+storage` 会直接报错说明原因。要测这"
-              "条线请重启引擎时关掉 host 层，跑默认直跑模式，再用 `--compare` "
-              "与本场合并（那是实测值，不是折算值）。")
+              "条线请重启引擎时关掉 host 层，跑默认直跑模式，在浏览器页与本场"
+              "多选叠加（那是实测值，不是折算值）。")
     if reused:
         A(lines, "- 同一 `(K,C)` 的格子是**同一个实验**：引擎不认识「部署」，"
           "部署只决定哪些层算命中、哪些算越界。因此一次共享波同时测量它们，"
@@ -2013,7 +2013,8 @@ def _caveats(cells, args) -> List[str]:
             "这些行被记成「越界」。所以这条线的时延是**乐观值**（它测的是一台挂着 "
             "%s 的引擎），不能当作去掉 %s 之后的性能。工作集一旦超过 HBM，无 %s 的"
             "配置必须整段重算，差别就在这里产生 —— 要真实差值只能在**两种引擎配置**"
-            "上各跑一场再 `--compare`（`--tiers` 单台引擎给不出这一项）。"
+            "上各跑一场，再在浏览器页叠加两条曲线（`--tiers` 单台引擎给不出"
+            "这一项）。"
             % (dlab(profile, args), "+".join(lack), "+".join(lack),
                _thousands(worst[1]), worst[0], int(round(share)),
                "+".join(lack), "+".join(lack), "+".join(lack),
@@ -2037,8 +2038,7 @@ def _verdict(cells, args) -> List[str]:
                       for c in got)
             out.append("%s**直跑**：%d 个并发档全部实测；总命中 "
                        "%d/%d 请求%s。曲线是「当前引擎配置下 场景×并发」的"
-                       "绝对值，层级归因不适用；换引擎参数再跑一次，用 "
-                       "`--compare` 合并对比。"
+                       "绝对值，层级归因不适用；换引擎参数再跑一次，在浏览器页叠加对比。"
                        % ("%s：" % wl["label"] if multi else "",
                           len(got), hit, req,
                           "" if hit == 0 else
@@ -2295,317 +2295,6 @@ CMP_METRICS = (
 )
 
 
-def compare_runs(paths: List[Path], baseline: Optional[str] = None,
-                 out_label: Optional[str] = None) -> int:
-    """Merge several runs into ONE comparison report (offline: reads files,
-    sends no engine traffic).
-
-    Each input becomes one series (named by --run-label, else its stamp) and
-    the report keeps the axes the runs actually share: workload facet, plus a
-    deployment facet only when some input is tiered.  Flat runs have a
-    single `live` deployment, which is the normal case for "I changed the
-    engine settings and reran the same scenario x concurrency grid".
-    """
-    used: set = set()
-    runs: List[Dict[str, Any]] = []
-    for pt in paths:
-        if not pt.is_file():
-            _die("找不到运行文件：%s" % pt)
-        try:
-            doc = json.loads(pt.read_text(encoding="utf-8"))
-        except Exception as exc:                     # noqa: BLE001
-            _die("运行文件读不了：%s（%s）" % (pt, exc))
-        normalise_doc_profiles(doc)
-        if doc.get("kind") == "compare":
-            _die("%s 已经是对比报表，不能再作为输入" % pt.name)
-        if not doc.get("cells"):
-            _die("%s 没有任何格（0 格运行），不参与对比" % pt.name)
-        runs.append({"name": _series_name(doc, used), "path": pt, "doc": doc})
-    if len(runs) < 2:
-        _die("--compare 至少需要 2 次运行")
-
-    base_i = 0
-    if baseline:
-        hit = [i for i, r in enumerate(runs)
-               if baseline in (r["name"], str(r["doc"].get("stamp")))]
-        if not hit:
-            _die("--baseline %r 不在输入里（可选：%s）"
-                 % (baseline, "、".join(r["name"] for r in runs)))
-        base_i = hit[0]
-    base = runs[base_i]
-
-    warnings: List[str] = []
-    if len({r["doc"].get("endpoint") for r in runs}) > 1:
-        warnings.append("端点不同（%s）：不是同一台引擎的对照，差值可能来自"
-                        "机器本身" % "、".join(sorted(str(r["doc"].get("endpoint"))
-                                                for r in runs)))
-    if len({str(r["doc"].get("version")) for r in runs}) > 1:
-        warnings.append("引擎版本不同：%s" % "、".join(
-            "%s=%s" % (r["name"], r["doc"].get("version")) for r in runs))
-    if any(r["doc"].get("flat") for r in runs) and \
-            any(not r["doc"].get("flat") for r in runs):
-        warnings.append("混了直跑（默认）与分层（--tiers）运行：直跑没有层级归因，"
-                        "两边曲线并列展示但不作层级结论")
-    if any(int((c or {}).get("false_hits") and 1 or 0)
-           for r in runs for c in (r["doc"].get("cells") or {}).values()):
-        warnings.append("有运行存在假命中（冷重置不彻底）记录，见各自 §9")
-
-    # facets: workload x (deployment when any run is tiered)
-    facets: "OrderedDict[Tuple[str, Optional[str]], Dict[str, Any]]" \
-        = OrderedDict()
-    for r in runs:
-        doc = r["doc"]
-        wls = doc.get("workloads") or {}
-        for cell in (doc.get("cells") or {}).values():
-            wid = cell.get("workload") or workload_id(
-                cell.get("scenario"),
-                int((cell.get("measure") or {}).get("prompt_tokens") or 0), 0)
-            wl = wls.get(wid) or {}
-            prof = None if doc.get("flat") else cell.get("profile")
-            key = (wid, prof)
-            f = facets.setdefault(key, {
-                "wid": wid, "prof": prof,
-                "label": (wl.get("label") or workload_label(
-                    cell.get("scenario"),
-                    int((cell.get("measure") or {}).get("prompt_tokens") or 0),
-                    0)) + ("" if prof is None
-                           else (" · %s" % plabel(prof) if plabel(prof)
-                                 else "")),
-                "runs": {}})
-            f["runs"].setdefault(r["name"], {})[int(cell["conc"])] = cell
-    # the `nocache` line is the zero reference the ladder is measured
-    # against: when a compare also has a FLAT facet of the same workload it
-    # belongs in that table (four curves: g35 / g2 / g1 / recalc, Δ vs the
-    # baseline), not stranded in a facet only it populates.  Tiered-vs-
-    # tiered compares keep their profiles separate -- folding is only into
-    # prof=None, never between two deployment lines.
-    for key in [k for k in facets if k[1] == "nocache"]:
-        twin = (key[0], None)
-        if twin in facets:
-            for rname, cells in facets[key]["runs"].items():
-                facets[twin]["runs"].setdefault(rname, {}).update(cells)
-            del facets[key]
-    # same workload id with different lengths across runs = different grid
-    for f in facets.values():
-        lens = {(int((c.get("measure") or {}).get("prompt_tokens") or 0))
-                for m in f["runs"].values() for c in m.values()}
-        if len(lens) > 1:
-            warnings.append("%s 在不同运行里的前缀长度不一致（%s）：同名但不同"
-                            "负载，已并列展示" % (f["label"], sorted(lens)))
-    for r in runs:
-        grid = sorted({int(c["conc"])
-                       for c in (r["doc"].get("cells") or {}).values()})
-        if grid != sorted({int(c["conc"])
-                           for c in (base["doc"].get("cells")
-                                     or {}).values()}):
-            warnings.append("%s 的并发档是 %s，与基准 %s 不同：缺失处标 —"
-                            % (r["name"], "/".join(map(str, grid)),
-                               base["name"]))
-
-    # one colour per run: the shared chart builder resolves colours by series
-    # name and would fall back to grey for every curve in a comparison
-    palette = ("#2f6feb", "#c9543f", "#2da44e", "#8250df", "#bf8700",
-               "#0969da", "#e5534b", "#57ab5a")
-    for i, r in enumerate(runs):
-        cb.CHART_COLORS.setdefault("%s（基准）" % r["name"]
-                                   if r is base else r["name"],
-                                   palette[i % len(palette)])
-    stamp = time.strftime("cmp-%Y%m%d-%H%M%S", time.localtime())
-    title = out_label or "缓存扩容性能 · 多次运行对比"
-    lines: List[str] = []
-    A = _append
-    A(lines, "# %s" % title)
-    A(lines, "")
-    A(lines, "- 基准系列：**%s**（Δ 相对它计算；`×` 为倍率，越大越好；`%%` 为"
-          "变化量，TTFT/端到端越低越好）" % base["name"])
-    A(lines, "- 输入 %d 份运行：%s" % (len(runs), "、".join(r["name"]
-                                                      for r in runs)))
-    A(lines, "")
-    A(lines, "## 0. 运行清单")
-    A(lines, "")
-    A(lines, "| 系列 | 时间戳 | 端点 | 引擎/版本 | 形态 | 负载 | 并发档 | "
-              "格数 | 假命中 | 越界 |")
-    A(lines, "|" + "---|" * 10)
-    for r in runs:
-        doc = r["doc"]
-        det = rs.find_detection(doc) or {}
-        caps = doc.get("capacities") or {}
-        eng = det.get("engine") or caps.get("engine") or doc.get("engine")
-        ver = det.get("version") or caps.get("version") or doc.get("version")
-        cs = list((doc.get("cells") or {}).values())
-        concs = sorted({int(c["conc"]) for c in cs})
-        A(lines, "| %s%s | %s | %s | %s/%s | %s | %d | %s | %d | %d | %d |"
-          % ("**" + r["name"] + "**" if r is base else r["name"],
-             "（基准）" if r is base else "",
-             doc.get("stamp") or "—", doc.get("endpoint") or "—",
-             eng or "—", ver or "—",
-             "直跑" if doc.get("flat") else "分层",
-             len(doc.get("workloads") or {}),
-             "/".join(map(str, concs)), len(cs),
-             sum(1 for c in cs if c.get("false_hits")),
-             sum(1 for c in cs if c.get("beyond"))))
-    A(lines, "")
-    if warnings:
-        A(lines, "> ⚠ **可比性提示**：" + "；".join(warnings))
-        A(lines, "")
-    # the same engine card as a single run, transposed: one column per run, so
-    # "compared on the same HBM" vs "compared across engines" is visible
-    lines.extend(rs.engine_compare_block(
-        [(r["name"], rs.find_detection(r["doc"]),
-          r["doc"].get("capacities") or {}) for r in runs],
-        {r["name"]: "saved run" for r in runs}))
-
-    charts = _compare_charts(stamp, facets, runs, base["name"])
-    n = 1
-    for mkey, mtitle, direction, fmt, ylog, fname in CMP_METRICS:
-        A(lines, "## %d. %s" % (n, mtitle))
-        n += 1
-        A(lines, "")
-        img = charts.get(fname)
-        if img:
-            A(lines, "![图：%s 随并发（每条曲线一次运行）](%s)" % (mtitle, img))
-            A(lines, "")
-        for f in facets.values():
-            concs = sorted({c for m in f["runs"].values() for c in m})
-            if not concs:
-                continue
-            here = [r for r in runs if f["runs"].get(r["name"])]
-            A(lines, "**%s**" % f["label"])
-            A(lines, "")
-            if len(here) < len(runs):
-                A(lines, "> 本负载只有 %s 有数据（%s 未测它，整列略去）。"
-                  % ("、".join(r["name"] for r in here),
-                     "、".join(r["name"] for r in runs if r not in here)))
-                A(lines, "")
-            A(lines, "| 并发 | %s |" % " | ".join(
-                "%s%s" % (r["name"], "（基准）" if r["name"] == base["name"]
-                          else "") for r in here))
-            A(lines, "|" + "---|" * (len(here) + 1))
-            for conc in concs:
-                vals = []
-                for r in here:
-                    cell = f["runs"].get(r["name"], {}).get(conc)
-                    v = _metric_value(cell, mkey)
-                    bv = _metric_value(
-                        f["runs"].get(base["name"], {}).get(conc), mkey)
-                    vals.append(_cmp_cell(v, bv, fmt, direction,
-                                          r["name"] == base["name"]))
-                A(lines, "| %d | %s |" % (conc, " | ".join(vals)))
-            A(lines, "")
-    A(lines, "## %d. 命中缓存的请求数" % n)
-    A(lines, "")
-    n += 1
-    for f in facets.values():
-        concs = sorted({c for m in f["runs"].values() for c in m})
-        if not concs:
-            continue
-        A(lines, "**%s**" % f["label"])
-        A(lines, "")
-        here = [r for r in runs if f["runs"].get(r["name"])]
-        A(lines, "| 并发 | %s |" % " | ".join(r["name"] for r in here))
-        A(lines, "|" + "---|" * (len(here) + 1))
-        for conc in concs:
-            vals = []
-            for r in here:
-                cell = f["runs"].get(r["name"], {}).get(conc)
-                if not cell:
-                    vals.append("—")
-                    continue
-                req = int((cell.get("measure") or {}).get("requests") or 0)
-                vals.append("%d/%d" % (int(cell.get("hits") or 0), req))
-            A(lines, "| %d | %s |" % (conc, " | ".join(vals)))
-        A(lines, "")
-    A(lines, "## %d. 口径" % n)
-    A(lines, "")
-    A(lines, "- 本报告只读已有的运行 JSON，不发引擎请求；每个系列内部的口径"
-          "（链式复用或直跑、探针、自愈重跑）见各自原报表 §8。")
-    A(lines, "- 直跑系列（未加 `--tiers`）没有**部署**口径：它的「命中」是引擎"
-          "当前挂着的层给出来的，不区分该不该由这一层代劳。多轮形态（`--turns ≥ "
-          "2`）下这些命中是真的（记录轮读到上一轮写进去的 KV），单轮形态下它们只"
-          "说明冷重置没清干净。")
-    A(lines, "- 同一并发档在不同系列间未测得的格子标 `—`，不当 0 处理。")
-    A(lines, "- 每格仍是单次测量：跨运行的差值小于单系列内重复波的散布"
-          "（实测 ±3~10%）时不应解读为差异。")
-    A(lines, "")
-
-    md = "\n".join(lines)
-    out_md = RUNS / ("e2e-capacity-%s.md" % stamp)
-    out_md.write_text(md, encoding="utf-8")
-    payload = {
-        "schema": SCHEMA, "kind": "compare", "stamp": stamp,
-        "label": out_label or "", "title": title,
-        "baseline": base["name"],
-        "warnings": warnings,
-        "runs": [{"name": r["name"], "stamp": r["doc"].get("stamp"),
-                  "path": str(r["path"]),
-                  "endpoint": r["doc"].get("endpoint"),
-                  "engine": r["doc"].get("engine"),
-                  "version": r["doc"].get("version"),
-                  "flat": bool(r["doc"].get("flat")),
-                  "cells": len(r["doc"].get("cells") or {})} for r in runs],
-        "facets": [{"label": f["label"], "wid": f["wid"], "prof": f["prof"],
-                    "points": {name: {str(c): _cmp_point(cell, mkey)
-                                      for c, cell in m.items()}
-                               for name, m in f["runs"].items()}}
-                   for f in facets.values()],
-        "charts": sorted(charts.values()),
-    }
-    (RUNS / ("e2e-capacity-%s.json" % stamp)).write_text(
-        json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-    out_html = emit_html(stamp, md, out_md,
-                         RUNS / ("e2e-capacity-%s.json" % stamp))
-    centre = write_index(stamp)
-    log("[capacity] 对比报表 : %s" % out_md)
-    log("[capacity] 对比 HTML: %s" % out_html)
-    log("[capacity] 中心页   : %s" % centre)
-    return 0
-
-
-def _cmp_point(cell: Dict[str, Any], mkey: str) -> Dict[str, Any]:
-    m = cell.get("measure") or {}
-    return {"v": m.get(mkey), "hits": cell.get("hits"),
-            "requests": m.get("requests")}
-
-
-def _cmp_cell(val, base_val, fmt, direction: str, is_base: bool) -> str:
-    """`1.23×` for more-is-better metrics, `+7%` for lower-is-better ones --
-    matching the space's convention of ratios and signed deltas."""
-    txt = fmt(val) if val is not None else "—"
-    if is_base or val is None or not base_val:
-        return txt
-    if direction == "high":
-        return "%s `%s×`" % (txt, "%.2f" % (val / base_val))
-    return "%s `%+d%%`" % (txt, round((val - base_val) / base_val * 100))
-
-
-def _compare_charts(stamp: str, facets: "OrderedDict", runs: List[Dict],
-                    base_name: str) -> Dict[str, str]:
-    out: Dict[str, str] = {}
-    for mkey, mtitle, direction, fmt, ylog, fname in CMP_METRICS:
-        panels = []
-        for f in facets.values():
-            concs = sorted({c for m in f["runs"].values() for c in m})
-            if not concs:
-                continue
-            series = []
-            for r in runs:
-                vals = [_metric_value(f["runs"].get(r["name"], {}).get(c),
-                                      mkey) for c in concs]
-                series.append(("%s%s" % (r["name"], "（基准）"
-                                        if r["name"] == base_name else ""),
-                              vals))
-            panels.append((f["label"], concs, series))
-        svg = cb.svg_panel_lines(panels, ylog, fmt, mtitle) if panels else ""
-        if svg:
-            name = fname
-            base = RUNS / "charts-capacity" / stamp
-            base.mkdir(parents=True, exist_ok=True)
-            (base / name).write_text(svg, encoding="utf-8")
-            out[name] = "charts-capacity/%s/%s" % (stamp, name)
-    return out
-
-
-# ------------------------------------------------------------------- report --
 def emit_html(stamp: str, md: str, out_md: Path,
               out_json: Path) -> Path:
     banner = (
@@ -2653,7 +2342,7 @@ def write_index(stamp: str) -> Path:
 def build_payload(args, stamp: str, cells: List[Dict[str, Any]],
                   charts: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """The run JSON -- the single source of truth every renderer, --resume
-    and --compare reads.  Factored out of write_bundle so the executor can
+    and the viewer reads.  Factored out of write_bundle so the executor can
     checkpoint it after every chain: an engine crash then loses at most the
     wave it died inside, never the whole run."""
     payload = {
@@ -2693,7 +2382,7 @@ def build_payload(args, stamp: str, cells: List[Dict[str, Any]],
         "request_timeout": (float(args.request_timeout)
                             if getattr(args, "request_timeout", None)
                             else None),
-        # part of the run's identity: --resume and --compare need to know how
+        # part of the run's identity: --resume and the viewer need to know how
         # many rounds produced these numbers
         "turns": int(getattr(args, "turns", None) or 1),
         # replay | dataset: which tokens a round continues from; part of the
@@ -2722,11 +2411,11 @@ def run_json_path(args, stamp: str) -> Path:
 def _write_splits(payload: Dict[str, Any], out_json: Path) -> None:
     """Per-scenario data files: <bundle-stem>-<workload>.json holding ONLY
     that workload's cells.  The bundle stays the single canonical record
-    (resume/compare/index all read it); the splits are read-only data facets
+    (resume and the index read it); the splits are read-only data facets
     named after the scenario they carry -- one JSON per scenario, as the
     per-scenario analysis wants.  They are skipped by the report centre and
     refused by --resume."""
-    if (payload.get("kind") == "compare" or payload.get("split_of")):
+    if payload.get("split_of"):
         return
     wls = payload.get("workloads") or {}
     if not wls:
@@ -3155,8 +2844,8 @@ def load_resume(args) -> None:
             "可对照）；端点与前缀口径已按分析文件逐项核对")
     if bad:
         _die("无法补跑 %s：口径已变（%s）。把两套阈值/两台引擎并到一条阶梯上会"
-             "得到任何一次引擎配置都没真正跑出来的曲线；请开一次新的运行，再用 "
-             "--compare 做跨运行对比" % (path.name, "；".join(bad)))
+             "得到任何一次引擎配置都没真正跑出来的曲线；请开一次新的运行，"
+             "再在浏览器页做跨运行对比" % (path.name, "；".join(bad)))
 
     old_ev = (doc.get("capacities") or {}).get("version")
     if old_ev and str(old_ev) != str(args.caps.get("version") or ""):
@@ -3169,7 +2858,7 @@ def load_resume(args) -> None:
             "要重测请开新运行" % (len(thin), reps))
 
     # merging into an existing run must not spawn a second file next to it:
-    # the file being resumed is the run's identity (--compare points at it)
+    # the file being resumed is the run's identity (the viewer lists it)
     _slug = run_slug(getattr(args, "run_label", None))
     if salvaged:
         # the crashed run never wrote a bundle, so there is nothing to keep
@@ -3305,7 +2994,7 @@ def render_only(json_path: Path) -> int:
         doc["detection"] = found
         log("[capacity] 从本运行的 analysis 回补引擎探测结果（引擎/每层容量）")
     if stale or recounted or recorded:
-        # the payload stores what its own build believed; --compare and --resume
+        # the payload stores what its own build believed; --render-only and --resume
         # read it back, so a report that disagrees with its own JSON is a trap
         json_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2)
                              + "\n", encoding="utf-8")
@@ -3653,15 +3342,15 @@ def run_stem(stamp: str, label: Optional[str] = None,
 
     The label belongs in the FILE NAME, not only in the payload: a run is
     identified by what it measured ("a100-l1+l2"), and stamp-only names leave a
-    folder of a dozen `e2e-capacity-2026*.json` files that nothing but `--compare`
-    can tell apart.  A resume or --render-only passes `base` (the file it is
+    folder of a dozen `e2e-capacity-2026*.json` files that nothing but opening
+    the JSONs can tell apart.  A resume or --render-only passes `base` (the file it is
     continuing), so one run stays exactly one file even when the label changes.
     """
     stem = base or ("e2e-capacity-%s" % stamp)
     slug = run_slug(label)
     if base:
         # a resume or --render-only continues an EXISTING file, and that name is
-        # the run's identity (--compare, --resume and the report server all
+        # the run's identity (--resume, --render-only and the report server all
         # point at it).  A different --run-label then updates the report's series
         # name but must not move the file, or one run ends up as two copies.
         return base
@@ -3737,7 +3426,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "scenario x concurrency only, no capacity maths and "
                          "no warm phase, one curve for the engine as it "
                          "stands -- the shape you want when comparing engine "
-                         "settings across runs (see --compare)")
+                         "settings across runs (overlay them in the viewer)")
     ap.add_argument("--profiles", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--capacity", default=None,
                     metavar="device=N,host=N,storage=N",
@@ -3794,17 +3483,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "there")
     ap.add_argument("--run-label", default=None, metavar="NAME",
                     help="name this run (e.g. hicache-on / l3-off); used as "
-                         "its series name in --compare reports (default: the "
+                         "its series name on the viewer pages (default: the "
                          "timestamp)")
-    ap.add_argument("--compare", type=Path, nargs="+", default=None,
-                    metavar="JSON",
-                    help="merge several saved runs (flat or --tiers) into "
-                         "one comparison report in the report "
-                         "centre; read-only, sends no engine traffic, and "
-                         "cannot be combined with running a sweep")
-    ap.add_argument("--baseline", default=None, metavar="NAME",
-                    help="series --compare computes deltas against (series "
-                         "name or stamp; default: the first input file)")
     ap.add_argument("--resume", default=None, metavar="RUN",
                     help="continue an existing run (JSON path or stamp) "
                          "instead of repeating it: cells already measured are "
@@ -3813,7 +3493,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "added later) are executed, into the SAME stamp.  "
                          "Refused when the capacity regime, endpoint or "
                          "flat/tiered mode differs -- that data belongs in a "
-                         "new run compared with --compare")
+                         "new run, overlaid in the viewer")
     ap.add_argument("--render-only", type=Path, default=None, metavar="JSON",
                     help="re-render a saved run's report offline")
     args = ap.parse_args(argv)
@@ -3830,16 +3510,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.render_only:
         return render_only(args.render_only)
-
-    # Merging is a pure file operation: no config, no endpoint, no engine
-    # traffic, so it works while a sweep is occupying the engine.
-    if args.compare:
-        if args.tiers:
-            _die("--compare 只读文件，不接受 --tiers（形态由各输入 JSON 自己"
-                 "记录）")
-        if args.resume:
-            _die("--compare 与 --resume 互斥：前者合并多次运行，后者补跑一次")
-        return compare_runs(args.compare, args.baseline, args.run_label)
 
     # config / endpoint / dataset
     if args.config:
@@ -3923,7 +3593,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # A deployment line is a claim about hardware the engine has.  On a plain
     # engine (no L2, no L3) offering an "HBM + L2" curve would be a fiction, so
-    # refuse and point at the honest route: flat mode here, --compare across
+    # refuse and point at the honest route: flat mode here, other engines in
     # engines.  An explicit --capacity for that tier is taken at face value.
     if not args.flat:
         have = caps.get("cache_layers") or []
@@ -3944,8 +3614,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if absent:
             _die("这台引擎没有那些层（探测到 cache_layers=%s，容量来源 %s）："
                  "%s。没有对应硬件的部署线测出来只会是另一条线的复制；请用默认"
-                 "直跑模式跑这台（不加 --tiers），要跨层级对比就跟另一台的运行 "
-                 "--compare，或者用 --capacity %s 明确告诉我它的容量。"
+                 "直跑模式跑这台（不加 --tiers），要跨层级对比就跟另一台的运行在"
+                 "浏览器页叠加，或者用 --capacity %s 明确告诉我它的容量。"
                  % ("/".join(have) or "?", args.capacity_source,
                     "；".join(absent),
                     ",".join("%s=N" % t for t in

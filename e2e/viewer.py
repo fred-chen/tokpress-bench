@@ -2,8 +2,10 @@
 
 The generated `e2e-*.html` pages are frozen snapshots: markdown converted on
 the server, charts baked into SVG files.  That is right for an archive and
-wrong for exploring -- comparing runs means regenerating a `--compare` report,
-and a run that appeared after the page was written is invisible to it.
+wrong for exploring -- comparing runs used to mean regenerating a report on
+the server, and a run that appeared after the page was written was invisible
+to it.  (The server-side `--compare` route has been removed: the page IS the
+comparator.)
 
 This module carries only the PRESENTATION.  The page it writes contains no run
 data at all: it starts empty, lists whatever payloads the catalogue knows about,
@@ -257,13 +259,18 @@ const LAYER_COLORS = { miss: "#6a737d", device: "#d1495b",
                        "device+host": "#2f6feb", host: "#2f6feb",
                        storage: "#2ea043", "device+storage": "#2ea043",
                        "device+host+storage": "#8250df", mixed: "#8250df",
-                       live: "#6a737d" };
+                       live: "#6a737d", nocache: "#8957e5" };
 // categorical fallback for series that would otherwise share a colour (two
 // runs of the same deployment): a chart must be readable by colour, not only
 // by decoding dash patterns
-const SERIES_COLORS = ["#c9543f", "#2f6feb", "#2da44e", "#8250df",
-                       "#d29922", "#1b7c83", "#bf3989", "#e36209",
-                       "#57606a", "#0b6fa4", "#7a4f01", "#3f8f3f"];
+const SERIES_COLORS = ["#2f6feb", "#c9543f", "#2ea043", "#d29922",
+                       "#8250df", "#1b7c83", "#bf3989", "#e36209",
+                       "#0b6fa4", "#7a4f01", "#3f8f3f", "#6e40c9"];
+/* neutral greys: fine for ONE line (latency bands read as context), a
+   readability failure as soon as two lines share the plot -- the two greys
+   only differ by luminance, and the eye cannot pair a curve to a legend
+   chip across hues it does not contain */
+const GRAYISH = new Set(["#6a737d", "#57606a"]);
 const STATE = { catalogue: null, runs: [], files: [],
                 sort: "time_desc", filterSeries: "", q: "",
                 profileMeta: window.__PROFILE_META__ || null };
@@ -456,7 +463,7 @@ function colorizeSeries(series) {
     if (seen.has(s.color)) return true;
     seen.add(s.color);
     return false;
-  });
+  }) || series.some((s) => GRAYISH.has(s.color));
   if (clash) {
     series.forEach((s, i) => {
       s.color = SERIES_COLORS[i % SERIES_COLORS.length];
@@ -980,7 +987,7 @@ function capRender(runs) {
         esc(profMeta(p).label) + "</b>：缺 " + esc(miss.join("+")) +
         "，本波最多有 <b>" + fmtTok(worst) + " tok</b>（c" + at +
         "）由它缺少的层供给 ⇒ 该点偏乐观，不能当作去掉那些层后的时延。要"
-        + '真实差值只能两种引擎配置各跑一场再 <code>--compare</code>。</li>');
+        + '真实差值只能两种引擎配置各跑一场，在本页把曲线叠加。</li>');
     });
     const caps = d.capacities || {};
     if (caps.cache_layers) {

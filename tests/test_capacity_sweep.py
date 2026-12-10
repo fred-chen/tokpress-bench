@@ -985,7 +985,11 @@ def test_per_scenario_split_files(tmp_path, monkeypatch):
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--turns", "2", "--concurrency",
                     "1,2"]) == 0
-    bundle = next(b for b in tmp_path.glob("e2e-capacity-2*.json"))
+    # the bundle is the payload WITHOUT split_of (glob order is directory-
+    # order, and the facet name starts identically -- never next() here)
+    bundle = next(b for b in tmp_path.glob("e2e-capacity-2*.json")
+                  if "split_of" not in json.loads(
+                      b.read_text(encoding="utf-8")))
     doc = json.loads(bundle.read_text(encoding="utf-8"))
     wid = list(doc["workloads"])[0]
     split_path = tmp_path / ("%s-%s.json" % (bundle.stem, wid))
@@ -1844,7 +1848,7 @@ def test_chain_ids_match_the_chain_that_owns_them():
     assert w16["inherited"] and w16["step"]["label"].count("ch1") == 0
 
 
-# ------------------------------------------------------ flat mode / compare --
+# ------------------------------------------------------------------ flat mode --
 def test_parse_cell_rejects_unknown_profiles():
     import pytest
     with pytest.raises(ValueError):
@@ -1943,113 +1947,6 @@ def _write_run(tmp_path, name, concs, prompt, ttft0, flat=True, label="",
     (tmp_path / ("e2e-capacity-%s.json" % name)).write_text(
         json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     return tmp_path / ("e2e-capacity-%s.json" % name)
-
-
-def test_compare_folds_the_nocache_zero_line_into_the_flat_table(
-        tmp_path, monkeypatch):
-    monkeypatch.setattr(cs, "RUNS", tmp_path)
-    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    a = _write_run(tmp_path, "c35", [1, 2], 16385, 100.0, label="cache")
-    z = _write_run(tmp_path, "zero", [1, 2], 16385, 1000.0, flat=False,
-                   prof="nocache", label="zero")
-    cs.compare_runs([a, z], "zero", None)
-    md = next(tmp_path.glob("e2e-capacity-cmp-*.md")).read_text(
-        encoding="utf-8")
-    assert "| cache | zero（基准） |" in md    # ONE table, four-curve style
-    assert "整列略去" not in md
-    assert "`-90%`" in md                      # 100 vs the 1000 baseline
-
-
-def test_compare_keeps_tiered_profiles_apart(tmp_path, monkeypatch):
-    monkeypatch.setattr(cs, "RUNS", tmp_path)
-    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    z = _write_run(tmp_path, "zero", [1, 2], 16385, 1000.0, flat=False,
-                   prof="nocache", label="zero")
-    d = _write_run(tmp_path, "dev", [1, 2], 16385, 200.0, flat=False,
-                   label="dev")
-    cs.compare_runs([z, d], "zero", None)
-    md = next(tmp_path.glob("e2e-capacity-cmp-*.md")).read_text(
-        encoding="utf-8")
-    # deployment lines never merge into each other's table: each series sits
-    # in its own workload section, never side by side in one 并发 header
-    assert "| 并发 | zero（基准） | dev |" not in md
-    assert "| 并发 | zero（基准） |" in md and "| 并发 | dev |" in md
-
-
-def test_compare_merges_runs_with_deltas(tmp_path, monkeypatch):
-    monkeypatch.setattr(cs, "RUNS", tmp_path)
-    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    a = _write_run(tmp_path, "RUN-A", [1, 2, 4], 16385, 100.0, label="on")
-    b = _write_run(tmp_path, "RUN-B", [1, 2, 4], 16385, 200.0, label="off")
-    assert cs.compare_runs([a, b], None, "hicache 对照") == 0
-    md = next(p for p in tmp_path.glob("e2e-capacity-cmp-*.md")
-              ).read_text(encoding="utf-8")
-    assert "# hicache 对照" in md
-    assert "| on（基准） | off |" in md          # named series, baseline first
-    assert "`+100%`" in md                       # TTFT doubled vs baseline
-    assert "运行清单" in md and "| 直跑 |" in md
-    assert "每请求平均 TTFT" in md and "命中缓存的请求数" in md
-    assert "0/1" in md                           # hits column
-    payload = json.loads(next(tmp_path.glob("e2e-capacity-cmp-*.json")
-                              ).read_text(encoding="utf-8"))
-    assert payload["kind"] == "compare" and payload["baseline"] == "on"
-    assert [r["name"] for r in payload["runs"]] == ["on", "off"]
-    assert (tmp_path / "capacity-index.html").is_file()
-    # engine/detect table: one column per run
-    assert "引擎与缓存（detect 结果）" in md
-    assert "| 项 | on | off |" in md
-    # two runs must be two COLOURS, not two greys told apart by the legend
-    svg = (tmp_path / "charts-capacity" / payload["stamp"]
-           / "ttft-vs-conc.svg").read_text(encoding="utf-8")
-    line_colors = set(re.findall(
-        r'<(?:path|polyline)[^>]*stroke="(#[0-9a-f]{6})"', svg))
-    assert len(line_colors) == 2, line_colors
-
-
-def test_compare_flags_incomparability_and_prunes_empty_columns(tmp_path,
-                                                                monkeypatch):
-    monkeypatch.setattr(cs, "RUNS", tmp_path)
-    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    a = _write_run(tmp_path, "A", [1, 2, 4], 16385, 100.0, label="a")
-    b = _write_run(tmp_path, "B", [1, 2], 8192, 100.0, label="b",
-                   endpoint="http://other:30000")
-    cs.compare_runs([a, b], "b", None)
-    md = next(tmp_path.glob("e2e-capacity-cmp-*.md")).read_text(encoding="utf-8")
-    assert "端点不同" in md                         # different engines
-    assert "整列略去" in md                         # no shared workload
-    assert "只有 a 有数据" in md or "只有 b 有数据" in md
-
-
-def test_compare_refuses_bad_inputs(tmp_path, monkeypatch):
-    monkeypatch.setattr(cs, "RUNS", tmp_path)
-    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    a = _write_run(tmp_path, "A", [1], 16385, 100.0)
-    with pytest.raises(SystemExit):
-        cs.compare_runs([a], None, None)             # a single run
-    with pytest.raises(SystemExit):
-        cs.compare_runs([a, tmp_path / "nope.json"], None, None)
-    empty = tmp_path / "e2e-capacity-EMPTY.json"
-    empty.write_text(json.dumps({"schema": cs.SCHEMA, "stamp": "EMPTY",
-                                 "cells": {}}), encoding="utf-8")
-    with pytest.raises(SystemExit):
-        cs.compare_runs([a, empty], None, None)      # 0-cell run
-    # baseline that is not among the inputs
-    b = _write_run(tmp_path, "B", [1], 16385, 100.0)
-    with pytest.raises(SystemExit):
-        cs.compare_runs([a, b], "nope", None)
-
-
-def test_compare_never_touches_the_engine(tmp_path, monkeypatch):
-    monkeypatch.setattr(cs, "RUNS", tmp_path)
-    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-
-    def boom(*a, **k):
-        raise AssertionError("compare must not send engine traffic")
-
-    monkeypatch.setattr(cs.subprocess, "run", boom)
-    a = _write_run(tmp_path, "A", [1, 2], 16385, 100.0, label="a")
-    b = _write_run(tmp_path, "B", [1, 2], 16385, 150.0, label="b")
-    assert cs.compare_runs([a, b], None, None) == 0
 
 
 def test_centre_lists_compare_reports(tmp_path):
@@ -2210,7 +2107,7 @@ def test_resume_refuses_a_changed_regime(tmp_path, monkeypatch, capsys):
                  "--decode-tokens", "1", "--concurrency", "1,2"])
     assert e.value.code == 2
     err = capsys.readouterr().err
-    assert "口径已变" in err and "端点" in err and "--compare" in err
+    assert "口径已变" in err and "端点" in err and "浏览器页" in err
 
     b = _write_run(tmp_path, "SAFE", [1], 16385, 100.0, flat=False,
                    safety=0.7)
@@ -2554,7 +2451,7 @@ def test_device_plus_storage_is_refused_with_a_way_forward(capsys):
     got = capsys.readouterr()
     out = got.out + got.err
     assert "暂不可测" in out and "只清 host" in out
-    assert "--compare" in out                      # and it says what to do
+    assert "浏览器页" in out                      # and it says what to do
 
 
 def test_tiers_takes_plus_sets_and_commas_and_rejects_noise(tmp_path,
@@ -2680,7 +2577,7 @@ def test_help_advertises_only_runnable_deployments_and_is_ascii():
     assert "device,device+host,device+host+storage" in out
     # the refusal is still reachable, just not advertised
     why = cs.PROFILES["device+storage"]["unavailable"]
-    assert "只清 host" in why and "--compare" in why   # reason + way forward
+    assert "只清 host" in why and "浏览器页" in why   # reason + way forward
 
 
 def test_resume_extends_only_the_tiers_asked_for(tmp_path, monkeypatch,
@@ -2779,9 +2676,9 @@ def test_probe_reports_which_tiers_the_engine_has(monkeypatch):
 def test_tiered_mode_on_a_plain_engine_is_refused_with_a_way_forward(
         tmp_path, monkeypatch, capsys):
     """`--tiers device+host` on an engine with no host pool would just copy the
-    device curve and label it differently.  Refuse, and point at flat mode /
-    --compare / --capacity instead (2026-12-09: the same endpoint used to die
-    later, on the L3 clear returning 400)."""
+    device curve and label it differently.  Refuse, and point at flat mode,
+    the viewer overlay and --capacity instead (2026-12-09: the same endpoint
+    used to die later, on the L3 clear returning 400)."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     _cached_detect(tmp_path, "http://e:1", {
@@ -2796,7 +2693,7 @@ def test_tiered_mode_on_a_plain_engine_is_refused_with_a_way_forward(
     got = capsys.readouterr()
     msg = got.out + got.err
     assert "device+host 缺 host" in msg
-    assert "直跑" in msg and "--compare" in msg and "--capacity" in msg
+    assert "直跑" in msg and "浏览器页" in msg and "--capacity" in msg
     # flat mode on the very same engine is fine (that is how it is meant to run)
     assert cs.main(["--endpoint", "http://e:1", "--dry-plan",
                     "--prompt-tokens", "16385", "--concurrency", "4"]) == 0
@@ -3392,7 +3289,7 @@ def test_a_line_missing_a_tier_is_not_a_measurement_of_lacking_it(
     assert "线的 TTFT 不是「没有 host+storage」的时延" in md
     assert "由 host+storage 供给了" in md
     assert "乐观值" in md
-    assert "两种引擎配置" in md and "--compare" in md
+    assert "两种引擎配置" in md and "浏览器页" in md
     # one engine cannot answer "with vs without L2" -- said explicitly
     assert "`--tiers` 单台引擎给不出这一项" in md
     # the overview table marks the affected TTFT rather than hiding it, and

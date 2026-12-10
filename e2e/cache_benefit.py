@@ -1922,7 +1922,7 @@ table { border-collapse: collapse; margin: 12px 0; width: 100%;
         font-variant-numeric: tabular-nums; }
 th, td { border: 1px solid #d0d7de; padding: 6px 10px; text-align: left; }
 th { background: #eef2f8; }
-tbody tr:nth-child(even) { background: #f3f5f8; }
+tbody tr:hover { background: #f6f9ff; }
 code { background: #eef1f4; border-radius: 4px; padding: 1px 5px;
        font: 0.85em ui-monospace, 'SF Mono', Menlo, monospace;
        overflow-wrap: anywhere; }
@@ -1948,7 +1948,7 @@ ul { padding-left: 22px; }
 @media (prefers-color-scheme: dark) {
   body { background: #0d1117; color: #e6edf3; }
   th { background: #1d2733; } th, td { border-color: #30363d; }
-  tbody tr:nth-child(even) { background: #151b23; }
+  tbody tr:hover { background: rgba(121,184,255,.09); }
   code { background: #21262d; } .meta { color: #8b949e; }
   a { color: #58a6ff; }
   .chart { border-color: #30363d; background: #0d1117; }
