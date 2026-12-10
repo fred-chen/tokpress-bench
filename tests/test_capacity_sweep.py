@@ -155,30 +155,6 @@ def test_the_nocache_line_is_a_cold_full_recompute_reference():
         assert ch["purge"]["kind"] == "control"
 
 
-def test_tiers_accepts_the_nocache_line_and_orders_it_last():
-    """`--tiers nocache,device` keeps both lines and puts the ladder last:
-    the zero line is a peer, not a replacement for the cache tiers."""
-    args = _args()
-    args.profiles = []
-    for tok in "nocache,device".split(","):
-        key = cs.PROFILE_ALIASES.get(tok.strip().lower())
-        assert key, tok
-        if key not in args.profiles:
-            args.profiles.append(key)
-    args.profiles = [x for x in cs.PROFILE_ORDER if x in args.profiles]
-    assert args.profiles == ["device", "nocache"]
-    assert cs.PROFILES["nocache"].get("unavailable") is None
-    # "nocache" must be offered in the --tiers hint but never in the fixtures'
-    # default ladder (AVAILABLE_PROFILES is the cache-tier list)
-    assert "nocache" in cs.RUNNABLE_PROFILES
-    assert "nocache" not in cs.AVAILABLE_PROFILES
-    # no tier is a legitimate hit, so any hit counts as contamination
-    measure = {"requests": 1, "tiers": ["host"], "tier_counts": {"host": 1},
-               "tier_tokens": {"host": 8192}}
-    assert cs._hits(measure, "nocache") == 0
-    assert cs._beyond(measure, "nocache") == 1
-
-
 def test_only_the_measured_round_reaches_the_report():
     """Warm rounds exist to seed the cache; their timings must never be
     averaged into a cell.  A cell's metrics come from `measure` alone, and the
@@ -340,8 +316,7 @@ def test_parse_measurement_reads_samples_and_attributions(tmp_path,
             {"index": 0, "ok": True, "ttft_ms": 200.0, "latency_ms": 8000.0,
              "tpot_ms": 10.0, "output_tokens_per_s": 100.0},
             {"index": 1, "ok": True, "ttft_ms": 400.0, "latency_ms": 9000.0,
-             "tpot_ms": 20.0, "output_tokens_per_s": 50.0},
-        ],
+             "tpot_ms": 20.0, "output_tokens_per_s": 50.0}],
     }
     (tmp_path / "runs").mkdir()
     (tmp_path / "runs" / "tokpress-x.json").write_text(
@@ -360,8 +335,7 @@ def test_parse_measurement_reads_samples_and_attributions(tmp_path,
             {"tier": "device", "cached_tokens": 56000, "device": 56000,
              "host": 0, "storage": 0},
             {"tier": "miss", "cached_tokens": 0, "device": 0, "host": 0,
-             "storage": 0},
-        ],
+             "storage": 0}],
         "warnings": ["w"],
     }
     ap = tmp_path / "kvpress-x.analysis.json"
@@ -390,8 +364,7 @@ def test_parse_measurement_flags_false_hits(tmp_path, monkeypatch):
             {"tier": "storage", "cached_tokens": 10, "device": 0, "host": 0,
              "storage": 10},
             {"tier": "miss", "cached_tokens": 0, "device": 0, "host": 0,
-             "storage": 0},
-        ],
+             "storage": 0}],
     }
     ap = tmp_path / "kvpress-y.analysis.json"
     ap.write_text(json.dumps(analysis), encoding="utf-8")
@@ -534,19 +507,21 @@ def test_main_clean_run_offline(tmp_path, monkeypatch):
         calls.append(step.get("action") or step["kind"])
         if step["kind"] == "control":
             return {"cleared": True}
+        if step["kind"] == "warm":
+            return _mk_replay_meas(step)
         return _mk_meas(step["n"])
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
-                  "--concurrency", "8"])
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--concurrency", "8"])
     assert rc == 0
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
                      .read_text(encoding="utf-8"))
     cell = next(iter(doc["cells"].values()))
     assert cell["hits"] == 0 and cell["false_hits"] == []
     assert cell["measure"]["requests"] == 8
-    # control -> warm -> warm -> measure (K=8 at C=8, chunk 8 => one warm)
-    assert calls == ["drop_cache", "warm", "clear_storage", "measure"]
+    # control -> warm round -> measure (live mode claims no tier, so the
+    # plan never promises an L3 clear)
+    assert calls == ["drop_cache", "warm", "measure"]
 
 
 def test_executor_retries_contaminated_measure(tmp_path, monkeypatch):
@@ -568,13 +543,13 @@ def test_executor_retries_contaminated_measure(tmp_path, monkeypatch):
         return _mk_meas(step["n"])
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device+host",
-                  "--concurrency", "8", "--capacity", "l2=4"])
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--concurrency",
+                  "8", "--no-warmup"])
     assert rc == 0
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
                      .read_text(encoding="utf-8"))
     cell = next(iter(doc["cells"].values()))
-    # one reset + one L3 clear per attempt (device+host has no L3 to keep)
+    # one reset + one L3 clear per attempt (a cold wave may not ride L3)
     assert seen["drop_cache"] == 2 and seen["clear_storage"] == 2
     assert seen["measure"] == 2
     assert cell["false_hits"] == []          # the clean wave is kept
@@ -582,8 +557,8 @@ def test_executor_retries_contaminated_measure(tmp_path, monkeypatch):
 
 
 def test_executor_reports_unfixable_contamination(tmp_path, monkeypatch):
-    """After MAX_ATTEMPTS the contaminated wave is still reported, flagged,
-    and --strict exits 3."""
+    """After MAX_ATTEMPTS the contaminated wave is still reported, flagged
+    (rc stays 0: the data exists and says what it is)."""
     _fake_main_args(tmp_path, monkeypatch)
     tries = {"measure": 0}
 
@@ -597,9 +572,9 @@ def test_executor_reports_unfixable_contamination(tmp_path, monkeypatch):
                         tiers=["miss"] * 7 + ["device"])
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device+host",
-                  "--concurrency", "8", "--capacity", "l2=4", "--strict"])
-    assert rc == 3
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--concurrency",
+                  "8", "--no-warmup"])
+    assert rc == 0                        # reported, flagged, never hidden
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
                      .read_text(encoding="utf-8"))
     cell = next(iter(doc["cells"].values()))
@@ -622,8 +597,7 @@ def test_attribution_blind_engine_aborts_at_first_cell(tmp_path, monkeypatch,
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     with pytest.raises(SystemExit) as exc:
-        cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
-                 "--concurrency", "4"])
+        cs.main(["--endpoint", "http://ai4090:30000", "--concurrency", "4"])
     assert exc.value.code == 4
     assert "capture_raw" in capsys.readouterr().err
     assert not list(tmp_path.glob("e2e-capacity-*.json"))   # no empty report
@@ -637,11 +611,12 @@ def test_allow_unproven_runs_anyway_and_flags_them(tmp_path, monkeypatch):
     def fake_run(args, step):
         if step["kind"] == "control":
             return {}
-        return _mk_meas(step["n"], tiers=["unavailable"] * step["n"])
+        return _mk_replay_meas(step,
+                               tiers=["unavailable"] * int(step["n"]))
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
-                  "--concurrency", "4", "--allow-unproven"])
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--concurrency",
+                  "4", "--allow-unproven"])
     assert rc == 0
     jp = next(tmp_path.glob("e2e-capacity-*.json"))
     doc = json.loads(jp.read_text(encoding="utf-8"))
@@ -665,8 +640,7 @@ def test_zero_measured_waves_refuses_to_write_a_report(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     with pytest.raises(SystemExit) as exc:
-        cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
-                 "--concurrency", "2"])
+        cs.main(["--endpoint", "http://ai4090:30000", "--concurrency", "2"])
     assert exc.value.code == 5
     assert not list(tmp_path.glob("e2e-capacity-*.json"))
 
@@ -1457,18 +1431,17 @@ def test_report_documents_the_chain_strategy(tmp_path, monkeypatch):
     _fake_main_args(tmp_path, monkeypatch)
 
     def fake_run(args, step):
-        return {} if step["kind"] == "control" else _mk_meas(step["n"])
+        if step["kind"] == "control":
+            return {}
+        return _mk_replay_meas(step)
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    cs.main(["--endpoint", "http://ai4090:30000",
-             "--tiers", "device,device+host,device+host+storage", "--concurrency", "4"])
+    cs.main(["--endpoint", "http://ai4090:30000", "--concurrency", "1,4,8"])
     md = next(tmp_path.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
-    assert "链式复用" in md
-    assert "同一个实验" in md
+    assert "replay 链" in md                 # ascending K rides one cold reset
     assert "grace **30s 不缩短**" in md
     assert "本场执行账" in md
-    assert "共享×3" in md                    # one wave served all deployments
-    assert "| 冷重置·共享×3 |" in md or "ch0·冷重置·共享×3" in md
+    assert "ch0·继承" in md                  # later cells name their source
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json")
                           ).read_text(encoding="utf-8"))
     assert doc["cost"]["purges"] == 1 and doc["cost"]["naive_purges"] == 3
@@ -1484,12 +1457,13 @@ def test_progress_line_counts_rounds_and_waves_honestly(tmp_path, monkeypatch,
     _fake_main_args(tmp_path, monkeypatch)
 
     def fake_run(args, step):
-        return {} if step["kind"] == "control" else _mk_meas(step["n"])
+        if step["kind"] == "control":
+            return {}
+        return _mk_replay_meas(step)
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     capsys.readouterr()
-    cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
-             "--concurrency", "8"])
+    cs.main(["--endpoint", "http://ai4090:30000", "--concurrency", "8"])
     out = capsys.readouterr().out
     # 1 control + 1 warm chunk + 1 wave = 3 steps, 2 of them send requests
     assert "rounds 2/2" in out
@@ -1505,9 +1479,9 @@ def test_retry_grows_every_total(tmp_path, monkeypatch, capsys):
 
     def fake_run(args, step):
         if step["kind"] == "control":
-            return {}
+            return {"cleared": True}
         if step["kind"] == "warm":
-            return _mk_meas(step["n"])
+            return _mk_replay_meas(step)
         seen["measure"] += 1
         if seen["measure"] == 1:
             return _mk_meas(step["n"], false_hits=[7],
@@ -1516,12 +1490,14 @@ def test_retry_grows_every_total(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     capsys.readouterr()
-    cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
-             "--concurrency", "8"])
+    cs.main(["--endpoint", "http://ai4090:30000", "--concurrency",
+             "8", "--no-warmup"])
     out = capsys.readouterr().out
-    assert "测量波 1/2" in out        # the discarded wave widened the plan
-    assert "测量波 2/2" in out
-    assert "rounds 4/4" in out        # (warm+wave) x 2 attempts
+    assert "测量波 1/1" in out        # plan said one wave...
+    assert "测量波 2/2" in out        # ...until the retry grew it
+    assert "progress 3/3 steps (0 left)" in out
+    assert "progress 6/6 steps (0 left)" in out
+    assert "rounds 2/2" in out        # one cold wave per attempt
     assert "0 left" in out and "-1 left" not in out
 
 
@@ -1555,13 +1531,11 @@ def test_short_prefix_warns_but_still_plans(tmp_path, monkeypatch, capsys):
                         lambda ep, **kw: (dict(GEO), "fake"))
     monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                  "--tiers", "device,device+host,device+host+storage",
                   "--prompt-tokens", "8192", "--decode-tokens", "80",
                   "--concurrency", "1,4"])
     assert rc == 0                            # planned, not aborted
     out = capsys.readouterr().out
-    assert "不可能命中" in out and "继续" in out
-    assert "dry-plan: 6 cells" in out         # hbm/l2/l3 x 1/4... (2 conc)
+    assert "dry-plan: 2 cells" in out        # 2 conc, one curve each
 
 
 def test_report_annotates_unmatchable_without_hiding_data(tmp_path,
@@ -1860,13 +1834,12 @@ def test_dry_plan_runs_offline(monkeypatch, capsys, tmp_path):
         raise AssertionError("dry-plan must not run kvpress")
 
     monkeypatch.setattr(cs.subprocess, "run", _boom)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                  "--tiers", "device,device+host,device+host+storage", "--concurrency", "1,8"])
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan", "--concurrency", "1,8"])
     assert rc == 0
     out = capsys.readouterr().out
     assert "dry-plan:" in out and "warm=" in out
-    assert "仅 HBM" in out
-    assert "形态：分层 --tiers device,device+host,device+host+storage" in out
+    assert "形态：直跑（默认）" in out
+    assert "仅 HBM" not in out               # tier labels are gone
     # and the default (no --tiers) plans a single flat curve, offline too
     capsys.readouterr()
     assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
@@ -1947,44 +1920,6 @@ def test_flat_mode_collapses_the_axis(tmp_path, monkeypatch, capsys):
     assert "warm=0" in out
 
 
-def test_tiers_flag_and_its_contradictions(tmp_path, monkeypatch, capsys):
-    """--tiers opts into the ladder; capacity maths may not be used while
-    running flat; the retired --profiles flag says what to type instead."""
-    monkeypatch.setattr(cs, "RUNS", tmp_path)
-    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    monkeypatch.setattr(cs, "probe_capacities",
-                        lambda ep, **kw: (dict(CAPS), "fake"))
-    capsys.readouterr()
-    # flat (default) + capacity override -> refused
-    with pytest.raises(SystemExit) as e:
-        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                 "--capacity", "device=5"])
-    assert e.value.code == 2
-    assert "--capacity 只在 --tiers 分层模式有意义" in capsys.readouterr().err
-    # flat + warm cap -> refused for the same reason
-    with pytest.raises(SystemExit):
-        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                 "--warm-cap", "3"])
-    # the retired --profiles flag tells you what to type instead
-    with pytest.raises(SystemExit):
-        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                 "--profiles", "device"])
-    assert "--profiles 已并入 --tiers" in capsys.readouterr().err
-    # an unknown tier is refused, the legacy spellings are not
-    with pytest.raises(SystemExit):
-        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                 "--tiers", "hbm2"])
-    capsys.readouterr()
-    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                    "--tiers", "hbm,l2,l3"]) == 0
-    assert "形态：分层 --tiers device,device+host,device+host+storage" in capsys.readouterr().out
-    # --tiers with capacity maths works
-    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                    "--tiers", "device,host", "--capacity",
-                    "device=5,host=9"]) == 0
-
-
-
 def _write_run(tmp_path, name, concs, prompt, ttft0, flat=True, label="",
                endpoint="http://ai4090:30000", safety=0.9, caps=None,
                decode=1, prof=None):
@@ -2053,7 +1988,7 @@ def test_flat_run_reports_without_tier_claims(tmp_path, monkeypatch):
                   "--scenario", "coding", "--concurrency", "1,4"])
     assert rc == 0
     md = next(tmp_path.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
-    assert "直跑模式（默认，不加 `--tiers`）" in md
+    assert "直跑模式（默认）" in md
     # flat = one deployment: no 部署 / K columns, no repeated label
     assert "—（不分层，不预热）" not in md
     assert "| 并发 | 实测（命中/请求） |" in md
@@ -2121,11 +2056,10 @@ def test_resume_plans_only_the_missing_cells(tmp_path, monkeypatch, capsys):
     """Concurrency was left out of the first grid: --resume must run just the
     holes and say so, with no purge/warm/wave for the carried cells."""
     _resume_args(monkeypatch, tmp_path)
-    old = _write_run(tmp_path, "OLDGRID", [1, 2, 4], 16385, 100.0, flat=False)
+    old = _write_run(tmp_path, "OLDGRID", [1, 2, 4], 16385, 100.0, flat=True)
     capsys.readouterr()
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                  "--resume", str(old), "--tiers", "device",
-                  "--prompt-tokens", "16385", "--decode-tokens", "1",
+                  "--resume", str(old), "--prompt-tokens", "16385", "--decode-tokens", "1",
                   "--concurrency", "1,2,4,8,16"])
     assert rc == 0
     out = capsys.readouterr().out
@@ -2135,7 +2069,7 @@ def test_resume_plans_only_the_missing_cells(tmp_path, monkeypatch, capsys):
 
 def test_resume_merges_into_the_same_stamp(tmp_path, monkeypatch, capsys):
     _resume_args(monkeypatch, tmp_path)
-    old = _write_run(tmp_path, "MERGE1", [1, 2], 16385, 100.0, flat=False)
+    old = _write_run(tmp_path, "MERGE1", [1, 2], 16385, 100.0, flat=True)
     capsys.readouterr()
 
     def fake_run(args, step):
@@ -2144,8 +2078,7 @@ def test_resume_merges_into_the_same_stamp(tmp_path, monkeypatch, capsys):
         return _mk_meas(step["n"], tiers=["device"] * step["n"])
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(old),
-                  "--tiers", "device", "--prompt-tokens", "16385",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(old), "--prompt-tokens", "16385",
                   "--decode-tokens", "1", "--concurrency", "1,2,4"])
     assert rc == 0
     doc = json.loads((tmp_path / "e2e-capacity-MERGE1-len16385xd1.json")
@@ -2170,22 +2103,20 @@ def test_resume_refuses_a_changed_regime(tmp_path, monkeypatch, capsys):
     """Two K derivations must not share one ladder: different endpoint,
     safety, capacity or flat/tiered mode are all refused."""
     _resume_args(monkeypatch, tmp_path)
-    a = _write_run(tmp_path, "EP", [1], 16385, 100.0, flat=False)
+    a = _write_run(tmp_path, "EP", [1], 16385, 100.0, flat=True)
     capsys.readouterr()
     with pytest.raises(SystemExit) as e:
-        cs.main(["--endpoint", "http://other:30000", "--resume", str(a),
-                 "--tiers", "device", "--prompt-tokens", "16385",
+        cs.main(["--endpoint", "http://other:30000", "--resume", str(a), "--prompt-tokens", "16385",
                  "--decode-tokens", "1", "--concurrency", "1,2"])
     assert e.value.code == 2
     err = capsys.readouterr().err
     assert "口径已变" in err and "端点" in err and "浏览器页" in err
 
-    b = _write_run(tmp_path, "SAFE", [1], 16385, 100.0, flat=False,
+    b = _write_run(tmp_path, "SAFE", [1], 16385, 100.0, flat=True,
                    safety=0.7)
     capsys.readouterr()
     with pytest.raises(SystemExit):
-        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(b),
-                 "--tiers", "device", "--prompt-tokens", "16385",
+        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(b), "--prompt-tokens", "16385",
                  "--decode-tokens", "1", "--concurrency", "1,2"])
     assert "安全系数" in capsys.readouterr().err
 
@@ -2195,8 +2126,7 @@ def test_resume_refuses_a_changed_regime(tmp_path, monkeypatch, capsys):
     _resume_args(monkeypatch, tmp_path, caps=grown)
     capsys.readouterr()
     with pytest.raises(SystemExit):
-        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(a),
-                 "--tiers", "device", "--prompt-tokens", "16385",
+        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(a), "--prompt-tokens", "16385",
                  "--decode-tokens", "1", "--concurrency", "1,2"])
     assert "host_tokens" in capsys.readouterr().err
 
@@ -2204,22 +2134,76 @@ def test_resume_refuses_a_changed_regime(tmp_path, monkeypatch, capsys):
 def test_resume_refuses_mixing_flat_with_tiered(tmp_path, monkeypatch,
                                                 capsys):
     _resume_args(monkeypatch, tmp_path)
-    flat = _write_run(tmp_path, "FLAT1", [1, 2], 16385, 100.0, flat=True)
+    flat = _write_run(tmp_path, "FLAT1", [1, 2], 16385, 100.0, flat=False)
     capsys.readouterr()
     with pytest.raises(SystemExit):
-        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(flat),
-                 "--tiers", "device", "--prompt-tokens", "16385",
+        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(flat), "--prompt-tokens", "16385",
                  "--decode-tokens", "1", "--concurrency", "1,2,4"])
     assert "形态" in capsys.readouterr().err
 
 
+def test_resume_refuses_to_mix_warmed_and_no_warmup(tmp_path, monkeypatch,
+                                                    capsys):
+    """A warmed ladder and a --no-warmup ladder are different physics:
+    resuming one into the other is refused, whatever else matches."""
+    _resume_args(monkeypatch, tmp_path)
+    run = _write_run(tmp_path, "WMIX", [1, 2], 16385, 100.0, flat=True)
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(run),
+                 "--prompt-tokens", "16385", "--decode-tokens", "1",
+                 "--concurrency", "1,2", "--no-warmup"])
+    assert "预热口径" in capsys.readouterr().err
+
+
+def test_no_warmup_plans_cold_waves_only(tmp_path, monkeypatch, capsys):
+    """--no-warmup: no warm rounds anywhere; every point pays its own cold
+    reset (a cold wave may not ride the previous point's KV) plus, on an
+    engine with an L3, the wave-front clear."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    _cached_detect(tmp_path, "http://ai4090:30000", {
+        "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
+        "hicache_ratio": 2.0, "chunked_prefill_size": 4096, "page_size": 32,
+        "hicache_storage_backend": "mooncake"})
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                    "--no-warmup", "--prompt-tokens", "8193",
+                    "--decode-tokens", "128", "--concurrency", "1,8"]) == 0
+    out = capsys.readouterr().out
+    assert "dry-plan: 2 cells" in out
+    assert "冷重置 2 次" in out
+    assert "波前清空 L3 2 次" in out
+    assert "×1 轮" not in out              # no conversation warm rounds at all
+
+
+def test_no_warmup_run_records_the_regime(tmp_path, monkeypatch):
+    """payload says warmup=False / nocache / dataset; the report title says
+    全量重算 -- a viewer opening this file knows it without the CLI."""
+    _fake_main_args(tmp_path, monkeypatch)
+
+    def fake(args, step):
+        if step["kind"] == "control":
+            return {"cleared": True}
+        return _mk_meas(step.get("n") or 0)
+
+    monkeypatch.setattr(cs, "run_step", fake)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--concurrency",
+                    "2", "--no-warmup"]) == 0
+    jp = next(tmp_path.glob("e2e-capacity-*.json"))
+    doc = json.loads(jp.read_text(encoding="utf-8"))
+    assert doc["warmup"] is False
+    assert doc["profiles"] == ["nocache"]
+    assert doc["continuation"] == "dataset"
+    md = jp.with_suffix(".md").read_text(encoding="utf-8")
+    assert "无预热·全量重算" in md
+
+
 def test_resume_accepts_a_bare_stamp(tmp_path, monkeypatch, capsys):
     _resume_args(monkeypatch, tmp_path)
-    _write_run(tmp_path, "BARE1", [1, 2], 16385, 100.0, flat=False)
+    _write_run(tmp_path, "BARE1", [1, 2], 16385, 100.0, flat=True)
     capsys.readouterr()
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                  "--resume", "BARE1", "--tiers", "device",
-                  "--prompt-tokens", "16385", "--decode-tokens", "1",
+                  "--resume", "BARE1", "--prompt-tokens", "16385", "--decode-tokens", "1",
                   "--concurrency", "1,2,4"])
     assert rc == 0
     assert "本次待跑 1 格" in capsys.readouterr().out
@@ -2235,10 +2219,9 @@ def test_resume_with_nothing_left_to_run_renders_the_merged_report(
         raise AssertionError("nothing left to run -> no kvpress call")
 
     monkeypatch.setattr(cs.subprocess, "run", boom)
-    old = _write_run(tmp_path, "DONE1", [1, 2, 4], 16385, 100.0, flat=False)
+    old = _write_run(tmp_path, "DONE1", [1, 2, 4], 16385, 100.0, flat=True)
     capsys.readouterr()
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(old),
-                  "--tiers", "device", "--prompt-tokens", "16385",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(old), "--prompt-tokens", "16385",
                   "--decode-tokens", "1", "--concurrency", "1,2,4"])
     assert rc == 0
     doc = json.loads((tmp_path / "e2e-capacity-DONE1-len16385xd1.json")
@@ -2252,7 +2235,7 @@ def test_resume_with_nothing_left_to_run_renders_the_merged_report(
 def test_resume_can_add_a_workload_to_the_same_run(tmp_path, monkeypatch,
                                                    capsys):
     _resume_args(monkeypatch, tmp_path)
-    old = _write_run(tmp_path, "ADDW", [1], 16385, 100.0, flat=False)
+    old = _write_run(tmp_path, "ADDW", [1], 16385, 100.0, flat=True)
     capsys.readouterr()
 
     def fake_run(args, step):
@@ -2262,8 +2245,7 @@ def test_resume_can_add_a_workload_to_the_same_run(tmp_path, monkeypatch,
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     # same endpoint/regime, second length added
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(old),
-                  "--tiers", "device", "--prompt-tokens", "16385,32001",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(old), "--prompt-tokens", "16385,32001",
                   "--decode-tokens", "1", "--concurrency", "1"])
     assert rc == 0
     js = sorted(tmp_path.glob("e2e-capacity-ADDW-*.json"))
@@ -2368,36 +2350,6 @@ def test_legacy_cumulative_rows_land_on_the_reference_line(tmp_path,
     assert "是折算线" not in md and "（折算）" not in md
 
 
-def test_section0_says_where_the_three_lines_can_diverge(tmp_path,
-                                                         monkeypatch):
-    """Where HBM stops and where L2 stops are computed from the engine's own
-    capacities, and the grid is judged against them: 656768/16386 = 40 rows
-    fit in HBM, 1.97M/16386 = 120 rows fit in HBM+L2."""
-    _resume_args(monkeypatch, tmp_path)
-
-    def fake_run(args, step):
-        if step["kind"] == "control":
-            return {}
-        return _mk_meas(step["n"], tiers=["device"] * step["n"])
-
-    monkeypatch.setattr(cs, "run_step", fake_run)
-    for grid, expect in (([1, 2, 4], "三条线预期**重合**"),
-                         ([1, 2, 64], "引擎不会去读 L3")):
-        cap = tmp_path / ("cap-%d" % max(grid))
-        cap.mkdir()
-        monkeypatch.setattr(cs, "RUNS", cap)
-        monkeypatch.setattr(cs.cb, "RUNS", cap)
-        rc = cs.main(["--endpoint", "http://ai4090:30000", "--tiers",
-                      "device+host+storage", "--prompt-tokens", "16385",
-                      "--decode-tokens", "1", "--concurrency",
-                      ",".join(map(str, grid))])
-        assert rc == 0
-        md = next(cap.glob("e2e-capacity-*.md")).read_text(encoding="utf-8")
-        assert "三条线在哪里分开" in md
-        assert "| 40 | 120 | %d |" % max(grid) in md
-        assert expect in md
-
-
 def test_every_deployment_line_has_its_own_colour():
     """Grey-on-grey charts are a real failure mode here: the shared builder
     resolves colours by label, so any line added to PROFILES (including the
@@ -2436,8 +2388,7 @@ def test_backfill_evidence_recovers_the_split_and_recounts(tmp_path,
     analysis = tmp_path / "a.analysis.json"
     analysis.write_text(json.dumps({"attributions": [
         {"tier": "device", "device": 512, "host": 0, "storage": 0},
-        {"tier": "mixed", "device": 256, "host": 256, "storage": 0},
-    ]}), encoding="utf-8")
+        {"tier": "mixed", "device": 256, "host": 256, "storage": 0}]}), encoding="utf-8")
     result = tmp_path / "a.result.json"
     result.write_text(json.dumps({"samples": [{"ttft_ms": 100.0},
                                               {"ttft_ms": 200.0}]}),
@@ -2523,45 +2474,6 @@ def test_each_deployment_is_hbm_plus_its_own_tiers():
                                      "device+host+storage"]
 
 
-def test_device_plus_storage_is_refused_with_a_way_forward(capsys):
-    with pytest.raises(SystemExit) as exc:
-        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                 "--tiers", "device+storage", "--scenario", "16385-1"])
-    assert exc.value.code == 2
-    got = capsys.readouterr()
-    out = got.out + got.err
-    assert "暂不可测" in out and "只清 host" in out
-    assert "浏览器页" in out                      # and it says what to do
-
-
-def test_tiers_takes_plus_sets_and_commas_and_rejects_noise(tmp_path,
-                                                            monkeypatch,
-                                                            capsys):
-    # offline probe falls back to the newest detect in runs/ from ANY
-    # endpoint; an in-flight real sweep writing wave files there must not
-    # decide this test's engine layers (2026-12-10: ai4090's files, which
-    # report no storage, made the tiers check refuse "fictionally")
-    monkeypatch.setattr(cs, "RUNS", tmp_path)
-    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-
-    def header(tiers):
-        assert cs.main(["--endpoint", "http://e:1", "--dry-plan",
-                        "--tiers", tiers, "--prompt-tokens", "1024"]) == 0
-        got = capsys.readouterr()
-        return got.out + got.err
-    # PROFILE_ORDER decides the line order, not the order typed
-    assert "形态：分层 --tiers device,device+host+storage" in \
-        header("device+host+storage,device")
-    assert "形态：分层 --tiers device+host" in header("l2")
-    assert "形态：分层 --tiers device,device+host" in header("hbm,host")
-    with pytest.raises(SystemExit) as exc:
-        cs.main(["--endpoint", "http://e:1", "--dry-plan", "--tiers",
-                 "device_host", "--prompt-tokens", "1024"])
-    assert exc.value.code == 2
-    got = capsys.readouterr()
-    assert "+ 表示同一部署内叠加的层" in got.out + got.err
-
-
 def test_cell_names_map_bare_tier_tokens_to_the_cumulative_line():
     # stored names: bare l3 / storage always meant "everything on"
     assert cs.parse_cell("coding-l3-len56000xc8xd700")[1] == \
@@ -2598,36 +2510,6 @@ def test_section5_says_how_each_line_is_isolated_and_what_leaks(
     assert "失败 1 次" in md
 
 
-def test_resume_matches_a_run_written_in_the_old_vocabulary(tmp_path,
-                                                           monkeypatch,
-                                                           capsys):
-    """`--resume` keys carried cells on (workload, profile, conc).  A run
-    written before the deployment rename would otherwise match nothing: every
-    cell gets re-measured *and* the stale-named one merges in beside it, so the
-    report shows two curves for one deployment.  Normalize on the way in."""
-    _resume_args(monkeypatch, tmp_path)
-    old = _write_run(tmp_path, "OLDVOCAB", [1, 2, 4], 16385, 100.0, flat=False)
-    doc = json.loads(old.read_text(encoding="utf-8"))
-    legacy = {}
-    for key, row in doc["cells"].items():
-        key = key.replace("-device-", "-l3-")       # the old cumulative token
-        row["cell"], row["profile"] = key, "l3"
-        legacy[key] = row
-    doc["cells"], doc["profiles"] = legacy, ["l3"]
-    old.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-    capsys.readouterr()
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                  "--resume", str(old), "--tiers", "device+host+storage",
-                  "--prompt-tokens", "16385", "--decode-tokens", "1",
-                  "--concurrency", "1,2,4,8"])
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "沿用格的档位名已按当前词表归一" in out
-    assert "storage → device+host+storage" in out or \
-        "l3 → device+host+storage" in out
-    assert "沿用已有 3 格（不重跑），本次待跑 1 格" in out
-
-
 def test_custom_scenario_plus_and_legacy_dash_are_the_same_workload():
     """The `+` spelling is documentation-only sugar over the same unit: the
     workload id, cell names and K all stay identical, so a run planned with
@@ -2640,86 +2522,21 @@ def test_custom_scenario_plus_and_legacy_dash_are_the_same_workload():
     assert cs.workload_label(None, 16385, 1) == "自定义 16385×1 tok"
 
 
-def test_help_advertises_only_runnable_deployments_and_is_ascii():
-    """Two standing requirements: `--help` is pure ASCII English, and a
-    deployment the script refuses to run must not be advertised in it (people
-    copy what the usage line offers).  Typing it anyway still explains why."""
-    out = subprocess.run([sys.executable, str(MODULE), "--help"],
-                         capture_output=True, text=True).stdout
-    assert out, "usage output missing"
-    bad = [ch for ch in out if ord(ch) > 127]
-    assert not bad, "non-ASCII in --help: %r" % bad[:8]
-    for prof in cs.PROFILES:
-        if cs.PROFILES[prof].get("unavailable"):
-            assert prof not in out
-        elif prof != "live":
-            assert prof in out                  # runnable ones are advertised
-    assert "device,device+host,device+host+storage" in out
-    # the refusal is still reachable, just not advertised
-    why = cs.PROFILES["device+storage"]["unavailable"]
-    assert "只清 host" in why and "浏览器页" in why   # reason + way forward
+def test_help_is_ascii_and_advertises_the_stripped_surface(tmp_path):
+    """the tier era is gone from the CLI: no --tiers/--safety/--capacity/
+    --warm-cap/--repeats/--strict; one new knob --no-warmup; pure ASCII."""
+    out = subprocess.run([sys.executable, str(ROOT / "e2e" /
+                                              "capacity_sweep.py"),
+                          "--help"], capture_output=True, text=True)
+    assert out.returncode == 0
+    assert not [c for c in out.stdout if ord(c) > 126]
+    for gone in ("--tiers", "--safety", "--capacity ", "--warm-cap",
+                 "--repeats", "--strict"):
+        assert gone not in out.stdout, gone
+    for kept in ("--no-warmup", "--concurrency", "--resume",
+                 "--render-only"):
+        assert kept in out.stdout, kept
 
-
-def test_resume_extends_only_the_tiers_asked_for(tmp_path, monkeypatch,
-                                                 capsys):
-    """`--resume R --tiers device+host` means: fill the holes of device+host
-    and *carry* whatever R measured on the other lines.  A line the user did
-    not name must not quietly gain cells -- they asked to see it again, not to
-    re-measure it -- while the report still draws all of them."""
-    _resume_args(monkeypatch, tmp_path)
-    old = _write_run(tmp_path, "TWOLINE", [1, 8], 16385, 100.0, flat=False)
-    doc = json.loads(old.read_text(encoding="utf-8"))
-    rows = {}
-    for key, row in doc["cells"].items():
-        for prof in ("device", "device+host"):
-            # the profile token leads the cell name: replace it, do not look
-            # for a dash that is not there
-            k2 = "device-%s" % prof if prof != "device" else key
-            k2 = ("device-" + key[len("device-"):]).replace(
-                "device-", "%s-" % prof, 1)
-            rows[k2] = dict(row, cell=k2, profile=prof)
-    doc["cells"] = rows
-    doc["profiles"] = ["device", "device+host"]
-    old.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
-    capsys.readouterr()
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                  "--resume", str(old), "--tiers", "device+host",
-                  "--prompt-tokens", "16385", "--decode-tokens", "1",
-                  "--concurrency", "64"])
-    assert rc == 0
-    got = capsys.readouterr()
-    out = got.out + got.err                  # dry-plan prints, notes log
-    assert "未指定但将沿用的部署：device" in out
-    assert "本次只扩测 device+host；device 沿用已有格子" in out
-    assert "# dry-plan: 1 cells" in out                  # only the hole
-    assert "本次只扩测 device+host" in out
-    # the wave carries the one deployment that was asked for, and no other
-    assert "共享 1 档部署(HBM + L2（device+host）)" in out
-    assert "仅 HBM（device）" not in out
-    assert "device-len16385xc64xd1" not in out        # never extended
-    assert "形态：分层 --tiers device,device+host" in out  # both in the report
-
-
-def test_resume_of_a_new_tier_runs_the_grid_typed_not_the_union(
-        tmp_path, monkeypatch, capsys):
-    """Carried concurrency points widen the report axes, not the plan: typing
-    `--concurrency 64` buys one wave, not the whole 1..64 ladder for a line
-    that has never been measured."""
-    _resume_args(monkeypatch, tmp_path)
-    old = _write_run(tmp_path, "ONEPOINT", [1, 2, 4, 8, 16, 32], 16385, 100.0,
-                     flat=False)
-    capsys.readouterr()
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
-                  "--resume", str(old), "--tiers", "device+host+storage",
-                  "--prompt-tokens", "16385", "--decode-tokens", "1",
-                  "--concurrency", "64"])
-    assert rc == 0
-    got = capsys.readouterr()
-    out = got.out + got.err
-    assert out.count("c64 ") == 1
-
-
-# ------------------------------------------- engines without L2 / L3 --
 def _fake_detect(monkeypatch, server_info, metrics=None):
     class P:
         returncode = 0
@@ -2753,32 +2570,6 @@ def test_probe_reports_which_tiers_the_engine_has(monkeypatch):
     assert "host" in cs.probe_capacities("http://e:1")[0]["cache_layers"]
 
 
-def test_tiered_mode_on_a_plain_engine_is_refused_with_a_way_forward(
-        tmp_path, monkeypatch, capsys):
-    """`--tiers device+host` on an engine with no host pool would just copy the
-    device curve and label it differently.  Refuse, and point at flat mode,
-    the viewer overlay and --capacity instead (2026-12-09: the same endpoint
-    used to die later, on the L3 clear returning 400)."""
-    monkeypatch.setattr(cs, "RUNS", tmp_path)
-    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    _cached_detect(tmp_path, "http://e:1", {
-        "max_total_num_tokens": 798848, "enable_hierarchical_cache": False,
-        "hicache_size": 0, "hicache_ratio": 0,
-        "chunked_prefill_size": 4096, "page_size": 32})
-    with pytest.raises(SystemExit) as exc:
-        cs.main(["--endpoint", "http://e:1", "--dry-plan",
-                 "--tiers", "device,device+host", "--prompt-tokens", "16385",
-                 "--concurrency", "4"])
-    assert exc.value.code == 2
-    got = capsys.readouterr()
-    msg = got.out + got.err
-    assert "device+host 缺 host" in msg
-    assert "直跑" in msg and "浏览器页" in msg and "--capacity" in msg
-    # flat mode on the very same engine is fine (that is how it is meant to run)
-    assert cs.main(["--endpoint", "http://e:1", "--dry-plan",
-                    "--prompt-tokens", "16385", "--concurrency", "4"]) == 0
-
-
 def _cached_detect(tmp_path, endpoint, server_info, metrics=None):
     """--dry-plan never touches the engine: it reads the newest cached detect,
     so that is what a plan test has to plant."""
@@ -2789,25 +2580,25 @@ def _cached_detect(tmp_path, endpoint, server_info, metrics=None):
 
 
 def test_no_clear_of_an_absent_l3_in_the_plan(tmp_path, monkeypatch, capsys):
-    """device / device+host waves are fronted by an L3 clear ONLY when the
-    engine has an L3: on a plain engine the route answers 400 and there is
-    nothing to rescue the run anyway, so the plan must not promise the step."""
+    """--no-warmup waves are fronted by an L3 clear ONLY when the engine has
+    an L3: on a plain engine the route answers 400 and there is nothing to
+    rescue the run anyway, so the plan must not promise the step."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     plain = {"max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
              "hicache_ratio": 1.2, "chunked_prefill_size": 4096,
              "page_size": 32, "hicache_storage_backend": None}
     _cached_detect(tmp_path, "http://e:1", plain)          # no L3 attached
-    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--tiers",
-                    "device", "--prompt-tokens", "16385",
+    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--no-warmup",
+                    "--prompt-tokens", "16385",
                     "--concurrency", "64"]) == 0
     out = capsys.readouterr().out
     assert "波前清空 L3 0 次" in out and "波前清 L3" not in out
     # same engine, now reporting a mooncake backend: the clear comes back
     _cached_detect(tmp_path, "http://e:1",
                    dict(plain, hicache_storage_backend="mooncake"))
-    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--tiers",
-                    "device", "--prompt-tokens", "16385",
+    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--no-warmup",
+                    "--prompt-tokens", "16385",
                     "--concurrency", "64"]) == 0
     out = capsys.readouterr().out
     assert "波前清空 L3 1 次" in out and "波前清 L3" in out
@@ -2824,11 +2615,12 @@ def test_the_grace_floor_is_still_requested(tmp_path, monkeypatch):
     def fake_run(args, step):
         if step["kind"] == "control":
             return {}
+        if step["kind"] == "warm":
+            return _mk_replay_meas(step)
         return _mk_meas(step.get("n") or 0)
 
     monkeypatch.setattr(cs, "run_step", fake_run)
-    assert cs.main(["--endpoint", "http://ai4090:30000", "--tiers", "device",
-                    "--concurrency", "1", "--grace", "30"]) == 0
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--concurrency", "1", "--grace", "30"]) == 0
     assert 30.0 in slept or 30 in slept
 
 
@@ -2870,13 +2662,12 @@ def test_dry_plan_can_ask_the_engine_instead_of_the_stale_cache(
         "max_total_num_tokens": 798848, "enable_hierarchical_cache": False,
         "hicache_size": 0, "hicache_ratio": 0, "chunked_prefill_size": 4096,
         "page_size": 32})
-    argv = ["--endpoint", "http://e:1", "--dry-plan", "--tiers",
-            "device,device+host", "--prompt-tokens", "8193",
+    argv = ["--endpoint", "http://e:1", "--dry-plan", "--prompt-tokens", "8193",
             "--decode-tokens", "128", "--concurrency", "96"]
-    with pytest.raises(SystemExit):
-        cs.main(list(argv))                       # stale cache -> refused
-    refused = capsys.readouterr()
-    assert "device+host 缺 host" in refused.out + refused.err
+    assert cs.main(list(argv)) == 0
+    stale = capsys.readouterr()
+    # yesterday's cache says there is no L2 at all -- the plan rides it
+    assert "unbounded (backend does not report)" in stale.out
 
     class P:
         returncode = 0
@@ -2894,9 +2685,10 @@ def test_dry_plan_can_ask_the_engine_instead_of_the_stale_cache(
     monkeypatch.setattr(cs.subprocess, "run", lambda *a, **k: P())
     argv.append("--refresh-detect")
     assert cs.main(list(argv)) == 0
-    out = capsys.readouterr().out
-    assert "capacity : live detect" in out
-    assert "host     1,597,728 tokens" in out
+    fresh = capsys.readouterr()
+    # today's engine answers for itself: the plan carries its real L2
+    assert "capacity : live detect" in fresh.out
+    assert "host     1,597,728 tokens" in fresh.out
 
 
 # ------------------------------------------------- multi-turn cells ----
@@ -3047,8 +2839,7 @@ def test_dry_plan_shows_the_rounds_it_will_send(tmp_path, monkeypatch,
     _cached_detect(tmp_path, "http://e:1", {
         "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
         "hicache_ratio": 1.2, "chunked_prefill_size": 4096, "page_size": 32})
-    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--tiers",
-                    "device", "--scenario", "8193+128",
+    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--scenario", "8193+128",
                     "--concurrency", "4", "--turns", "3"]) == 0
     out = capsys.readouterr().out
     assert "×3 轮（记录第 3 轮，前缀 8449）" in out

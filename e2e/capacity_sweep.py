@@ -162,8 +162,6 @@ AVAILABLE_PROFILES = [x for x in PROFILE_ORDER
                       if not PROFILES[x].get("unavailable")
                       and x != "nocache"]
 # everything --tiers accepts today, for the error hint
-RUNNABLE_PROFILES = [x for x in PROFILE_ORDER
-                     if not PROFILES[x].get("unavailable")]
 ISOLATION_NOTE = {
     "nocache": "链开头 flush device+host 并清空 L3，然后**不预热**直接跑该轮："
                "这一波每个 token 都现算，是「完全没有 KV 缓存」的基准线。"
@@ -1254,7 +1252,9 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         % (w["label"], w["prompt"], w["decode"], row_footprint(w))
         for w in args.workloads.values())
     flat_mode = bool(getattr(args, "flat", False))
-    A(lines, "# %s" % ("直跑曲线：场景 × 并发" if flat_mode else
+    A(lines, "# %s" % (("无预热·全量重算曲线：场景 × 并发"
+                        if getattr(args, "no_warmup", False)
+                        else "直跑曲线：场景 × 并发") if flat_mode else
                        "缓存扩容性能：每加一层缓存，能多撑多少并发、"
                        "性能掉多少（场景 × 并发）"))
     A(lines, "")
@@ -1612,7 +1612,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         A(lines, "")
 
     if getattr(args, "flat", False):
-        A(lines, "- **直跑模式（默认，不加 `--tiers`）**，replay 续写：不折算 "
+        A(lines, "- **直跑模式（默认）**，replay 续写：不折算 "
               "K，**一条链只做一次冷重置**——`drop_cache --include-storage` → "
               "grace 之后，各并发档按升序连着跑：每格 = 第 1..K-1 轮预热波 → 第 "
               "K 轮记录波，**格间不清缓存**；记录波按行号**从高到低**入场——"
@@ -1627,7 +1627,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "跨配置比较在浏览器页多选曲线；dataset 口径是分层模式的口径，"
               "`--resume` 按各运行自己的记录沿用其口径。"
               if conv else
-              "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、**格间不复"
+              "- **直跑模式（默认）**：不折算 K、**格间不复"
               "用**——每格自己 `drop_cache --include-storage` → grace →（多轮"
               "形态下）第 1..K-1 轮的预热波 → 第 K 轮的测量波，C 个请求各带一条"
               "绝不相同的 row。每格自带一次冷重置是语义要求而非浪费：上一格留下的"
@@ -1636,7 +1636,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "念，不作层级结论；跨配置比较在浏览器页多选曲线。"
               if max((turns_of(wl) for wl in args.workloads.values()),
                      default=1) > 1 else
-              "- **直跑模式（默认，不加 `--tiers`）**：不折算 K、不预热。"
+              "- **直跑模式（默认）**：不折算 K、不预热。"
               "`drop_cache --include-storage` → grace → 一次并发 C 的波（C 个绝不"
               "相同的前缀）。链式条件 `K ≥ M` 在 K=0 时只有 M=0 成立 ⇒ **每格自带"
               "一次冷重置**，这是语义要求而非浪费：任何残留副本都会污染下一个并发"
@@ -2349,6 +2349,7 @@ def build_payload(args, stamp: str, cells: List[Dict[str, Any]],
         "warm_chunk": args.warm_chunk,
         "warm_cap": args.warm_cap,
         "capacity_override": args.capacity,
+        "warmup": not bool(getattr(args, "no_warmup", False)),
         "cost": dict(getattr(args, "cost", None) or {}),
         "flat": bool(getattr(args, "flat", False)),
         # the run's own per-request timeout (kvpress's --timeout).  None means
@@ -2552,6 +2553,7 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     a.warm_cap = doc.get("warm_cap")
     a.capacity = doc.get("capacity_override")
     a.allow_unproven = False
+    a.no_warmup = not bool(doc.get("warmup", True))
     # a run recorded before the conversation model exists (or with
     # --turns 1) is that shape; --resume must continue the SAME experiment, so
     # the turn count comes from the payload unless --turns is passed explicitly
@@ -2898,6 +2900,11 @@ def load_resume(args) -> None:
     if (doc.get("capacity_override") or None) != (args.capacity or None):
         bad.append("容量覆盖 %s → %s"
                    % (doc.get("capacity_override"), args.capacity))
+    old_warm = bool(doc.get("warmup", True))
+    if old_warm == bool(getattr(args, "no_warmup", False)):
+        bad.append("预热口径 %s → %s（不预热的全量重算与预热阶梯不在同一条"
+                   "曲线上）" % ("预热" if old_warm else "不预热",
+                               "不预热" if args.no_warmup else "预热"))
     old_cont = str(doc.get("continuation") or "dataset")
     if old_cont != str(getattr(args, "continuation", "dataset")):
         bad.append("续写口径 %s → %s（replay 的命中比 dataset 深一整轮，"
@@ -3244,28 +3251,6 @@ def resolve_coverage(args) -> None:
     args.scenario_decode = first["decode"]
 
 
-def _parse_capacity(raw: Optional[str]) -> Optional[Dict[str, int]]:
-    if not raw:
-        return None
-    out: Dict[str, int] = {}
-    for part in str(raw).split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "=" not in part:
-            _die("--capacity expects profile=N pairs, got %r" % part)
-        key, val = part.split("=", 1)
-        key = PROFILE_ALIASES.get(key.strip().lower())
-        if not key:
-            _die("--capacity: 未知层级 %r（可选：%s）"
-                 % (part, ",".join(PROFILE_ORDER)))
-        try:
-            out[key] = int(val)
-        except ValueError:
-            _die("--capacity: %r is not an integer" % val)
-    return out or None
-
-
 def plan_cost(args, cells: Sequence[Dict[str, Any]],
               chains: Sequence[Dict[str, Any]]) -> Dict[str, int]:
     """Plan totals under the chain strategy and under the naive one (reset +
@@ -3558,41 +3543,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="comma list of concurrency points to sweep "
                          "(default: %s)"
                          % ",".join(str(c) for c in DEFAULT_CONCURRENCY))
-    ap.add_argument("--tiers", default=None,
-                    metavar="device,device+host,device+host+storage,nocache",
-                    help="opt into the tier experiment with these deployments, "
-                         "each written as HBM plus the tiers it has: device "
-                         "(HBM only) | device+host (+L2) | device+host+storage "
-                         "(+L2+L3) | nocache (no KV cache at all: warm nothing, "
-                         "everything is recomputed -- the baseline the ladder "
-                         "is measured against). + stacks tiers inside one "
-                         "deployment, "
-                         "commas separate the lines to run; the old "
-                         "hbm/dev/l2/all spellings are accepted.  WITHOUT this flag the sweep runs flat: "
-                         "scenario x concurrency only, no capacity maths and "
-                         "no warm phase, one curve for the engine as it "
-                         "stands -- the shape you want when comparing engine "
-                         "settings across runs (overlay them in the viewer)")
-    ap.add_argument("--profiles", default=None, help=argparse.SUPPRESS)
-    ap.add_argument("--capacity", default=None,
-                    metavar="device=N,host=N,storage=N",
-                    help="override the warm-prefix budget per profile "
-                         "(default: derived from engine capacity)")
-    ap.add_argument("--safety", type=float, default=DEFAULT_SAFETY,
-                    help="capacity derating factor (default 0.9)")
     ap.add_argument("--warm-chunk", type=int, default=DEFAULT_WARM_CHUNK,
                     help="warm at most N prefixes per kvpress run (default 8)")
-    ap.add_argument("--warm-cap", type=int, default=None,
-                    help="hard cap on warmed prefixes (bounds runtime for the "
-                         "unbounded L3 profile)")
     ap.add_argument("--settle", type=int, default=5,
                     help="seconds to wait before the cold reset (default 5)")
     ap.add_argument("--grace", type=int, default=30,
                     help="seconds to wait after the cold reset (default 30;"
                          " the 12-04 probe found <30s is not reliably cold)")
-    ap.add_argument("--repeats", type=int, default=1,
-                    help="measured waves per cell; median across repeats "
-                         "(default 1)")
+    ap.add_argument("--no-warmup", action="store_true",
+                    help="measure each concurrency point WITHOUT the warm "
+                         "phase: one fresh wave, every row recomputed from "
+                         "scratch (a cold reset runs before every point, "
+                         "since a cold wave may not ride the previous "
+                         "point's KV).  Implies --turns 1")
     ap.add_argument("--turns", type=int, default=None, metavar="K",
                     help="conversation rounds per cell (default 2): rounds "
                          "1..K-1 only warm the cache, round K is the recorded "
@@ -3602,9 +3565,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "still be resident to be a hit.  Use --turns 1 for "
                          "the single-shot shape (warm the exact prefix, then "
                          "measure it)")
-    ap.add_argument("--strict", action="store_true",
-                    help="exit 3 when a cell hit a tier deeper than its "
-                         "profile allows")
     ap.add_argument("--allow-unproven", action="store_true",
                     help="do not abort when a warm round comes back entirely"
                          " 'unavailable' (engine gave no cache fields: the "
@@ -3618,7 +3578,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "with the cache-benefit series)"
                          % cb.REPORT_SERVER_PORT)
     ap.add_argument("--dry-plan", action="store_true",
-                    help="print the plan and stop; sends no requests")
+                    help=argparse.SUPPRESS)
     ap.add_argument("--refresh-detect", action="store_true",
                     help="with --dry-plan: ask the engine what it has RIGHT "
                          "NOW (GET /server_info and /metrics only, still no "
@@ -3670,57 +3630,35 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.endpoint:
         _die("--endpoint (or --config with [target].endpoint) is required")
 
-    if args.profiles:
-        _die("--profiles 已并入 --tiers：用 --tiers %s（分层）或不加任何"
-             "分层参数（默认直跑）" % ",".join(PROFILE_ORDER))
-    if args.tiers:
-        args.profiles = []
-        for tok in str(args.tiers).split(","):
-            tok = tok.strip().lower()
-            if not tok:
-                continue
-            key = PROFILE_ALIASES.get(tok)
-            if not key:
-                _die("未知的 --tiers 值 %r（可选：%s；+ 表示同一部署内叠加的层，"
-                     "逗号分隔多条部署）"
-                     % (tok, " | ".join(RUNNABLE_PROFILES)))
-            if key not in args.profiles:
-                args.profiles.append(key)
-        if not args.profiles:
-            _die("--tiers 是空值（可选：%s）" % ",".join(PROFILE_ORDER))
-        # always run the ladder in budget order, whatever the flag said
-        args.profiles = [x for x in PROFILE_ORDER if x in args.profiles]
-        for key in list(args.profiles):
-            why = PROFILES[key].get("unavailable")
-            if why:
-                _die("--tiers %s 暂不可测：%s" % (key, why))
-        args.flat = False
-    else:
-        args.profiles = ["live"]
-        args.flat = True
-    if args.flat:
-        if args.capacity:
-            _die("--capacity 只在 --tiers 分层模式有意义：直跑不按容量折算 K")
-        if args.warm_cap is not None:
-            _die("--warm-cap 只在 --tiers 分层模式有意义：直跑预热的是本格自己要"
-                 "测的那 C 行（C 个用户各发一轮），不按容量设上限")
-        if args.safety != DEFAULT_SAFETY or args.warm_chunk != DEFAULT_WARM_CHUNK:
-            log("NOTE: 直跑模式不按容量折算，--safety / --warm-chunk 不起作用"
-                "（预热波仍按 --warm-chunk 分批发送，但不受容量上限约束）")
-    # continuation regime -- not a knob, a property of the mode.  Flat
-    # conversation runs chain the engine's own answers (replay): every cell
-    # measures a first pass through content its own warm wave wrote, so the
-    # whole ladder rides ONE cold reset.  Tiered runs keep the dataset
-    # geometry the K-boundary maths is built on.  A resumed run inherits the
-    # regime its cells were measured under (bundles carry it; salvaged waves
-    # derive it from their run configs) -- one curve never mixes depths.
-    if args.resume:
+    # ONE mode: walk the concurrency ladder against the engine as it
+    # stands (the old `--tiers` deployment ladder is gone -- its payloads
+    # still render in the viewer, they are just no longer producible).
+    # `--no-warmup` runs the same ladder WITHOUT the warm phase: every row
+    # is recomputed, one cold reset per point (physics: a cold wave may
+    # not ride on the previous wave's KV).
+    args.profiles = ["nocache" if args.no_warmup else "live"]
+    args.flat = True
+    args.safety = DEFAULT_SAFETY
+    args.capacity = None
+    args.capacity_override = None
+    args.warm_cap = None
+    args.repeats = 1
+    if args.no_warmup:
+        if int(args.turns or 1) > 1:
+            log("NOTE: --no-warmup 全量重算不做多轮会话，--turns 收敛为 1")
+        args.turns = 1
+    # continuation regime follows the mode: a warmed conversation chain
+    # replays the engine's own answers; a no-warmup run has nothing to
+    # replay (fresh dataset rows, every wave recomputes).  A resumed run
+    # inherits its recorded regime and the gate below keeps the curve pure.
+    if args.no_warmup:
+        args.continuation = "dataset"
+    elif args.resume:
         args.continuation = (_resume_doc(args.resume)
                              or {}).get("continuation") or "dataset"
     else:
-        args.continuation = "replay" if args.flat else "dataset"
+        args.continuation = "replay"
 
-    args.capacity = _parse_capacity(args.capacity)
     resolve_coverage(args)          # scenarios vs manual lengths (see above)
 
     caps, source = probe_capacities(
@@ -3736,37 +3674,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         log("[capacity] 并发采样点用默认 %d 档：%s（--concurrency 可覆盖）"
             % (len(args.concurrency),
                ",".join(map(str, args.concurrency))))
-
-    # A deployment line is a claim about hardware the engine has.  On a plain
-    # engine (no L2, no L3) offering an "HBM + L2" curve would be a fiction, so
-    # refuse and point at the honest route: flat mode here, other engines in
-    # engines.  An explicit --capacity for that tier is taken at face value.
-    if not args.flat:
-        have = caps.get("cache_layers") or []
-        over = args.capacity or {}
-        absent = []
-        for prof in args.profiles:
-            lack = [t for t in PROFILES[prof]["budget"]
-                    if t != "device" and t not in have and not over.get(t)]
-            if lack:
-                absent.append("%s 缺 %s" % (prof, "+".join(lack)))
-        if absent and not have:
-            # nothing was detected at all (offline, empty runs/): a refusal
-            # here would be a claim about hardware we never looked up
-            log("NOTE: 没有任何探测依据（%s）：不拒绝 --tiers，但容量未知的"
-                "格子会退回默认梯子；上线前先 --dry-run 或 --refresh-detect"
-                % args.capacity_source)
-            absent = []
-        if absent:
-            _die("这台引擎没有那些层（探测到 cache_layers=%s，容量来源 %s）："
-                 "%s。没有对应硬件的部署线测出来只会是另一条线的复制；请用默认"
-                 "直跑模式跑这台（不加 --tiers），要跨层级对比就跟另一台的运行在"
-                 "浏览器页叠加，或者用 --capacity %s 明确告诉我它的容量。"
-                 % ("/".join(have) or "?", args.capacity_source,
-                    "；".join(absent),
-                    ",".join("%s=N" % t for t in
-                             sorted({t for t in ("host", "storage")
-                                     if any(t in a for a in absent)}))))
 
     if args.resume:
         load_resume(args)
@@ -4254,12 +4161,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     serve_report(stamp, args)
     log("capacity sweep finished: %d cells · elapsed %s"
         % (len(ordered), cb._fmt_dur(prog.elapsed())))
-    bad = [c for c in ordered if c["beyond"] or c.get("false_hits")]
-    if args.strict and bad:
-        log("STRICT: %d cell(s) breached the protocol (deeper-tier hits "
-            "or false hits on cold rows): %s"
-            % (len(bad), "、".join(c["cell"] for c in bad)))
-        return 3
     return 0
 
 
