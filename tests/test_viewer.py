@@ -21,6 +21,22 @@ sys.path.insert(0, str(ROOT / "e2e"))
 
 import capacity_sweep as cs          # noqa: E402
 import cache_benefit as cb          # noqa: E402
+def test_catalogue_lists_one_row_per_run_not_per_facet(tmp_path):
+    """facets (split_of) are the external-tool contract; the picker shows
+    exactly one row per run, the bundle."""
+    doc = {"schema": "kvpress.e2e.capacity-sweep/1", "stamp": "S",
+           "cells": {"c": {"cell": "c", "conc": 1,
+                           "measure": {"requests": 1}}}}
+    (tmp_path / "e2e-capacity-S.json").write_text(json.dumps(doc),
+                                                  encoding="utf-8")
+    facet = dict(doc, split_of="e2e-capacity-S")
+    (tmp_path / "e2e-capacity-S-coding-t2.json").write_text(
+        json.dumps(facet), encoding="utf-8")
+    cat = vw.build_catalogue(tmp_path)
+    assert [e["file"] for e in cat["runs"]] == ["e2e-capacity-S.json"]
+    assert cat["schema"].endswith("/2")
+
+
 import viewer as vw                 # noqa: E402
 
 

@@ -129,8 +129,9 @@ def _benefit_entry(path: Path, doc: Dict[str, Any]) -> Dict[str, Any]:
 def build_catalogue(runs_dir: Path) -> Dict[str, Any]:
     """Every loadable payload, newest first, reusing entries for unchanged files.
 
-    `--compare` payloads are skipped: they carry facets, not cells, so the
-    viewer cannot redraw them and their own HTML is the artefact.  A payload is
+    `--compare` payloads are skipped (facets, not cells), and so are
+    per-scenario split files (`split_of`): one run is one row, whatever
+    copies of its data exist for external tooling.  A payload is
     ~130 KB and there are hundreds of analysis files next to them, so an entry is
     reused while size+mtime are unchanged instead of re-reading every JSON.
     """
@@ -139,9 +140,13 @@ def build_catalogue(runs_dir: Path) -> Dict[str, Any]:
     cpath = runs_dir / CATALOGUE_NAME
     if cpath.is_file():
         try:
-            for entry in (json.loads(cpath.read_text(encoding="utf-8"))
-                          .get("runs") or []):
-                previous[str(entry.get("file"))] = entry
+            prev = json.loads(cpath.read_text(encoding="utf-8"))
+            # /2: per-scenario facets (split_of) stay out of the catalogue.
+            # A /1 catalogue may still list them, so it is rebuilt from the
+            # payloads instead of trusted for cache reuse.
+            if prev.get("schema") == "kvpress.e2e.report-catalogue/2":
+                for entry in (prev.get("runs") or []):
+                    previous[str(entry.get("file"))] = entry
         except Exception:                              # noqa: BLE001
             previous = {}
 
@@ -176,6 +181,10 @@ def build_catalogue(runs_dir: Path) -> Dict[str, Any]:
                 if schema and not any(schema.startswith(p)
                                       for p in ser["schemas"]):
                     continue
+                if doc.get("split_of"):
+                    continue          # per-scenario facet: the bundle already
+                                      # lists these cells; the facet is the
+                                      # external-tool contract, not a run
                 if not isinstance(doc.get("cells"), dict) or not doc["cells"]:
                     continue                            # compare / malformed
                 if ser["id"] == "capacity":
@@ -189,7 +198,7 @@ def build_catalogue(runs_dir: Path) -> Dict[str, Any]:
                 entries.append(entry)
     entries.sort(key=lambda e: (e.get("mtime") or "", e.get("file") or ""),
                  reverse=True)
-    return {"schema": "kvpress.e2e.report-catalogue/1",
+    return {"schema": "kvpress.e2e.report-catalogue/2",
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "runs": entries}
 
