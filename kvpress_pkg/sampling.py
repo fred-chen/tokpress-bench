@@ -29,7 +29,10 @@ the degradation slope is always measurable.
 """
 from __future__ import annotations
 
+import importlib.util
 import math
+import re
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 TIERS: Sequence[Tuple[str, str]] = (
@@ -37,6 +40,38 @@ TIERS: Sequence[Tuple[str, str]] = (
     ("host", "host_tokens"),
     ("storage", "storage_total_tokens"),
 )
+
+
+def scenario_geometry(name: str):
+    """Resolve a capacity-sweep scenario -- a name ("coding"), an alias
+    ("编程"), or the custom M+N shape ("8193+128") -- to (label, M, N).
+
+    The table lives in e2e/cache_benefit.py (SCENARIO_TABLE and its aliases,
+    the single source of truth the sweeps themselves plan with); it is
+    loaded lazily by file path -- the module defines helpers with no
+    import-time side effects -- so detect stays a standalone package
+    command until someone actually asks for a scenario."""
+    raw = str(name).strip()
+    m = re.match(r"^(\d+)\+(\d+)$", raw)
+    if m:
+        return None, int(m.group(1)), int(m.group(2))
+    path = (Path(__file__).resolve().parent.parent
+            / "e2e" / "cache_benefit.py")
+    if not path.is_file():
+        raise ValueError("not found (%s); pass M+N like 8193+128 instead"
+                         % path)
+    spec = importlib.util.spec_from_file_location("_scen_table", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("cannot load the scenario table from %s" % path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    key = mod.SCENARIO_ALIASES.get(raw.lower(), raw.lower())
+    table = getattr(mod, "SCENARIO_TABLE", {})
+    if key not in table:
+        raise ValueError("unknown; known: %s (or M+N like 8193+128)"
+                         % ", ".join(sorted(table)))
+    label, pr, dec = table[key]
+    return str(label), int(pr), int(dec)
 
 
 def footprint(prompt: int, decode: int, turns: int = 1,

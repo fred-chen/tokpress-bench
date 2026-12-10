@@ -13,7 +13,7 @@ from .adaptors import ADAPTORS
 from .control import ACTION_HELP, SUPPORTED_ACTIONS, run_control
 from .mooncake import BenchError
 from .detect import DetectionError, detect
-from .sampling import recommend
+from .sampling import recommend, scenario_geometry
 from .run import (analyze_result, empty_experiment, load_experiment, run_experiment, validate_experiment)
 
 TOP_HELP = """usage: kvpress <command> [options]
@@ -58,6 +58,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="print the detection document as JSON")
     p.add_argument("--timeout", type=float, default=5.0,
                    help="per-probe timeout in seconds")
+    p.add_argument("--scenario", default=None, metavar="NAME",
+                   help="capacity-sweep scenario (coding, agent, chat, "
+                        "math, doc, sci, or an alias) or the custom M+N "
+                        "shape (8193+128); fills --prompt-tokens and "
+                        "--decode-tokens defaults")
     p.add_argument("--prompt-tokens", dest="prompt_tokens", type=int,
                    default=None, metavar="M",
                    help="initial prompt length of the workload you plan to "
@@ -108,6 +113,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = p.add_argument_group("run ([run] in TOML)")
     run.add_argument("--dataset", default=None, help="dataset .ids file")
+    run.add_argument("--scenario", default=None, metavar="NAME",
+                     help="capacity-sweep scenario (coding, agent, chat, "
+                          "math, doc, sci, or an alias) or the custom M+N "
+                          "shape (8193+128); fills --prompt-tokens and "
+                          "--decode-tokens defaults (above the TOML)")
     run.add_argument("--prompt-tokens", type=int, default=None,
                      help="prompt token ids per request")
     run.add_argument("--num-requests", type=int, default=None,
@@ -338,6 +348,19 @@ def detect_main(args: argparse.Namespace) -> int:
                        insecure=args.insecure,
                        timeout=args.timeout)
     rec = None
+    scen = None
+    if getattr(args, "scenario", None):
+        try:
+            scen = scenario_geometry(args.scenario)
+        except ValueError as exc:
+            print("detect: --scenario %s: %s" % (args.scenario, exc),
+                  file=sys.stderr)
+            return 2
+        # the scenario is sugar for the geometry flags: explicit flags win
+        if args.prompt_tokens is None:
+            args.prompt_tokens = scen[1]
+        if args.decode_tokens is None:
+            args.decode_tokens = scen[2]
     if args.prompt_tokens is not None:
         if not args.decode_tokens or args.decode_tokens < 1 \
                 or args.prompt_tokens < 1:
@@ -348,6 +371,13 @@ def detect_main(args: argparse.Namespace) -> int:
                         args.decode_tokens, turns=args.turns,
                         new_prompt=args.new_prompt_tokens,
                         safety=args.safety, cap=args.max_concurrency)
+        if scen:
+            rec["geometry"]["scenario"] = args.scenario + (
+                " (%s)" % scen[0] if scen[0] else "")
+            if args.turns == 1:
+                rec["notes"].append(
+                    "capacity sweeps default to --turns 2; pass it to size "
+                    "the ladder for the recorded-round geometry")
     if args.json:
         doc = detection.to_json()
         if rec:
@@ -425,9 +455,11 @@ def detect_main(args: argparse.Namespace) -> int:
     print("recommended concurrency ladder "
           "(for --concurrency of the capacity sweep):")
     print("  footprint  %s tok/conversation  (M=%d N=%d K=%d L=%d, safety"
-          " %g)" % ("{:,}".format(rec["footprint_tokens"]), g["prompt"],
-                    g["decode"], g["turns"], g["new_prompt_tokens"],
-                    rec["safety"]))
+          " %g%s)" % ("{:,}".format(rec["footprint_tokens"]), g["prompt"],
+                      g["decode"], g["turns"], g["new_prompt_tokens"],
+                      rec["safety"],
+                      "  scenario " + g["scenario"] if g.get("scenario")
+                      else ""))
     print("  saturation %s" % "  ".join(
         "%s K=%s" % (t, rec["saturation"][t] if rec["saturation"][t]
                      is not None else "--")
@@ -494,6 +526,22 @@ def _apply_overrides(experiment: Dict[str, Any],
 def run_main(args: argparse.Namespace) -> int:
     experiment = (load_experiment(args.config) if args.config
                   else empty_experiment())
+    if getattr(args, "scenario", None):
+        try:
+            _label, pr, dec = scenario_geometry(args.scenario)
+        except ValueError as exc:
+            print("run: --scenario %s: %s" % (args.scenario, exc),
+                  file=sys.stderr)
+            return 2
+        # scenario = CLI sugar for the two geometry flags; an explicit flag
+        # still wins, and a TOML value it replaces says so
+        for key, want in (("prompt_tokens", pr), ("decode_tokens", dec)):
+            if getattr(args, key) is None:
+                setattr(args, key, want)
+                got = (experiment.get("run") or {}).get(key)
+                if got not in (None, 0) and int(got) != want:
+                    print("run: --scenario overrides config %s=%s -> %d"
+                          % (key, got, want), file=sys.stderr)
     _apply_overrides(experiment, args)
     validate_experiment(experiment, args.config or "--cli")
     run_experiment(experiment, dry_run=args.dry_run,

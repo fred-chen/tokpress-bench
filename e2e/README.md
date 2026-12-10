@@ -251,11 +251,16 @@ purge、整链重跑（最多 3 次尝试），修不干净就带 ⚠ 标记把�
 `--max-concurrency` 时 note 说明实际放进了几个。`--json` 里整段在
 `recommend` 键下，`concurrency` 列表可直接喂 `--concurrency`。
 
+场景名同样可用：`--scenario coding`（或 agent/chat/math/doc/sci、中文别名、
+自定义 `M+N` 形如 `8193+128`）自动填 M/N——`kvpress detect` 与 `kvpress run`
+都认这个参数，表与 capacity_sweep 同源（cache_benefit 的 SCENARIO_TABLE），
+显式 `--prompt-tokens/--decode-tokens` 优先于场景，run 里场景顶掉 TOML 值会
+在 stderr 说明。
+
 ```
-# 先让 detect 按引擎现状给一条推荐梯子
-./kvpress detect --endpoint http://ai4090:30000 --prompt-tokens 8193 \
-    --decode-tokens 128 --turns 2
-# → points 1,3,4,5,9,10,11,15 …（直接抄进 --concurrency）
+# 先让 detect 按引擎现状给一条推荐梯子（几何用场景名或 M+N 给）
+./kvpress detect --endpoint http://ai4090:30000 --scenario coding --turns 2
+# → points 1,3,4,5,11,12,13,18,30 …（直接抄进 --concurrency）
 
 # 现状引擎跑一条默认梯子（10 档并发 × 场景负载，每场自动起报告服务器）
 ./e2e/capacity_sweep.py --config configs/x.toml --scenario coding --turns 2
