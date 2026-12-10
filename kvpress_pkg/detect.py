@@ -8,6 +8,7 @@ destroy the cold baseline of the next experiment.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import time
@@ -28,6 +29,43 @@ KNOWN_PREFIXES = ("sglang:", "vllm:", "trt_llm:", "tgi_", "llamacpp:")
 
 class DetectionError(SystemExit):
     pass
+
+
+def load_detection(path, endpoint: Optional[str] = None) -> "Detection":
+    """Replay a detection document written by an earlier probe (any analysis
+    JSON with a `detection` block, or the block itself).  No engine traffic:
+    planners that must stay offline -- or must not pay for a second probe --
+    hand this to `detect --from-analysis` and get the same JSON, the same
+    cache tiers and the same recommended ladder as a live detect."""
+    p = Path(path)
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DetectionError("detect --from-analysis: cannot read %s (%s)"
+                             % (p, exc))
+    det = doc.get("detection") or doc
+    if not isinstance(det, dict):
+        raise DetectionError("detect --from-analysis: %s holds no detection "
+                             "document" % p)
+    known = {f.name for f in dataclasses.fields(Detection)}
+    kw = {k: v for k, v in det.items() if k in known}
+    kw.setdefault("endpoint", endpoint or str(det.get("endpoint") or ""))
+    if not kw.get("engine"):
+        kw["engine"] = "unknown"
+    kw.setdefault("confidence", "cached")
+    out = Detection(**kw)
+    if not out.cache and (out.server_info or out.metrics):
+        # detections written before the cache block existed: the adaptor
+        # resolves the tiers from the stored server_info/metrics -- plain
+        # dict reads, still zero network
+        try:
+            out.cache = out.adaptor().cache_tiers(
+                {"server_info": out.server_info, "metrics": out.metrics})
+        except Exception:                        # noqa: BLE001
+            pass
+    out.evidence = list(out.evidence) + [
+        "offline: replayed %s (no engine traffic)" % p.name]
+    return out
 
 
 @dataclass

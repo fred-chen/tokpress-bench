@@ -12,7 +12,7 @@ from . import __version__
 from .adaptors import ADAPTORS
 from .control import ACTION_HELP, SUPPORTED_ACTIONS, run_control
 from .mooncake import BenchError
-from .detect import DetectionError, detect
+from .detect import DetectionError, detect, load_detection
 from .sampling import recommend, review
 from .run import (analyze_result, empty_experiment, load_experiment, run_experiment, validate_experiment)
 
@@ -58,6 +58,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="print the detection document as JSON")
     p.add_argument("--timeout", type=float, default=5.0,
                    help="per-probe timeout in seconds")
+    p.add_argument("--from-analysis", dest="from_analysis", default=None,
+                   metavar="JSON",
+                   help="replay the detection block of an analysis JSON "
+                        "written by an earlier probe instead of contacting "
+                        "the engine (no network at all)")
     p.add_argument("--prompt-tokens", dest="prompt_tokens", type=int,
                    default=None, metavar="M",
                    help="initial prompt length of the workload you plan to "
@@ -339,9 +344,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def detect_main(args: argparse.Namespace) -> int:
-    detection = detect(args.endpoint, api_key=args.api_key,
-                       insecure=args.insecure,
-                       timeout=args.timeout)
+    detection = (load_detection(args.from_analysis, args.endpoint)
+                 if getattr(args, "from_analysis", None)
+                 else detect(args.endpoint, api_key=args.api_key,
+                             insecure=args.insecure, timeout=args.timeout))
     rec = None
     if args.prompt_tokens is not None:
         if not args.decode_tokens or args.decode_tokens < 1 \

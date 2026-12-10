@@ -44,8 +44,10 @@ import importlib.util
 import json
 import math
 import re
+import os
 import subprocess
 import sys
+import tempfile
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -53,14 +55,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-
-if str(ROOT) not in sys.path:
-    # the recommended-sampling-point maths lives in kvpress_pkg.sampling --
-    # the SAME functions `kvpress detect` prints from, so a plan and a
-    # detect can never disagree about where the knees are
-    sys.path.insert(0, str(ROOT))
-from kvpress_pkg.sampling import \
-    recommend as recommend_ladder, review as ladder_review
 
 
 def _load_core():
@@ -90,6 +84,7 @@ vw = importlib.util.module_from_spec(_vw_spec)
 _vw_spec.loader.exec_module(vw)          # sibling: data/presentation split
 RUNS = cb.RUNS
 KVPRESS = cb.KVPRESS
+_DETECT_DOC: Dict[str, Any] = {}
 
 SCHEMA = "kvpress.e2e.capacity-sweep/1"
 
@@ -317,6 +312,8 @@ def probe_capacities(endpoint: str, *, offline: bool = False,
         del started
         source = "live detect"
 
+    global _DETECT_DOC
+    _DETECT_DOC = doc          # the ladder call replays THIS, no second probe
     server_info = doc.get("server_info") or {}
     metrics = doc.get("metrics") or {}
     # kvpress already resolves the tiers (adaptor.cache_tiers): same metric
@@ -3443,12 +3440,37 @@ def plan_cost(args, cells: Sequence[Dict[str, Any]],
     return out
 
 
-def _ladder_issues_zh(user, rec):
-    """The Chinese voice of kvpress_pkg.sampling.review -- the grading
-    itself is that shared function (detect reviews ladders with the very
-    same findings), this only words them for the plan."""
+def _kvpress_recommend(args, wl, replay_path):
+    """The recommended ladder for one workload, asked of `kvpress detect`
+    as a subprocess (the same call boundary every other kvpress feature
+    crosses: argv in, JSON out -- e2e imports nothing from kvpress_pkg).
+    replay_path replays the detection this plan already read, so the ladder
+    and the plan agree without a second probe and without any network."""
+    argv = [str(KVPRESS), "detect", "--endpoint", args.endpoint or "-",
+            "--prompt-tokens", str(wl["prompt"]),
+            "--decode-tokens", str(wl["decode"]),
+            "--turns", str(turns_of(wl)),
+            "--new-prompt-tokens", str(int(wl.get("new_prompt") or 0)),
+            "--safety", "%g" % float(args.safety),
+            "--concurrency", ",".join(str(c) for c in args.concurrency),
+            "--json"]
+    if replay_path:
+        argv += ["--from-analysis", str(replay_path)]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=60)
+        return (json.loads(proc.stdout) or {}).get("recommend") \
+            if proc.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _ladder_issues_zh(findings):
+    """The Chinese voice of kvpress detect's review findings -- the grading
+    itself happens inside kvpress (detect grades with the same function it
+    recommends with); this only words the findings for the plan."""
     issues = []
-    for f in ladder_review(user, rec):
+    for f in findings:
         if f["kind"] == "interval":
             issues.append("%s 收益区间 %d-%d 只有 %d 点（建议 ≥%d）"
                           % (f["tier"], f["lo"], f["hi"], f["have"],
@@ -3461,42 +3483,51 @@ def _ladder_issues_zh(user, rec):
 
 
 def _log_recommended_ladders(args) -> None:
-    """Recommended sampling points per workload, same maths as kvpress
-    detect; also grades the ladder the caller passed against the guarantees
-    the recommendation promises.  Works for --dry-run (caps fresh from the
-    live probe) and --dry-plan (caps from the cached detect)."""
-    if args.caps.get("device_tokens"):
-        cache = {"device_tokens": args.caps.get("device_tokens"),
-                 "host_tokens": args.caps.get("host_tokens"),
-                 "storage_total_tokens": args.caps.get("storage_tokens"),
-                 "storage_attached": "storage" in (
-                     args.caps.get("cache_layers") or [])}
-        log("# 推荐采样点（同 kvpress detect；可直接抄进 --concurrency）")
+    """Recommended sampling points per workload, obtained by INVOKING
+    `kvpress detect --json`.  Works for --dry-run (caps fresh from the live
+    probe) and --dry-plan (caps from the cached detect): both stash the
+    detection document, and the call replays it via --from-analysis --
+    the plan never touches the engine for a ladder it can be handed."""
+    if args.caps.get("device_tokens") is None or not _DETECT_DOC:
+        log("# 推荐采样点：容量未知（没有 detect 文档可回放），跳过；"
+            "--dry-run 现场探测（只读）或跑一场真实扫描后就有")
+        return
+    replay = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".analysis.json", delete=False) as tf:
+            json.dump({"detection": _DETECT_DOC}, tf)
+            replay = tf.name
+    except OSError:
+        replay = None
+    try:
+        log("# 推荐采样点（kvpress detect 现算；可直接抄进 --concurrency）")
         for wl in args.workloads.values():
-            rec = recommend_ladder(cache, wl["prompt"], wl["decode"],
-                                   turns=turns_of(wl),
-                                   new_prompt=int(wl.get("new_prompt") or 0),
-                                   safety=args.safety)
-            if rec["footprint_tokens"] <= 0:
-                continue      # a placeholder workload says nothing about
-                              # geometry; the workloads with one print below
+            rec = _kvpress_recommend(args, wl, replay)
+            if not rec or int(rec.get("footprint_tokens") or 0) <= 0:
+                continue     # a placeholder workload says nothing about
+                             # geometry; the workloads with one print below
             sat = rec["saturation"]
+            bands = rec["benefit_intervals"]
             log("#   %s 足迹 %s tok · K device=%s host=%s storage=%s"
                 " · 推荐 %s"
                 % (wl["id"], _thousands(rec["footprint_tokens"]),
                    sat["device"] if sat["device"] is not None else "--",
                    sat["host"] if sat["host"] is not None else "--",
-                   "∞" if (cache["storage_attached"]
-                           or cache["storage_total_tokens"]) else "未挂载",
+                   "∞" if bands.get("storage") else "未挂载",
                    ",".join(str(p) for p in rec["concurrency"])))
-            issues = _ladder_issues_zh(args.concurrency, rec)
+            issues = _ladder_issues_zh(
+                (rec.get("review") or {}).get("findings") or [])
             log("#     本次 %s：%s"
                 % (",".join(str(c) for c in args.concurrency),
                    "与推荐保证一致 ✓" if not issues
                    else "；".join(issues)))
-    else:
-        log("# 推荐采样点：容量未知（runs/ 下没有匹配的 cached detect），"
-            "跳过；--dry-run 现场探测（只读）或跑一场真实扫描后就有")
+    finally:
+        if replay:
+            try:
+                os.unlink(replay)
+            except OSError:
+                pass
 
 
 def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],

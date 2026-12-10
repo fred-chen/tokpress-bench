@@ -5,6 +5,43 @@ import pytest
 from kvpress_pkg.detect import DetectionError, detect, probe_endpoint
 
 
+def test_load_detection_replays_a_saved_probe(tmp_path):
+    from kvpress_pkg.detect import load_detection
+    f = tmp_path / "x.analysis.json"
+    f.write_text(json.dumps({"detection": {
+        "endpoint": "http://e:1", "engine": "sglang", "confidence": "high",
+        "version": "0.5.22", "cache": {"device_tokens": 1000},
+        "evidence": ["GET /server_info -> 200"]}}), encoding="utf-8")
+    d = load_detection(f, "http://e:1")
+    assert d.engine == "sglang" and d.cache["device_tokens"] == 1000
+    assert d.confidence == "high"      # the saved document keeps its voice
+    assert any("offline" in e for e in d.evidence)
+    with pytest.raises(DetectionError):
+        load_detection(tmp_path / "missing.json")
+
+
+def test_detect_cli_from_analysis_reaches_the_ladder_offline(tmp_path,
+                                                             capsys):
+    """The exact call capacity_sweep makes: argv in, JSON out, zero network
+    -- this is the seam the e2e planner crosses instead of importing."""
+    from kvpress_pkg.cli import build_parser, detect_main
+    f = tmp_path / "cap.analysis.json"
+    f.write_text(json.dumps({"detection": {
+        "endpoint": "http://e:1", "engine": "sglang", "confidence": "high",
+        "cache": {"device_tokens": 262144, "host_tokens": 395392}}}),
+        encoding="utf-8")
+    ns = build_parser().parse_args([
+        "detect", "--endpoint", "http://e:1", "--from-analysis", str(f),
+        "--json", "--prompt-tokens", "8193", "--decode-tokens", "128",
+        "--concurrency", "1,64"])
+    assert detect_main(ns) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["engine"] == "sglang"
+    rec = doc["recommend"]
+    assert rec["saturation"]["device"] == 28
+    assert rec["review"]["findings"]      # 1,64 graded while we were there
+
+
 def test_detect_sglang(sglang_server):
     detection = probe_endpoint(sglang_server.endpoint)
     assert detection.engine == "sglang"

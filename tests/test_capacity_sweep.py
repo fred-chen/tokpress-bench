@@ -1846,8 +1846,14 @@ def test_dry_plan_runs_offline(monkeypatch, capsys, tmp_path):
                       "version": "0.5.20"},
     }), encoding="utf-8")
 
-    def _boom(*a, **k):
-        raise AssertionError("dry-plan must not run kvpress")
+    def _boom(cmd, *a, **k):
+        # dry-plan may still ASK kvpress for a ladder, but only through a
+        # replayed detection (--from-analysis: argv in, JSON out, zero
+        # network).  Anything else -- live detect, control, load -- booms.
+        if "--from-analysis" not in [str(x) for x in cmd]:
+            raise AssertionError("dry-plan must not run kvpress live")
+        return cs.subprocess.CompletedProcess([str(x) for x in cmd], 1,
+                                              "", "")
 
     monkeypatch.setattr(cs.subprocess, "run", _boom)
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan", "--concurrency", "1,8"])
