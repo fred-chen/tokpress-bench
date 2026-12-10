@@ -2560,6 +2560,8 @@ def checkpoint_run(args, stamp: str,
 def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
     payload = build_payload(args, stamp, cells)
     payload.pop("partial", None)
+    if args.json_only:
+        payload["json_only"] = True
     paths = run_files(args, stamp)
     first = None
     for wid, jp in sorted(paths.items()):
@@ -2568,24 +2570,44 @@ def write_bundle(args, stamp: str, cells: List[Dict[str, Any]]) -> Path:
         # per-scenario chart dir: two workloads must not overwrite each
         # other's single-facet panels under one shared filename
         scope = "%s/%s" % (stamp, _wid_slug(wid))
-        charts = write_charts(args_w, scope, cells_w)
+        charts = ({} if args.json_only
+                  else write_charts(args_w, scope, cells_w))
         p = payload_for(payload, wid)
         p["charts"] = list(charts)
         jp.write_text(json.dumps(p, ensure_ascii=False, indent=2)
                       + "\n", encoding="utf-8")
-        md = render_markdown(args_w, scope, cells_w, charts)
-        jp.with_suffix(".md").write_text(md, encoding="utf-8")
-        log("[capacity] 场景数据: %s（+%s）" % (jp.name, jp.stem + ".md"))
+        if args.json_only:
+            stale = jp.with_suffix(".md")
+            if stale.is_file():
+                stale.unlink()
+            log("[capacity] 场景数据: %s（json-only）" % jp.name)
+        else:
+            md = render_markdown(args_w, scope, cells_w, charts)
+            jp.with_suffix(".md").write_text(md, encoding="utf-8")
+            log("[capacity] 场景数据: %s（+%s）" % (jp.name,
+                                                  jp.stem + ".md"))
         first = first or jp
     for old in _legacy_paths(args, stamp):
         if old.is_file():
             old.unlink()
             log("[capacity] 旧合并文件已移除: %s（按场景文件取代）"
                 % old.name)
-    index = write_index(stamp)
-    log("[capacity] centre : %s" % index)
-    log("[capacity] home   : %s  (文件索引：点一行进对应页面)"
-        % (RUNS / rs.HOME_FILE))
+    if args.json_only:
+        # the 8388 server rebuilds the catalogue from the JSON payloads at
+        # request time -- the static catalogue/index are pure leftovers of
+        # the file-browsing era, and a json-only run does not leave them
+        # (not even from earlier runs)
+        for stale in (RUNS / "capacity-index.html", RUNS / rs.HOME_FILE,
+                      RUNS / "report-catalogue.json"):
+            if stale.is_file():
+                stale.unlink()
+        log("[capacity] json-only: 不写静态目录页；8388 服务按请求从 JSON "
+            "现场重建列表")
+    else:
+        index = write_index(stamp)
+        log("[capacity] centre : %s" % index)
+        log("[capacity] home   : %s  (文件索引：点一行进对应页面)"
+            % (RUNS / rs.HOME_FILE))
     return first or run_json_path(args, stamp)
 
 
@@ -3236,16 +3258,23 @@ def render_only(json_path: Path) -> int:
             continue
         args_w = _args_scoped(args, wid)
         scope = "%s/%s" % (stamp, _wid_slug(wid))
-        charts_w = write_charts(args_w, scope, cells_w)
+        jonly = bool(doc.get("json_only"))
+        charts_w = ({} if jonly else write_charts(args_w, scope, cells_w))
         p = payload_for(doc, wid)
         p["charts"] = list(charts_w)
         jp.write_text(json.dumps(p, ensure_ascii=False, indent=2)
                       + "\n", encoding="utf-8")
-        jp.with_suffix(".md").write_text(
-            render_markdown(args_w, scope, cells_w, charts_w))
+        if jonly:
+            stale = jp.with_suffix(".md")
+            if stale.is_file():
+                stale.unlink()
+        else:
+            jp.with_suffix(".md").write_text(
+                render_markdown(args_w, scope, cells_w, charts_w))
         written.append(jp.name)
-        log("[capacity] re-rendered: %s（+%s）"
-            % (jp.name, jp.stem + ".md"))
+        log("[capacity] re-rendered: %s%s"
+            % (jp.name, "（json-only）" if jonly else "（+%s）"
+               % (jp.stem + ".md",)))
     if not written:
         _die("render-only: JSON has no cells")
     if here not in {p.resolve() for p in paths.values()}:
@@ -3751,6 +3780,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "scratch (a cold reset runs before every point, "
                          "since a cold wave may not ride the previous "
                          "point's KV).  Implies --turns 1")
+    ap.add_argument("--json-only", action="store_true",
+                    help="write only the per-scenario JSON payload -- no "
+                         "markdown facet, no chart files; the web viewer "
+                         "renders everything from the JSON, and a later "
+                         "render stays json-only too (the flag is recorded "
+                         "in the payload)")
     ap.add_argument("--new-prompt-tokens", dest="new_prompt_tokens",
                     type=int, default=0, metavar="L",
                     help="new user tokens each round after the first: the "

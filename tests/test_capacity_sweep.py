@@ -1122,6 +1122,29 @@ def test_replay_rounds_chain_answers_and_record_every_round():
         "-r2")
 
 
+def test_json_only_writes_no_markdown_no_charts(tmp_path, monkeypatch):
+    """The runs/ facet rule the user asked for: JSON only -- the viewer
+    renders everything from the payload; even a --render-only refresh must
+    not resurrect the md/chart facets (the payload remembers the promise)."""
+    _fake_main_args(tmp_path, monkeypatch)
+    _fake_engine(monkeypatch)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
+                    "8193+128", "--concurrency", "1", "--json-only",
+                    "--run-label", "json", "--no-serve"]) == 0
+    js = next(x for x in tmp_path.glob("e2e-capacity-*.json")
+              if "-json-" in x.stem)
+    assert not list(tmp_path.glob("e2e-capacity-*.md"))
+    assert not (tmp_path / "charts-capacity").exists()
+    doc = json.loads(js.read_text(encoding="utf-8"))
+    assert doc["json_only"] is True and doc["charts"] == []
+    # a stray md from an older non-json run is removed, and re-rendering
+    # the payload honours json_only instead of rebuilding facets
+    js.with_suffix(".md").write_text("stale", encoding="utf-8")
+    assert cs.render_only(js) == 0
+    assert not js.with_suffix(".md").exists()
+    assert not list(tmp_path.glob("e2e-capacity-*.md"))
+
+
 def test_record_rounds_alternate_entry_direction():
     """Round t must enter in the direction that meets the residency tail
     round t-1 left -- warm asc -> 2 desc -> 3 asc -> 4 desc.  A round that
