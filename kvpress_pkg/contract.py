@@ -82,6 +82,9 @@ def tokspress_argv(run_cfg: Dict[str, Any], target: Dict[str, Any],
     # stage-2 prompt prefixes: one --prefix-ids per ids file (a recorded
     # run's result JSON is the usual source); pure passthrough, the file
     # format is tokpress's business
+    npt = int(run_cfg.get("new_prompt_tokens") or 0)
+    if npt > 0:
+        argv += ["--new-prompt-tokens", str(npt)]
     prefix_ids = run_cfg.get("prefix_ids") or None
     if prefix_ids:
         for path in (prefix_ids if isinstance(prefix_ids, (list, tuple))

@@ -766,6 +766,21 @@ def build_parser(defaults: Dict[str, Any],
                         "request order), or a text file with one id list per "
                         "line (line N = request N).  Omit the flag for a "
                         "single-stage (dataset-only) prompt")
+    p.add_argument("--new-prompt-tokens", dest="new_prompt_tokens",
+                   type=int, default=0, metavar="L",
+                   help="interleave fresh dataset text between the "
+                        "--prefix-ids stages: the prompt becomes slice + "
+                        "ids_1 + row[slice+len(ids_1):+L] + ids_2 + "
+                        "row[...:+L] ... -- the shape of a real turn: the "
+                        "model's own answer followed by new user text.  "
+                        "Fresh L-token segments consume the dataset row "
+                        "CONSECUTIVELY after the slice (engine answers do "
+                        "not occupy dataset positions).  With this flag "
+                        "each --prefix-ids file APPENDS its stage (file "
+                        "order = conversation order), instead of later "
+                        "files overriding earlier ones.  Requires "
+                        "--prefix-ids; 0 (default) keeps the two-stage "
+                        "prompt exactly as before")
     p.add_argument("--record-output-ids", nargs="?", const=True,
                    default=None, metavar="IDSFILE",
                    help="record the ids the engine generated per sample "
@@ -966,6 +981,17 @@ class Dataset:
     def row_prefix(self, index: int) -> List[int]:
         start = (self.dataset_offset + index) * self.row_len
         return self._flat[start:start + self.prompt_tokens].tolist()
+
+    def row_segment(self, index: int, start: int, length: int) -> List[int]:
+        """tokens [start, start+length) of the row, addressed in TOKEN
+        offsets inside the row (0 = row start, not prompt start)."""
+        base = (self.dataset_offset + index) * self.row_len
+        if start < 0 or length <= 0 or start + length > self.row_len:
+            raise SystemExit(
+                "dataset row %d has no tokens at [%d,%d): rows are %d "
+                "tokens long" % (self.dataset_offset + index, start,
+                                 start + length, self.row_len))
+        return self._flat[base + start:base + start + length].tolist()
 
     def row_prefix_sha256(self, index: int) -> str:
         start = (self.dataset_offset + index) * self.row_len * 4
@@ -1239,62 +1265,93 @@ def load_prefix_ids(paths: Sequence[str],
 
     out: Dict[int, List[int]] = {}
     for raw_path in paths:
-        path = Path(raw_path)
-        try:
-            text = path.read_text(encoding="utf-8")
-        except Exception as exc:                       # noqa: BLE001
-            raise SystemExit("--prefix-ids: cannot read %s: %s"
-                             % (raw_path, exc))
-        # shape by CONTENT, not suffix: a --record-output-ids=FILE target may
-        # carry a JSON map under any name (.ids text files stay text)
-        doc: object = None
-        try:
-            doc = json.loads(text)
-        except ValueError:
-            doc = None
-        got: Dict[int, List[int]] = {}
-        if isinstance(doc, dict) and isinstance(doc.get("samples"), list):
-            # a send-result file: replay what the engine answered, per row
-            for i, sample in enumerate(doc["samples"]):
-                oids = sample.get("output_ids")
-                if (not sample.get("ok") or not isinstance(oids, list)
-                        or not oids):
-                    continue
-                got[int(sample["dataset_row"])] = _ids(
-                    oids, "%s samples[%d]" % (raw_path, i))
-        elif isinstance(doc, dict):
-            for key, val in doc.items():
-                try:
-                    row = int(key)
-                except ValueError:
-                    raise SystemExit("--prefix-ids: %s: map keys must be "
-                                     "dataset rows, found %r"
-                                     % (raw_path, key))
-                if val:
-                    got[row] = _ids(val, "%s[%s]" % (raw_path, key))
-        elif isinstance(doc, list):
-            for i, val in enumerate(doc):
-                if val:
-                    got[base_row + i] = _ids(val, "%s[%d]" % (raw_path, i))
-        else:
-            # plain text: one whitespace/comma-separated id list per line;
-            # line N (0-based, blanks included) feeds request N
-            for i, line in enumerate(text.splitlines()):
-                parts = [x for x in line.replace(",", " ").split() if x]
-                if parts:
-                    try:
-                        got[base_row + i] = [int(x) for x in parts]
-                    except ValueError:
-                        raise SystemExit("--prefix-ids: %s line %d: ids must "
-                                         "be integers" % (raw_path, i + 1))
-        if not got:
-            raise SystemExit(
-                "--prefix-ids: %s supplies no ids. A send-result file needs "
-                "ok samples with output_ids -- its generating run should "
-                "have used --record-output-ids (or --api generate, which "
-                "streams ids anyway)" % raw_path)
-        out.update(got)
+        for row, ids in _prefix_file_ids(raw_path, base_row, _ids).items():
+            out[row] = ids          # later files override earlier ones
     return out
+
+
+def load_prefix_chunks(paths: Sequence[str],
+                       base_row: int) -> Dict[int, List[List[int]]]:
+    """dataset_row -> ONE LIST OF STAGES per --prefix-ids file, in file
+    order (the chronological order of a conversation).  load_prefix_ids
+    merges files by override -- right for a single stage, wrong when
+    --new-prompt-tokens interleaves dataset text between the stages, where
+    every file must keep its own place in the prompt."""
+    def _ids(val, where):
+        if not isinstance(val, list):
+            raise SystemExit("--prefix-ids: %s: expected a list of token "
+                             "ids, got %s" % (where, type(val).__name__))
+        try:
+            return [int(x) for x in val]
+        except (TypeError, ValueError):
+            raise SystemExit("--prefix-ids: %s: ids must be integers" % where)
+
+    out: Dict[int, List[List[int]]] = {}
+    for raw_path in paths:
+        for row, ids in _prefix_file_ids(raw_path, base_row, _ids).items():
+            out.setdefault(row, []).append(ids)
+    return out
+
+
+def _prefix_file_ids(raw_path, base_row: int, _ids) -> Dict[int, List[int]]:
+    """ids supplied by ONE --prefix-ids file, keyed by dataset row (all
+    accepted shapes live here; see load_prefix_ids for the formats)."""
+    got: Dict[int, List[int]] = {}
+    path = Path(raw_path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception as exc:                       # noqa: BLE001
+        raise SystemExit("--prefix-ids: cannot read %s: %s"
+                         % (raw_path, exc))
+    # shape by CONTENT, not suffix: a --record-output-ids=FILE target may
+    # carry a JSON map under any name (.ids text files stay text)
+    doc: object = None
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        doc = None
+    got: Dict[int, List[int]] = {}
+    if isinstance(doc, dict) and isinstance(doc.get("samples"), list):
+        # a send-result file: replay what the engine answered, per row
+        for i, sample in enumerate(doc["samples"]):
+            oids = sample.get("output_ids")
+            if (not sample.get("ok") or not isinstance(oids, list)
+                    or not oids):
+                continue
+            got[int(sample["dataset_row"])] = _ids(
+                oids, "%s samples[%d]" % (raw_path, i))
+    elif isinstance(doc, dict):
+        for key, val in doc.items():
+            try:
+                row = int(key)
+            except ValueError:
+                raise SystemExit("--prefix-ids: %s: map keys must be "
+                                 "dataset rows, found %r"
+                                 % (raw_path, key))
+            if val:
+                got[row] = _ids(val, "%s[%s]" % (raw_path, key))
+    elif isinstance(doc, list):
+        for i, val in enumerate(doc):
+            if val:
+                got[base_row + i] = _ids(val, "%s[%d]" % (raw_path, i))
+    else:
+        # plain text: one whitespace/comma-separated id list per line;
+        # line N (0-based, blanks included) feeds request N
+        for i, line in enumerate(text.splitlines()):
+            parts = [x for x in line.replace(",", " ").split() if x]
+            if parts:
+                try:
+                    got[base_row + i] = [int(x) for x in parts]
+                except ValueError:
+                    raise SystemExit("--prefix-ids: %s line %d: ids must "
+                                     "be integers" % (raw_path, i + 1))
+    if not got:
+        raise SystemExit(
+            "--prefix-ids: %s supplies no ids. A send-result file needs "
+            "ok samples with output_ids -- its generating run should "
+            "have used --record-output-ids (or --api generate, which "
+            "streams ids anyway)" % raw_path)
+    return got
 
 
 # Failure texts that prove the request never made it to the engine: the
@@ -1541,8 +1598,12 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
                 # stage 2 of every prompt: ids from the given files (a
                 # previous run's recorded --record-output-ids answers are the
                 # usual source, but any ids file works)
-                prefix2 = load_prefix_ids(args.prefix_ids,
-                                          dataset.dataset_offset)
+                prefix2 = (load_prefix_chunks(args.prefix_ids,
+                                             dataset.dataset_offset)
+                           if int(getattr(args, "new_prompt_tokens", 0) or 0)
+                           > 0 else
+                           load_prefix_ids(args.prefix_ids,
+                                           dataset.dataset_offset))
             sem = asyncio.Semaphore(args.num_requests)
             started = time.perf_counter()
 
@@ -1567,8 +1628,27 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
                                     % (row, dataset.dataset_offset,
                                        dataset.dataset_offset
                                        + args.num_requests - 1))
-                            ids = ids + list(extra)
-                            stage2_len = len(extra)
+                            npt = int(getattr(args, "new_prompt_tokens",
+                                              0) or 0)
+                            if npt > 0:
+                                # extra is the per-file STAGES list
+                                # (load_prefix_chunks): [stage_1, stage_2,
+                                # ...] in conversation order, each stage
+                                # followed by L fresh dataset tokens --
+                                # the new user text of that turn.  Fresh
+                                # segments consume the row CONSECUTIVELY
+                                # after the slice; engine answers do not
+                                # occupy dataset positions.
+                                pos = args.prompt_tokens
+                                for stage in extra:
+                                    ids = ids + list(stage)
+                                    pos += len(stage)
+                                    ids = ids + dataset.row_segment(
+                                        index, pos, npt)
+                                    pos += npt
+                            else:
+                                ids = ids + list(extra)
+                            stage2_len = len(ids) - args.prompt_tokens
                             sent_target = len(ids)
                             ids_sha256 = sha256_bytes(
                                 np.asarray(ids, dtype=np.uint32).tobytes())
@@ -2002,6 +2082,11 @@ def send_main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     setup_logging(bool(args.verbose))
     prepare_args(args, defaults.get("request_extra"))
+    if int(getattr(args, "new_prompt_tokens", 0) or 0) > 0 \
+            and not args.prefix_ids:
+        raise SystemExit("--new-prompt-tokens has no meaning without "
+                         "--prefix-ids: there are no stages to interleave "
+                         "fresh text between")
 
     dataset = Dataset(args.dataset, args.prompt_tokens,
                       args.num_requests, args.dataset_offset,

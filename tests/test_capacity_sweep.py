@@ -93,6 +93,7 @@ def _plan_args(**kw):
     a.continuation = kw.get("continuation")
     a.warm_chunk = kw.get("warm_chunk", 8)
     a.repeats = kw.get("repeats", 1)
+    a.new_prompt_tokens = kw.get("new_prompt_tokens", 0)
     a.settle = kw.get("settle", 5)
     a.grace = kw.get("grace", 15)
     return a
@@ -1087,21 +1088,36 @@ def test_replay_record_wave_dispatches_desc(tmp_path, monkeypatch):
                    ("warm", None), ("measure", "desc")]
 
 
-def test_replay_rounds_slice_the_previous_answer_and_chain_by_offset():
+def test_replay_rounds_chain_answers_and_record_every_round():
+    """Round 1 warms; rounds 2..K are recorded waves that chain ALL prior
+    answers (slice stays M, the runner interleaves answers + fresh L)."""
     ch = _replay_plan(turns=3, concurrency=[10], warm_chunk=8)[0]
     entry = ch["cells_seq"][0]
-    r1, r2 = entry["rounds"]
-    # round 1: pure dataset slice, no continuation
+    (r1,) = entry["rounds"]
+    # round 1: pure dataset slice, no continuation; its answers are the
+    # raw material of every later round
     assert all("continuation" not in st and not st.get("needs_cont")
-               for st in r1)
-    # round 2: slice = round-1 total (56000), sent total = 56700, continues
-    for st in r2:
-        assert st["needs_cont"] and st["gate"] == "none"
+               and st.get("record_output_ids") for st in r1)
+    w2, w3 = entry["waves"]
+    st2, st3 = w2["step"], w3["step"]
+    # every recorded round: dataset stage = the ORIGINAL M, prompt = the
+    # round's own growing length, dispatch desc
+    for st, want in ((st2, 56700), (st3, 57400)):
         assert st["slice_tokens"] == 56000
-        assert st["prompt_tokens"] == 56700
-    # chunked windows pair by offset: the executor feeds round-2 chunk i
-    # the round-1 result covering the SAME rows
-    assert [st["offset"] for st in r1] == [st["offset"] for st in r2]
+        assert st["prompt_tokens"] == want
+        assert st["order"] == "desc"
+        assert st["turn"] in (2, 3)
+    assert w2["needs_cont"] and w3["needs_cont"]
+    # only the middle round records forward; the last round is the end
+    assert st2.get("record_output_ids")
+    assert not st3.get("record_output_ids")
+    # K > 2 stamps the round into the label (files would overwrite)
+    assert st2["label"] != st3["label"]
+    assert st2["label"].endswith("-r2") and st3["label"].endswith("-r3")
+    # K == 2 keeps the legacy bare label byte-identical
+    ch2 = _replay_plan(turns=2, concurrency=[10])[0]
+    assert not ch2["cells_seq"][0]["waves"][0]["step"]["label"].endswith(
+        "-r2")
 
 
 def test_replay_chain_prices_only_the_frontier_growth():
@@ -2832,6 +2848,83 @@ def test_run_too_many_rounds_for_the_dataset_rows_is_refused_up_front(
                     "--turns", "7"]) == 0
 
 
+def test_new_prompt_tokens_shape_the_three_segment_chain():
+    """--new-prompt-tokens L: every recorded round keeps the dataset slice
+    at M, its prompt grows M+(t-1)*(N+L), and the runner is told to
+    interleave L fresh tokens between the replayed answers."""
+    args = _plan_args(flat=True, turns=3, continuation="replay",
+                      profiles=["live"], concurrency=[4],
+                      new_prompt_tokens=256)
+    for wl in args.workloads.values():
+        wl["turns"] = 3
+        wl["new_prompt"] = 256
+    ch = cs.plan_chains(args, "s")[0]
+    entry = ch["cells_seq"][0]
+    st2, st3 = (w["step"] for w in entry["waves"])
+    assert st2["slice_tokens"] == 56000 == st3["slice_tokens"]
+    assert st2["prompt_tokens"] == 56000 + 700 + 256
+    assert st3["prompt_tokens"] == 56000 + 2 * (700 + 256)
+    assert st2["new_prompt_tokens"] == 256 == st3["new_prompt_tokens"]
+    # the round count + L live in the workload IDENTITY
+    wid = next(iter(args.workloads))
+    assert "+n256" in cs.workload_id(None, 56000, 700, 3, 256)
+    assert "+n256" in cs.workload_id("coding", 0, 0, 3, 256)
+
+
+def test_three_segment_run_records_the_mean_of_rounds(tmp_path, monkeypatch):
+    """End to end (fake engine): two recorded rounds, report = their mean;
+    every recorded step carries the interleave flag; the payload and the
+    file NAME say so too."""
+    _fake_main_args(tmp_path, monkeypatch)
+    steps = []
+
+    def fake(args, step):
+        if step["kind"] == "control":
+            return {"cleared": True}
+        steps.append(step)
+        m = _mk_replay_meas(step)
+        if step["kind"] == "measure":
+            m["ttft_mean_ms"] = 100.0 * int(step.get("turn") or 0)
+        if step.get("record_output_ids"):
+            m["result_path"] = _replay_result(step)
+        return m
+
+    monkeypatch.setattr(cs, "run_step", fake)
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
+                    "8193+128", "--turns", "3", "--new-prompt-tokens", "64",
+                    "--concurrency", "1", "--no-serve"]) == 0
+    jp = next(tmp_path.glob("e2e-capacity-*.json"))
+    assert "+n64" in jp.stem
+    doc = json.loads(jp.read_text(encoding="utf-8"))
+    assert doc["new_prompt_tokens"] == 64
+    cell = next(iter(doc["cells"].values()))
+    # rounds 2 and 3 recorded (ttft 200 / 300) -> the cell is their mean
+    assert cell["measure"]["ttft_mean_ms"] == 250.0
+    assert [d["turn"] for d in cell["measure"]["rounds_detail"]] == [2, 3]
+    assert [d["ttft_mean_ms"] for d in cell["measure"]["rounds_detail"]] \
+        == [200.0, 300.0]
+    # every recorded round told the runner to interleave fresh tokens
+    rec = [st for st in steps if st["kind"] == "measure"]
+    assert len(rec) == 2
+    assert all(st.get("new_prompt_tokens") == 64 for st in rec)
+    md = jp.with_suffix(".md").read_text(encoding="utf-8")
+    assert "逐轮明细" in md and "每轮新增提示 64" in md
+
+
+def test_resume_refuses_a_different_new_prompt_length(tmp_path, monkeypatch,
+                                                      capsys):
+    """L changes the prefix geometry -- the two ladders are different
+    experiments and may never merge."""
+    _resume_args(monkeypatch, tmp_path)
+    run = _write_run(tmp_path, "NPX", [1, 2], 16385, 100.0, flat=True)
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(run),
+                 "--prompt-tokens", "16385", "--decode-tokens", "1",
+                 "--concurrency", "1,2", "--new-prompt-tokens", "5"])
+    assert "新增提示词" in capsys.readouterr().err
+
+
 def test_dry_plan_shows_the_rounds_it_will_send(tmp_path, monkeypatch,
                                                 capsys):
     monkeypatch.setattr(cs, "RUNS", tmp_path)
@@ -2842,8 +2935,8 @@ def test_dry_plan_shows_the_rounds_it_will_send(tmp_path, monkeypatch,
     assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--scenario", "8193+128",
                     "--concurrency", "4", "--turns", "3"]) == 0
     out = capsys.readouterr().out
-    assert "×3 轮（记录第 3 轮，前缀 8449）" in out
-    assert "预热 4 行×2 轮" in out
+    assert "×3 轮（记录第 2..3 轮均值，末轮前缀 8449）" in out
+    assert "预热 4 行×1 轮 + 记录波×2（报告取均值）" in out
 
 
 def test_section5_explains_the_conversation_and_its_bias(tmp_path, monkeypatch):

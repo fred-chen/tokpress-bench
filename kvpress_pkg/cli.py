@@ -103,6 +103,11 @@ def build_parser() -> argparse.ArgumentParser:
                           "material --prefix-ids later replays; needs the "
                           "sglang dialect).  With =IDSFILE also write the "
                           "{row: ids} map to that exact path")
+    run.add_argument("--new-prompt-tokens", dest="new_prompt_tokens",
+                     type=int, default=0, metavar="L",
+                     help="forward tokpress --new-prompt-tokens: L fresh "
+                          "dataset tokens interleaved between the prefix "
+                          "stages (0 = two-stage prompt, unchanged)")
     run.add_argument("--prefix-ids", dest="prefix_ids",
                      action="append", default=None, metavar="IDSFILE",
                      help="forward tokpress --prefix-ids: a file of token ids "
@@ -385,6 +390,7 @@ _RUN_OVERRIDES = {
     "decode_tokens": "decode_tokens",
     "label": "label",
     "capture_raw": "capture_raw",
+    "new_prompt_tokens": "new_prompt_tokens",
     "prefix_ids": "prefix_ids",
     "record_output_ids": "record_output_ids",
     "order": "order",

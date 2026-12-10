@@ -450,16 +450,18 @@ def turns_of(wl: Dict[str, Any]) -> int:
 
 
 def turn_prompt(wl: Dict[str, Any], turn: int) -> int:
-    """Prompt length of `turn` (1-based): M + (turn-1)*N.
+    """Prompt length of `turn` (1-based): M + (turn-1)*(N+L).
 
-    The N tokens a turn adds come from the SAME dataset row, continuing right
-    after the previous turn's prompt (2026-12-09 decision: no engine change).
-    A real conversation would add its own decoded tokens instead, whose KV is
-    already in the tree -- so this model hits one N shorter than a real
-    conversation and re-prefills that N.  It is reported as the conservative
-    bias it is, never as an engine result.
+    Each round after the first grows by the engine's OWN answer (N replayed
+    ids, the KV the previous round just wrote) plus L fresh dataset tokens
+    (the new user message -- zero for the pure answer-chaining shape).  The
+    runner interleaves them in true conversation order: slice(M) + answer +
+    new-L + answer + new-L ..., so the recorded request arrives with exactly
+    the prefix its earlier rounds built -- the real multi-turn / agent /
+    coding shape, no longer an approximation of it.
     """
-    return int(wl["prompt"]) + (int(turn) - 1) * int(wl["decode"])
+    n = int(wl["decode"]) + int(wl.get("new_prompt") or 0)
+    return int(wl["prompt"]) + (int(turn) - 1) * n
 
 
 def measured_prompt(wl: Dict[str, Any]) -> int:
@@ -632,6 +634,47 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                      "warm": 0 if t == 1 else int(k)}
                     for t in range(1, turns_n)]
 
+        def _conv_round_wave(cid: str, conc: int, names: List[str],
+                             wl: Dict[str, Any], t: int, turns_n: int,
+                             npl: int, inherited: bool) -> Dict[str, Any]:
+            """One RECORDED round (2..K): the same C rows, the prefix grown
+            by round t-1's answer (+ L fresh tokens); every round but the
+            last records its own answer as the next round's material."""
+            w = {"step": _wave(cid, conc, conc, names),
+                 "k": conc, "c": conc, "cells": list(names),
+                 "in_place": True, "redos": [],
+                 "inherited": inherited, "needs_cont": True, "turn": t}
+            st = w["step"]
+            st["turn"] = t
+            # _wave built this step for the FINAL round; a middle round
+            # states its own (shorter) prompt -- the echo guard validates
+            # every wave against exactly what THIS round sends
+            st["prompt_tokens"] = turn_prompt(wl, t)
+            # the dataset stage stays the ORIGINAL slice M: everything past
+            # it is replayed answer + fresh interleaved tokens, supplied by
+            # the runner from the chained ids files (+ --new-prompt-tokens).
+            # Without the explicit slice the dataset stage would run the
+            # round's FULL prompt length and the tail would push one decode
+            # beyond it (20261210: 56700+700=57400, caught by the engine-echo
+            # guard before any cell was written)
+            st["slice_tokens"] = turn_prompt(wl, 1)
+            if turns_n > 2:
+                # every recorded round writes analysis/result files; without
+                # the round stamp in the label they would overwrite each
+                # other (K == 2 keeps the legacy bare label intact)
+                st["label"] += "-r%d" % t
+            if npl > 0:
+                st["new_prompt_tokens"] = npl
+            if t < turns_n:
+                st["record_output_ids"] = True
+            # dispatch from the HIGHEST row down: the previous round left its
+            # LAST-touched rows resident (LRU), and an ascending wave spends
+            # its front recomputes evicting that tail before those rows are
+            # themselves admitted (20261210 g1 c30: 0/30 hits although ~4.6
+            # rows were resident at wave start; desc banks them first)
+            st["order"] = "desc"
+            return w
+
         def _wave(cid: str, k: int, conc: int, cells: List[str],
                   suffix: str = "") -> Dict[str, Any]:
             # A wave is shared by the cells that coincide on (K, C), so L3 may
@@ -697,45 +740,31 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                 if not names:
                     continue
                 sfx = "-c%d" % conc
-                rounds: List[List[Dict[str, Any]]] = []
-                for t in range(1, turns_n):
-                    rsteps: List[Dict[str, Any]] = []
-                    for off, n in _chunks(0, conc, chunk):
-                        st = _warm(cid, off, n, conc, sfx)[t - 1]
-                        # every warm round's answer feeds the next one
-                        st["record_output_ids"] = True
-                        if t >= 2:
-                            st["slice_tokens"] = turn_prompt(wl, t - 1)
-                            st["needs_cont"] = True
-                        if conc != first_conc or t >= 2:
-                            # only the chain's very first warm round may
-                            # claim "nothing here may hit"
-                            st["gate"] = "none"
-                        rsteps.append(st)
-                    rounds.append(rsteps)
-                    warms_all.extend(rsteps)
-                wave = {"step": _wave(cid, conc, conc, names),
-                        "k": conc, "c": conc, "cells": list(names),
-                        "in_place": True, "redos": [],
-                        "inherited": bool(waves_all),
-                        "needs_cont": True}
-                # the recorded round sends slice(turns-1) + the warm rounds'
-                # answers; without the explicit slice the dataset stage would
-                # run the FULL measured length and the tail would push one
-                # decode beyond it (20261210: 56700+700=57400, caught by the
-                # engine-echo guard before any cell was written)
-                wave["step"]["slice_tokens"] = turn_prompt(wl, turns_n - 1)
-                # dispatch the recorded wave from the HIGHEST row down: the
-                # warm wave leaves its LAST-touched rows resident (LRU), and
-                # an ascending replay spends its front recomputes evicting
-                # that tail before those rows are themselves admitted
-                # (20261210 g1 c30: 0/30 hits although ~4.6 rows were
-                # resident at wave start; desc banks them first)
-                wave["step"]["order"] = "desc"
-                waves_all.append(wave)
+                npl = int(getattr(args, "new_prompt_tokens", 0) or 0)
+                # round 1 is the ONLY warm round: every later round is a
+                # recorded one (the run reports the mean over rounds 2..K),
+                # and its chunked answers are the raw material they replay.
+                r1: List[Dict[str, Any]] = []
+                for off, n in _chunks(0, conc, chunk):
+                    st = _warm(cid, off, n, conc, sfx)[0]
+                    st["record_output_ids"] = True
+                    if conc != first_conc:
+                        # only the chain's very first warm round may claim
+                        # "nothing here may hit"
+                        st["gate"] = "none"
+                    r1.append(st)
+                rounds: List[List[Dict[str, Any]]] = [r1]
+                warms_all.extend(r1)
+                conv_waves: List[Dict[str, Any]] = []
+                for t in range(2, turns_n + 1):
+                    conv_waves.append(
+                        _conv_round_wave(cid, conc, names, wl, t, turns_n,
+                                         npl, bool(waves_all)))
+                waves_all.extend(conv_waves)
                 warm_rows_total += conc
                 cells_seq.append({"conc": conc, "k": conc, "cells": names,
-                                  "rounds": rounds, "wave": wave})
+                                  "rounds": rounds, "wave": conv_waves[0],
+                                  "waves": conv_waves})
             chains.append({"id": cid, "workload": wid,
                            "purge": _purge(cid), "warms": warms_all,
                            "waves": waves_all, "warm_rows": warm_rows_total,
@@ -909,6 +938,8 @@ def run_step(args, step: Dict[str, Any]) -> Dict[str, Any]:
              "--decode-tokens", str(dec)]
     for cf in step.get("prefix_ids") or []:
         extra += ["--prefix-ids", str(cf)]
+    if int(step.get("new_prompt_tokens") or 0) > 0:
+        extra += ["--new-prompt-tokens", str(int(step["new_prompt_tokens"]))]
     if step.get("record_output_ids"):
         extra += ["--record-output-ids"]
     if step.get("order"):
@@ -966,7 +997,7 @@ def parse_cell(cell: str) -> Tuple[Optional[str], str, int, int, int]:
 
 
 def workload_id(scenario: Optional[str], prompt: int, decode: int,
-                turns: int = 1) -> str:
+                turns: int = 1, new_prompt: int = 0) -> str:
     """Stable key for one workload: a scenario name, or a manual length.
 
     The round count belongs in the IDENTITY: 2 rounds of M/N measures a
@@ -974,21 +1005,34 @@ def workload_id(scenario: Optional[str], prompt: int, decode: int,
     fold the two into one facet (nor may a --resume treat one as the other).
     """
     base = scenario or ("len%dxd%d" % (prompt, decode))
+    if int(new_prompt or 0) > 0:
+        base += "+n%d" % int(new_prompt)
     return base if turns <= 1 else "%s-t%d" % (base, turns)
 
 
 def workload_label(scenario: Optional[str], prompt: int, decode: int,
-                   turns: int = 1) -> str:
+                   turns: int = 1, new_prompt: int = 0) -> str:
     """Display name.  Rounds are part of what the reader is looking at: the
-    recorded request is the LAST round's, on a prefix the earlier rounds grew
-    (M + (K-1)*N), not the M written after the ×."""
+    recorded data is the MEAN over rounds 2..K, on prefixes each round grew
+    by the engine's answer plus L fresh tokens (last round's prompt =
+    M + (K-1)*(N+L)), not the M written after the ×."""
     base = (cb.SCENARIO_TABLE[scenario][0]
             if scenario and scenario in cb.SCENARIO_TABLE
             else "自定义 %d×%d tok" % (prompt, decode))
     if turns <= 1:
         return base
-    return "%s ×%d 轮（记录第 %d 轮，前缀 %d）" % (
-        base, turns, turns, prompt + (turns - 1) * decode)
+    grow = decode + int(new_prompt or 0)
+    tail = ("，每轮新增提示 %d" % int(new_prompt)) if int(new_prompt or 0) \
+        else ""
+    last = prompt + (turns - 1) * grow
+    if turns == 2 and not int(new_prompt or 0):
+        # the classic single-record shape: byte-identical to every payload
+        # and report written before the round-mean model
+        return "%s ×2 轮（记录第 2 轮，前缀 %d）" % (base, last)
+    if turns == 2:
+        return "%s ×2 轮（记录第 2 轮，前缀 %d%s）" % (base, last, tail)
+    return "%s ×%d 轮（记录第 2..%d 轮均值，末轮前缀 %d%s）" % (
+        base, turns, turns, last, tail)
 
 
 def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
@@ -1194,8 +1238,11 @@ def summarise_cell(cell: str, profile: str, scenario: Optional[str],
                    workload: Optional[str] = None,
                    chain: Optional[str] = None, shared_by: int = 1,
                    inherited: bool = False) -> Dict[str, Any]:
-    hits = _hits(measure, profile)
-    beyond = _beyond(measure, profile)
+    # multi-round cells carry AVERAGED tier evidence: the count is a mean,
+    # kept integral for the tables (per-round exact numbers live in
+    # measure["rounds_detail"])
+    hits = int(round(_hits(measure, profile)))
+    beyond = int(round(_beyond(measure, profile)))
     contam = sum(1 for m in runs if m.get("false_hits")) \
         + (1 if measure.get("false_hits") else 0)
     unproven = int(measure.get("unproven") or 0) \
@@ -1622,10 +1669,13 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "请求的前缀由**本格的预热轮刚刚写成**，早先格子留下的是同一批会话"
               "的等深/更深副本——命中深度由请求自身封顶，多出来的树内容既进不了"
               "这次命中、也只是同一会话的旁支；旧行的预热因此变成便宜的恢复，省"
-              "下的正是这些重复 prefill。tier 归属照实记录（那是**真命中**：上一"
-              "轮回吐的 KV 被这一轮读到），但直跑没有「部署」概念，不作层级结论；"
-              "跨配置比较在浏览器页多选曲线；dataset 口径是分层模式的口径，"
-              "`--resume` 按各运行自己的记录沿用其口径。"
+              "下的正是这些重复 prefill。第 2..K 轮都是记录轮，报告数字取它们的"
+              "**均值**（逐轮原值在 rounds_detail）；每轮的前缀在上一轮回答之后"
+              "拼接 L 个新增提示词 token（`--new-prompt-tokens`，默认 0 = 纯回"
+              "答续写）。tier 归属照实记录（那是**真命中**：上一轮回吐的 KV 被这"
+              "一轮读到），但直跑没有「部署」概念，不作层级结论；跨配置比较在浏"
+              "览器页多选曲线；dataset 口径是分层模式的口径，`--resume` 按各运行"
+              "自己的记录沿用其口径。"
               if conv else
               "- **直跑模式（默认）**：不折算 K、**格间不复"
               "用**——每格自己 `drop_cache --include-storage` → grace →（多轮"
@@ -1804,7 +1854,31 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                 _f1(cell["measure"].get("wall_mean_ms")),
                 tiers,
                 "`%s`" % Path(cell["measure"]["analysis_path"]).name]
+        rd = cell["measure"].get("rounds_detail") or []
+        if len(rd) > 1:
+            row[-1] = "共 %d 轮，逐轮见下表" % len(rd)
         A(lines, "| %s |" % " | ".join(row))
+    detail = [(c, c["measure"].get("rounds_detail") or [])
+              for c in cells
+              if len(c["measure"].get("rounds_detail") or []) > 1]
+    if detail:
+        A(lines, "")
+        A(lines, "**逐轮明细** —— 上表数字 = 各记录轮的均值；第 1 轮只预热，"
+                 "不计入。")
+        A(lines, "")
+        A(lines, "| 格 | 轮 | 前缀 tok | 命中/请求 | TTFT ms | 端到端 ms | "
+                 "证据 |")
+        A(lines, "|---|---|---|---|---|---|---|")
+        for c, rd in detail:
+            for d in rd:
+                A(lines, "| %s | 第 %s 轮 | %s | %s | %s | %s | `%s` |"
+                  % (c["cell"], d.get("turn"),
+                     d.get("prompt_tokens") if d.get("prompt_tokens")
+                     else "—",
+                     "%d/%s" % (int(round(_hits(d, c["profile"]))),
+                                d.get("requests") or 0),
+                     _f1(d.get("ttft_mean_ms")), _f1(d.get("wall_mean_ms")),
+                     Path(d.get("analysis_path") or "?").name))
     A(lines, "")
     unknown = [c for c in cells if c.get("unproven")]
     if unknown:
@@ -2350,6 +2424,8 @@ def build_payload(args, stamp: str, cells: List[Dict[str, Any]],
         "warm_cap": args.warm_cap,
         "capacity_override": args.capacity,
         "warmup": not bool(getattr(args, "no_warmup", False)),
+        "new_prompt_tokens": int(getattr(args, "new_prompt_tokens", 0)
+                                 or 0),
         "cost": dict(getattr(args, "cost", None) or {}),
         "flat": bool(getattr(args, "flat", False)),
         # the run's own per-request timeout (kvpress's --timeout).  None means
@@ -2554,6 +2630,7 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     a.capacity = doc.get("capacity_override")
     a.allow_unproven = False
     a.no_warmup = not bool(doc.get("warmup", True))
+    a.new_prompt_tokens = int(doc.get("new_prompt_tokens") or 0)
     # a run recorded before the conversation model exists (or with
     # --turns 1) is that shape; --resume must continue the SAME experiment, so
     # the turn count comes from the payload unless --turns is passed explicitly
@@ -2900,6 +2977,12 @@ def load_resume(args) -> None:
     if (doc.get("capacity_override") or None) != (args.capacity or None):
         bad.append("容量覆盖 %s → %s"
                    % (doc.get("capacity_override"), args.capacity))
+    old_npl = int(doc.get("new_prompt_tokens") or 0)
+    if old_npl != int(getattr(args, "new_prompt_tokens", 0) or 0):
+        bad.append("每轮新增提示词 %d → %d（前缀形状不同，两套格子不在同一条"
+                   "曲线上）" % (old_npl,
+                                int(getattr(args, "new_prompt_tokens", 0)
+                                    or 0)))
     old_warm = bool(doc.get("warmup", True))
     if old_warm == bool(getattr(args, "no_warmup", False)):
         bad.append("预热口径 %s → %s（不预热的全量重算与预热阶梯不在同一条"
@@ -3238,10 +3321,13 @@ def resolve_coverage(args) -> None:
     workloads: Dict[str, Dict[str, Any]] = {}
     for scen, pr, dec in specs:
         rounds = int(getattr(args, "turns", None) or DEFAULT_TURNS)
-        wid = workload_id(scen, pr, dec, rounds)
+        wid = workload_id(scen, pr, dec, rounds,
+                          int(getattr(args, "new_prompt_tokens", 0) or 0))
+        npl = int(getattr(args, "new_prompt_tokens", 0) or 0)
         workloads[wid] = {"id": wid, "scenario": scen, "label":
-                          workload_label(scen, pr, dec, rounds),
-                          "prompt": pr, "decode": dec, "turns": rounds}
+                          workload_label(scen, pr, dec, rounds, npl),
+                          "prompt": pr, "decode": dec, "turns": rounds,
+                          "new_prompt": npl}
     args.workloads = workloads
     # the longest workload drives the dry-plan cost and the default K line
     args.per_request_tokens = max(row_footprint(w)
@@ -3303,10 +3389,11 @@ def plan_cost(args, cells: Sequence[Dict[str, Any]],
                 out["hit_rows"] += min(prev_c, c)
                 out["hit_tokens"] += min(prev_c, c) * walk
                 prev_c = max(prev_c, c)
-                out["waves"] += 1 + (reps - 1 if entry["wave"]["in_place"]
-                                     else 0)
-                out["hit_rows"] += c * reps
-                out["hit_tokens"] += c * reps * foot
+                nrec = len(entry.get("waves") or [entry["wave"]])
+                out["waves"] += nrec + (reps - 1 if entry["wave"]["in_place"]
+                                        else 0)
+                out["hit_rows"] += c * nrec * reps
+                out["hit_tokens"] += c * nrec * reps * foot
             continue
         for st in ch["warms"]:
             # every warm row is a first touch: full prefill, no restore
@@ -3401,8 +3488,10 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
     single_shot = max((turns_of(wl) for wl in args.workloads.values()),
                       default=1) <= 1
     log("# 形态：%s" % (
-        ("直跑（默认）：replay 续写——命中轮的前缀 = 数据集段 + 本格预热轮"
-         "引擎实际回吐的 token；一条实测曲线" if conv else
+        ("直跑（默认）：replay 续写——第 t 轮前缀 = 上一轮前缀 ⊕ 引擎回吐"
+         " N ⊕ 新增提示词 L（数据集连续段，本次 L=%d）；记录第 2..K 轮取"
+         "均值；一条实测曲线"
+         % int(getattr(args, "new_prompt_tokens", 0) or 0) if conv else
          "直跑（dataset 续写）：不折算 K、格间不复用，一条实测曲线"
          if not single_shot else
          "直跑（默认）：不折算 K、不预热，一条实测曲线")
@@ -3426,7 +3515,8 @@ def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
         rounds = max(turns_of(wl) for wl in args.workloads.values()) \
             if args.workloads else 1
         warm_note = ("增量预热 %d 行" % ch["warm_rows"] if rounds == 1 else
-                     "预热 %d 行×%d 轮" % (ch["warm_rows"], rounds - 1))
+                     "预热 %d 行×1 轮 + 记录波×%d（报告取均值）"
+                     % (ch["warm_rows"], rounds - 1))
         log("#   %s [%s] 冷重置1 · %s · 波 %d"
             % (ch["id"], wl["label"], warm_note, len(ch["waves"])))
         for w in ch["waves"]:
@@ -3556,6 +3646,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "scratch (a cold reset runs before every point, "
                          "since a cold wave may not ride the previous "
                          "point's KV).  Implies --turns 1")
+    ap.add_argument("--new-prompt-tokens", dest="new_prompt_tokens",
+                    type=int, default=0, metavar="L",
+                    help="new user tokens each round after the first: the "
+                         "prompt of round t is [round t-1's prompt] + [the "
+                         "engine's own answer of round t-1 (replayed ids)] "
+                         "+ [L fresh dataset tokens].  0 (default) is the "
+                         "pure answer-chaining shape.  Recorded metrics are "
+                         "the MEAN over rounds 2..K (--turns 2: one warm, "
+                         "one recorded -- exactly one round recorded)")
     ap.add_argument("--turns", type=int, default=None, metavar="K",
                     help="conversation rounds per cell (default 2): rounds "
                          "1..K-1 only warm the cache, round K is the recorded "
@@ -3762,13 +3861,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     reps = max(1, int(args.repeats))
     # one probe cell per (workload, profile, concurrency); a shared wave
     # contributes every sibling it measured
-    cells = [{"cell": cell, "workload": w["step"]["workload"],
-              "scenario": parse_cell(cell)[0], "profile": parse_cell(cell)[1],
-              "conc": parse_cell(cell)[3],
-              "per_request": _wl_pr(args, w["step"]["workload"]),
-              "warm_target": w["k"], "chain": ch["id"],
-              "shared_by": len(w["cells"])}
-             for ch in chains for w in ch["waves"] for cell in w["cells"]]
+    _seen: Dict[str, Dict[str, Any]] = {}
+    for ch in chains:
+        for w in ch["waves"]:
+            for cell in w["cells"]:
+                _seen.setdefault(cell, {
+                    "cell": cell, "workload": w["step"]["workload"],
+                    "scenario": parse_cell(cell)[0],
+                    "profile": parse_cell(cell)[1],
+                    "conc": parse_cell(cell)[3],
+                    "per_request": _wl_pr(args, w["step"]["workload"]),
+                    "warm_target": w["k"], "chain": ch["id"],
+                    "shared_by": len(w["cells"])})
+    cells = list(_seen.values())
 
     if args.dry_plan:
         if args.caps.get("device_tokens") is None and args.capacity is None:
@@ -3891,6 +3996,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 state["l3_clear_failures"] = int(
                     state.get("l3_clear_failures", 0)) + 1
         meas = run_step(args, step)
+        if step.get("turn"):
+            meas["turn"] = int(step["turn"])
+            meas["wave_label"] = step["label"]
         prog.done(True)
         state["waves"] += 1
         log(_pline())
@@ -4021,13 +4129,33 @@ def main(argv: Optional[List[str]] = None) -> int:
                     prev = cur
                     if dirty:
                         break
-                w = entry["wave"]
-                w["step"]["prefix_ids"] = list(prev.values())
-                for cell in w["cells"]:
+                # every prior round's answer feeds every later round: the
+                # cumulative ids files, in conversation order -- the runner
+                # replays them as one growing prefix (+ the fresh L-token
+                # segments it reads from the dataset row itself)
+                stages = list(prev.values())
+                for cell in entry["waves"][0]["cells"]:
                     _bucket(cell)["warm_runs"] = list(sink)
                 if dirty:
                     break
-                _run_wave(w, kind="planned")
+                for w in entry["waves"]:
+                    st = w["step"]
+                    st["prefix_ids"] = list(stages)
+                    meas = _run_wave(w, kind="planned")
+                    if meas.get("false_hits"):
+                        log("  第 %d 轮记录波在冷行报 %d 个命中（rows %s）"
+                            "—— 重置不彻底，整链重做"
+                            % (int(st.get("turn") or 0),
+                               len(meas["false_hits"]),
+                               meas["false_hits"][:8]))
+                        dirty = True
+                        break
+                    if st.get("record_output_ids"):
+                        rp = _conv_result_path(meas, st["label"])
+                        _conv_check_replies(rp, st, n_dec)
+                        stages.append(rp)
+                if dirty:
+                    break
             if not dirty:
                 break
 
@@ -4165,7 +4293,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 def _merge_repeats(measurements: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Median across repeats for the scalar metrics; last tier evidence."""
+    """Combine the waves that measure ONE cell -- today that means the
+    recorded conversation rounds 2..K -- into the reported numbers.
+
+    The MEAN is the contract (每一轮的平均值): round means averaged across
+    rounds, tier evidence averaged too (a round that hit deeper than another
+    shows as a fractional average -- the honest reading of "usually served"),
+    false_hits union.  Per-round exact values stay in rounds_detail; nothing
+    is thrown away."""
     if len(measurements) == 1:
         return measurements[0]
     keys = ("ttft_mean_ms", "ttft_p50_ms", "ttft_p95_ms", "wall_mean_ms",
@@ -4176,7 +4311,29 @@ def _merge_repeats(measurements: List[Dict[str, Any]]) -> Dict[str, Any]:
         vals = [m.get(key) for m in measurements
                 if isinstance(m.get(key), (int, float))]
         if vals:
-            out[key] = _median(vals)
+            out[key] = _mean(vals)
+    tcs = [m.get("tier_counts") or {} for m in measurements]
+    if any(tcs):
+        out["tier_counts"] = {
+            t: round(sum(float(tc.get(t) or 0) for tc in tcs) / len(tcs), 2)
+            for t in sorted({t for tc in tcs for t in tc})}
+    fh: List[Any] = []
+    for m in measurements:
+        fh.extend(m.get("false_hits") or [])
+    out["false_hits"] = fh
+    out["unproven"] = int(round(sum(float(m.get("unproven") or 0)
+                                    for m in measurements)
+                                / len(measurements)))
+    out["rounds_detail"] = [
+        {"turn": m.get("turn"), "label": m.get("wave_label"),
+         "prompt_tokens": m.get("prompt_tokens"),
+         "requests": m.get("requests"), "ttft_mean_ms": m.get("ttft_mean_ms"),
+         "wall_mean_ms": m.get("wall_mean_ms"),
+         "tpot_mean_ms": m.get("tpot_mean_ms"),
+         "tier_counts": m.get("tier_counts"),
+         "false_hits": list(m.get("false_hits") or []),
+         "analysis_path": m.get("analysis_path")}
+        for m in measurements]
     out["repeats"] = len(measurements)
     return out
 
