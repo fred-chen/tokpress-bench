@@ -259,6 +259,40 @@ button.sbtn.on, button.fbtn.on { background: #2f6feb; border-color: #2f6feb;
 #picker tr.frow { cursor: pointer; }
 #picker tr.frow:hover td { background: #f2f6ff; }
 #picker tr.frow:focus-within td { background: #f2f6ff; }
+.plot svg text { fill: #57606a; }
+/* the viewer shell owns its components: the base CSS dark block covers the
+   report pages, but .pick/.plot/buttons/tags are defined HERE, in light
+   only -- under prefers-color-scheme dark they stayed white panels carrying
+   the page's LIGHT-INHERITED text (white on white).  Full dark counterpart:
+   every surface, border and grey here has a dark twin. */
+@media (prefers-color-scheme: dark) {
+  .pick { background: #0d1117; border-color: #30363d; }
+  .plot { background: #0d1117; border-color: #30363d; }
+  .plot svg text { fill: #9aa4b2; }
+  .plot svg line[stroke="#e8edf3"] { stroke: #1d2733; }
+  .plot svg line[stroke="#c6cfda"] { stroke: #3d444d; }
+  #status { color: #8b949e; }
+  .hint, .warn { color: #8b949e; }
+  .warn { color: #e3b341; }
+  button, .btn { background: #21262d; border-color: #30363d;
+                 color: #e6edf3; }
+  button:hover, .btn:hover { background: #2d333b; }
+  button.primary { background: #1f6feb; border-color: #1f6feb;
+                   color: #fff; }
+  button.primary:hover { background: #388bfd; }
+  button.sbtn.on, button.fbtn.on { background: #1f6feb;
+                   border-color: #1f6feb; color: #fff; }
+  .bar input { background: #0d1117; border-color: #30363d;
+               color: #e6edf3; }
+  .tag { background: #1d2733; color: #a8c7fa; }
+  .tag.flat { background: #2d1d16; color: #f0a58a; }
+  .chip { background: #16202c; color: #58a6ff; border-color: #30363d; }
+  .empty { background: #10161f; border-color: #30363d; color: #8b949e; }
+  .pick td, .pick th { border-color: #30363d; }
+  #picker tr.frow:hover td, #picker tr.frow:focus-within td {
+      background: rgba(121,184,255,.09); }
+  .bar .sep { color: #6e7681; }
+}
 """
 
 _JS = r"""
