@@ -339,6 +339,174 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
   也一样」本身就是答案。想看拐点用 ≥ 2×chunk（16384+）的前缀；另注意短
   前缀（如 chat 3000）在 HBM 里能装 ~176 个，64 并发内同样看不到拐点。
 - **缺省覆盖**：`--scenario coding`（前缀 56,000 tok + decode 700 tok）×
+  **固定并发梯 1/2/4/8/12/16/20/24/28/32**——低端更密（收益比值差最大处都在
+  小并发），拐点区带过（ai4090 口径：HBM ≈4 行、HBM+L2 ≈14 行，4/8 与
+  12/16 正好夹住两道边），饱和平台之后到 32 即止。显式 `--concurrency`
+  逗号给点、原样生效；`--dry-run` 只读探测 + 打印生效点位，不发送任何负载。
+  数据集行数必须 ≥ 最大并发（rows512 对 32 绰绰有余；要更大先
+  `tokpress dataset make`）。按 detect 容量折算采样点的 auto 阶梯已移除
+  （实测鸡肋：显式点位 + 本文的容量口径手算更快）。
+- **运行时长**：decode 长度参与每一轮（miss/warm/device/place/命中都解码），
+  sci 的 5,000 token × 8 并发 × 7 轮是小时级 cell；做全遍历前先用
+  `--dry-plan` 看步数、按场景子集拆分。
+
+## #2 `capacity_sweep.py` — 场景 × 并发曲线（默认直跑；`--tiers` 做分层部署对比）
+
+回答的问题：HBM 容量有限。并发请求各带**不同**前缀时，工作集一旦超过某一层
+能装的前缀数，装不下的请求在真实部署里只能整段重算。**默认跑的是直跑曲线**
+（场景 × 并发，不感知任何层级配置）——脚本的基本用法就是让你在**自己改好的引擎
+配置**下跑出曲线，再用 `--compare` 把多次运行合成一张图。`--tiers` 是另一件
+事：在**已经挂好 L2/L3 的引擎上**，一次自动化地实测出几种部署各自的表现，
+省掉"改引擎配置 → 重启 → 再跑一遍"。每请求平均 TTFT 陡升、端到端变长、decode
+被队列拖慢；HBM 饱和之前这些拐点都不会出现——几条线本来就该重合。
+
+**一条 `--tiers` 值 = 一种部署，写成「HBM + 它有的层」**（HBM 永远在，不能抛开）：
+
+| `--tiers` 取值 | 部署含义 | K（预热行数） | 命中的层 | 现在能跑吗 |
+|---|---|---|---|---|
+| `device` | 只有 HBM | HBM ÷ 每请求 KV | device | ✅ |
+| `device+host` | HBM+L2 | (HBM + host 池) ÷ 每请求 KV | device / host | ✅ |
+| `device+storage` | HBM+L3（无 L2） | (HBM + storage) ÷ 每请求 KV，storage 不上报总量即不限 | device / storage | ❌ 见下 |
+| `device+host+storage` | 三层全开 | 不限（= 并发数） | device / host / storage | ✅ |
+| `nocache` | **完全没有 KV 缓存**（全重算） | 0（不预热） | 无（命中恒为 0） | ✅ |
+
+多条线用逗号分隔（`--tiers device,device+host`），`+` 表示同一部署内叠加的层。
+单请求超时默认 **3600s**（kvpress 的 `--timeout`；600s 太短，会把"慢"误判成
+"挂死"）。`--request-timeout 180` 可以把所有 kvpress 调用的超时临时调小：挂死的
+请求会**快速失败**（整波 wall 停在 180s 并标 †，报告里写的也是 180s），代价是
+「慢但有效」的请求也可能被判失败——只在确实有挂死问题时用。
+`nocache` 是**并列的基准线**（不是部署上的一层）：它先 flush device+host、清空
+L3，然后**不预热**直接跑同一轮，所以每个 prompt token 都现算；每条并发单独起链
+（不能跟别的线共享波次，否则会继承别人的预热行）。任何命中都说明重置没做干净，
+按「越界」标 ⚠。和其它线放一起跑就是「缓存本身值多少」的直接对照。
+旧写法 `hbm`/`dev`→`device`、`host`/`l2`→`device+host`、`all`→`device+host+storage`
+仍接受；**旧 JSON 里裸写的 `storage`/`l3` 当年是累计口径**，读取时归到
+`device+host+storage`，不会被冒充成"没有 L2"的部署。
+
+**每档怎么保证物理上像那个部署**：每条链开头 `drop_cache --include-storage`
+（= flush device+host + 清空 L3），然后只预热该档装得下的 K 行，并发超出的
+`C−K` 行用**从未执行过的新请求**补齐；脚本不要求并发全被容纳，排队就排队，
+测的就是这台引擎在该配置下的真实表现。
+
+**波前清 L3**：一条测量波如果被"没有 L3"的部署独占（该波所有格都属于 `device`
+或 `device+host`），执行前会先 `kvpress control clear_storage`（→
+`POST /hicache/storage-backend/clear`，**只清 storage**，device/host 副本不动）
+——这是 `drop_cache --include-storage` 做不到的（那个先 flush 整棵树，预热就白做了）。
+与全开线共享的波**不清**（它需要 L3 副本）；引擎没挂 L3 时这一步**整个不生成**
+（`cache_layers` 里没有 storage），不会去敲那个返回 400 的路由。清了几次、失败几次都写进 payload 与
+§5；清空失败不中断整场，只提示该波可能仍有 storage 兜底。
+
+**`device+storage` 为什么暂时不给**：它要求"把 KV 挤进 L3 之后单独丢掉 host 层
+缓存"，而这台引擎运行时只有 device+host 一起清的 `/flush_cache`，没有只清 host
+的路由（`tree_cache.evict_host()` 存在但没暴露成接口）。预热行一旦被挤进 host
+就会被 host 兜住，测出来的是 `device+host` 而不是 `device+storage`——这种数不如
+不给。所以 `--tiers device+storage` 直接报错并说明原因。要测这条线：重启引擎时
+关掉 host 层（不开 hierarchical cache，或 host 仅作搬运），跑默认直跑模式，
+再用 `--compare` 与其它场合并，那是实测值而不是折算值。
+
+`device` 线同理受"运行时摘不掉 L2"影响：波内被挤进 host 的行仍会被 host 兜住，
+这些行的时延比真实"只有 HBM"偏乐观。报表如实给：§6 每格标 `⟵ n 行由本部署没有
+的层代劳`，§5 给出全场总数。**脚本不改这些实测时延**——数字是量出来的。
+
+报表 §0 会自动算出并写出**各条线在哪里分开**（用引擎自己上报的容量除以每请求
+KV）：例如 16385+1 负载下 HBM 约 40 行饱和、HBM+L2 约 120 行饱和，而网格最大
+并发只有 64 ⇒ §0 直接写"能看到 L2 的收益；**引擎不会去读 L3**，含 L3 的那条线
+在此区间必然与 `device+host` 重合"。想看到"L2 收益骤降而 L3 还撑住"那段，并发
+必须开到 L2 硬点以上（本例 >120）。
+
+
+
+容量来自一次只读 `kvpress detect`：`server_info.max_total_num_tokens`
+（HBM）、`/metrics sglang:hicache_host_total_tokens`（L2）；按 `--safety`
+（默认 0.9）折算后除以每请求 KV（前缀 + decode）。`--capacity device=N,host=N,storage=N`
+可覆盖（例如换引擎/换前缀长度时手算）。
+
+每格要求：并发 C 的测量轮（`--num-requests C` 一次提交，全部同时在飞）请求
+数据集行 `[0,C)`，该格要求行 `[0,K)` **常驻**、行 `[K,C)` **从未算过**
+（K = 容量折算的预热行数）；预热带最多 K 行、每块 ≤ `--warm-chunk` 行、
+prefill-only。链的开头做一次真冷重置：`drop_cache --include-storage` 清三层
+→ grace **30s**（12-04 实测 purge 返回 200 后 **2s 与 20s 的探测轮仍报
+storage 命中，20s 是假冷点**，≥30s 才真冷；省时间的办法是少重置，不是缩短
+这个安全等待）。
+测量轮用 `--dataset-offset 0 --num-requests C`，第 i 个请求用数据集第 i 行
+（`tokspress` 的行偏移语义），因此是 C 个**不同**前缀：
+
+- `i < K` → 命中（tier 由逐请求 `attributions[].tier` 服务端自报）；
+- `i ≥ K` → 这些行**从未被发送过** ⇒ 三层皆无副本 ⇒ 真重算。
+
+这就是真实部署在同一并发下的样子（装得下的命中、装不下的重算），三档的
+差别只落在 K 上。注意行号在**波次开始前**就决定了谁命中谁重算，K 行与
+C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个再跑 C−K 个」两段拼。
+
+**冷保证（防误命中）三层机制**——「C−K 行一定不命中」不是假设出来的：
+
+1. **选行保证本格内不命中**：第 ≥K 行在本格 purge 之后从未被任何轮发送，
+   本格不可能给它制造副本；
+2. **冷重置保证跨格/跨运行不命中**：每格起步 `drop_cache --include-storage`
+   （不含 L3 的部署线另在每次测量波前 `clear_storage` 只清 L3，见 §#2）
+   把 device + host + Mooncake 全部 KV 键清空（同一数据集跨运行可复现，
+   所以历史运行留下的持久化 KV 也在清理范围内）；
+   另有**归因失明门禁**：预热门若整轮全部 `unavailable`（引擎没回传缓存
+   字段，022223 的教训），第 1 格就退出 4 并说明修法，绝不跑完两小时交出
+   空表；若一场扫描一格的测量波都没完成，退出 5 且不产出报告（`--allow-unproven`
+   可显式绕过前者，代价是命中数按未命中保守计、报告以 ◌ 标注）。
+
+3. **不可能命中的信号 + 自愈**：两个构造上「理应全 miss」的探针——预热轮
+   的每一行（purge 后首碰）与测量轮的第 ≥K 行——逐请求归属一旦报了命中，
+   即证明 purge 被异步竞态打败（在飞备份落在 remove_all 之后）：等 30s 让
+   在飞备份落地 → 再 purge → 再等 grace → **整格重跑**（上限 2 次）；仍
+   污染则该格带 `false_hits` 证据进报告并标 ⚠。另有越界门禁：命中比该档
+   更深的层（`device` 档报 host）标 ⚠。两类异常 `--strict` 都退出 3。
+
+**归属证据依赖 `capture_raw`**：逐请求 tier 从原始响应 extras 里解析
+`sglext.cached_tokens_details`。脚本刻意**不**覆盖 `capture_raw`（实验 TOML
+须为 `first`）；若配成 `none`，全部归属变 `unavailable`——不算命中、不触发
+自愈重试（未知 ≠ 污染），但整场测试就废了（022223 实跑教训，报告以 ◌ 标注
+并说明指标偏保守）。
+
+覆盖模式与 #1 `cache_benefit.py` **同一套心智模型**：
+
+| 命令行 | 模式 | 结果 |
+|---|---|---|
+| 什么都不给 | 场景 | `coding` × **自动并发**（按 detect 容量与负载折算，≥8 档） |
+| `--scenario coding,agent` | 场景 | 两个工作负载，各自长度、各自 K |
+| `--scenario all` | 场景 | 六场景（math/chat 见下方结构性提示） |
+| `--scenario coding,56001+700` | 场景 | 命名场景 + 自定义负载（`prompt+decode`），与 #1 同语法；旧的 `56001-700` 连字符写法仍能解析，但不再作为文档写法 |
+| `--concurrency 4` | 手动 | 退回默认长度 51201×8（与 #1 同规则） |
+| `--prompt-tokens 20000,56000 --decode-tokens 700` | 手动 | 长度 × 并发扫描，K 按各长度分别折算 |
+| `--scenario … --prompt-tokens …` | — | **互斥报错**：场景自带上下文与 decode 长度 |
+
+`--concurrency` 在两种模式下都只是扫描轴，可与 `--scenario` 共存。手动模式下
+每个长度组合是一个独立 **workload**：独立 K、独立报表子表（`#### 负载名`）、
+独立图表分面；`K = 容量 ÷ (该负载 prompt + decode)`，短上下文装得更多，拐点
+自然更靠后。
+
+```bash
+./e2e/capacity_sweep.py --config experiments/ttft-benefit-ai4090.toml   # 缺省
+./e2e/capacity_sweep.py --config ... --serve                            # 跑完起/复用 8388 报表服务器
+./e2e/capacity_sweep.py --config ... --dry-plan                        # 只打印计划（离线、无引擎流量）
+./e2e/capacity_sweep.py --endpoint ... --dry-run                # 只探测+打印自动并发梯与区间归属（在线、零负载）
+./e2e/capacity_sweep.py --config ... --concurrency 1,8,32,64,128  # 显式并发梯（细/粗自选）
+./e2e/capacity_sweep.py --config ... --prompt-tokens 20000,56000 --decode-tokens 700  # 手动长度扫描
+./e2e/capacity_sweep.py --config ... --tiers device,device+host       # 只跑两条线
+./e2e/capacity_sweep.py --config ... --tiers device,device+host,device+host+storage \
+    --capacity device=10,host=31                                      # 手算 K
+./e2e/capacity_sweep.py --config ... --warm-cap 32                     # 给 L3 档封顶，省时间
+./e2e/capacity_sweep.py --render-only runs/e2e-capacity-<stamp>[-label].json  # 离线重渲染
+```
+
+规则与注意：
+
+- **0 命中也是结论，脚本永不因此拒跑**：读侧匹配覆盖 =
+  `chunk × (⌈对齐长度/chunk⌉ − 1)`（12-05 探针），前缀（页对齐后）不超过一个
+  chunk 时**恒为 0**，三层皆不可命中 ⇒ 三档部署曲线必然重合、看不到拐点。
+  脚本照常跑完，只在开跑前打一条 `NOTE`、在报表 §0 加一条说明（旧运行
+  JSON 缺几何字段时，`--render-only` 会从磁盘上的逐轮 analysis 回补，不发
+  引擎请求）。实测案例：20261208-102017（`--prompt-tokens 8192`，正好等于
+  本机 chunk）21 格全 `miss×N`、三档 TTFT 52/53/53s 完全一致——「加 L2/L3
+  也一样」本身就是答案。想看拐点用 ≥ 2×chunk（16384+）的前缀；另注意短
+  前缀（如 chat 3000）在 HBM 里能装 ~176 个，64 并发内同样看不到拐点。
+- **缺省覆盖**：`--scenario coding`（前缀 56,000 tok + decode 700 tok）×
   **自动并发**。不传 `--concurrency` 时，扫描点不再是固定阶梯，而是由
   detect 到的各层容量和本次负载的每请求 KV 占用（前缀+decode）折算出来的
   **命中区间边界**：`K = floor(safety × 容量 ÷ 占用)`（与 §0 的预热上限 K
@@ -374,8 +542,8 @@ C−K 行是同一波并发跑完再按请求平均的，不是「先跑 K 个�
   负载。数据集行数必须 ≥ 最大并发（`rows128` 正好够 128；要更大得先
   `tokspress dataset make`）。
 - **运行时长**：缓存扩容性能的代价主要在预热（每格 K 个全新前缀的冷 prefill）。
-  满并发阶梯 + 三档部署的满跑约 **8 小时量级**；自动梯子总点数 ≥8 且开放区
-  只采 3 点，同样的三档部署通常只剩 24~30 格，时长明显低于旧固定 18 档。
+  满并发阶梯 + 三档部署的满跑约 **8 小时量级**；默认 10 档 × 三档部署约 30 格，
+  replay 续写下热行只付恢复成本，一场通常 1~2 小时量级。
   先 `--dry-plan` 看格数与预热行数，或用 `--warm-cap` 收敛再做全量。
 - **`--repeats N` 是整格重复**（重复冷重置 → 预热 → 测量，不是复用暖态），
   多轮取中位；复用暖态的重复会把「冷请求」变成命中，结果不可用。

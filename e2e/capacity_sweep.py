@@ -85,11 +85,11 @@ KVPRESS = cb.KVPRESS
 
 SCHEMA = "kvpress.e2e.capacity-sweep/1"
 
-# FALLBACK ladder, used only when there is no capacity basis to derive one
-# from (no detect, no cache).  The real default is auto_concurrency(): points
-# placed around the cache hit-band edges this engine + workload produce.
-DEFAULT_CONCURRENCY = [1, 4, 8, 16, 24, 32, 40, 48, 56, 64,
-                       72, 80, 88, 96, 104, 112, 120, 128]
+# Default sweep: low-end-dense fixed ladder -- fine at the bottom where the
+# ratio gaps are largest, 4-step through the knee region these engines
+# actually show (HBM ~4-5 rows, HBM+L2 ~14 rows for the coding workload),
+# straight over the saturation plateau.  --concurrency overrides verbatim.
+DEFAULT_CONCURRENCY = [1, 2, 4, 8, 12, 16, 20, 24, 28, 32]
 DEFAULT_SCENARIO = "coding"
 
 # profile -> (label, tiers it may legitimately hit, tiers whose tokens count
@@ -500,264 +500,6 @@ def row_footprint(wl: Dict[str, Any]) -> int:
     plus the N tokens it is generating.  This is what capacity is divided by,
     so a longer conversation means fewer rows fit."""
     return measured_prompt(wl) + int(wl["decode"])
-
-
-# ------------------------------------------------- auto concurrency ladder --
-# The point of sweeping concurrency is to bracket where the cache CHANGES
-# behaviour: the edges where the working set outgrows HBM, then the host pool,
-# then lands on the (unbounded) storage tier.  A fixed ladder sampled those
-# edges by accident.  With the detect numbers (per-tier capacity, shown in §0)
-# and this workload's per-request footprint (row_footprint), an edge is pure
-# arithmetic: K = floor(safety * tokens / footprint) rows fit; row K+1 spills.
-# So: 2-3 samples per hit band INCLUDING both sides of every edge (the knee
-# lives between K and K+1), the open band starts just past the last edge and
-# steps ~1.25x / 2x outward (3 points say as much there as 30), the grid is
-# the union over workloads, never below CONC_MIN_POINTS in total -- and
-# every point stays as SMALL as the bands allow: warm rows and wall time
-# grow with C, padding densifies the low end (biggest RATIO gap), and no
-# point exists merely to reach some round concurrency.  There is
-# deliberately NO upper-limit knob: small cache => cheap ladder; the only
-# wall is the dataset's row count (no prefixes, no wave).  This reuses
-# exactly the capacity math that the
-# warm budget K uses (warm_target), so the sampled pair (K, K+1) is provably
-# the last full-hit wave and the first spilling wave.
-CONC_MIN_POINTS = 8         # even when every band is already "full"
-CONC_PER_BAND = 3           # samples per band when the band is wide enough
-# No cache knee exists here (unmatchable prefix => 0 hit tokens at ANY C),
-# but a recompute baseline still has ONE curve worth reading: compute
-# saturation -- throughput climbs with C until the engine stops giving back.
-# That plateau sits around c32-64 on these engines, so the ladder is a low-
-# packed geometric run UP TO c64 (8 points, ~1.5x steps at the top), and
-# stops there: past the plateau every extra wave is the same answer, priced
-# in wall time.
-CONC_GEOM_FALLBACK = [1, 2, 4, 8, 16, 32, 48, 64]
-
-
-def _band_edges(args, per_request: int
-                ) -> Optional[Tuple[List[Tuple[str, int]], bool]]:
-    """((layer, rows-that-still-fit) increasing, is_the_tail_open): the band
-    edges this workload's footprint produces on THIS engine.  None when there
-    is no capacity basis to derive edges from (caller keeps a fixed ladder).
-
-    is_the_tail_open distinguishes the two regimes OUTSIDE the last edge --
-    and they deserve opposite sampling:
-      * an unbounded storage tier (attached, total not reported): whatever
-        spills is served from TB-scale space; there IS no knee to chase, so
-        3 points past the edge are plenty, and none of them is there to
-        reach a round concurrency;
-      * no storage (or storage with a known total, which just adds a third
-        finite edge): whatever spills is RECOMPUTED.  That degradation
-        section is the report's whole point for l1 / l1+l2 engines, so it
-        must be sampled however large C gets (the dataset's row count is
-        the only hard wall -- no prefixes, no wave)."""
-    caps = args.caps or {}
-    dev = caps.get("device_tokens")
-    if per_request <= 0 or not dev:
-        return None
-    over = getattr(args, "capacity", None) or {}
-    layers = caps.get("cache_layers") or []
-    edges: List[Tuple[str, int]] = []
-    if "device" in over:                       # explicit K, taken at face value
-        edges.append(("device", int(over["device"])))
-    else:
-        edges.append(("device", int(math.floor(
-            args.safety * float(dev) / per_request))))
-    if ("host" in (caps.get("cache_layers") or [])
-            or over.get("host")
-            or (caps.get("host_tokens") or 0) > 0):
-        if "device+host" in over:
-            edges.append(("host", int(over["device+host"])))
-        elif caps.get("host_tokens"):
-            edges.append(("host", int(math.floor(args.safety * (
-                float(dev) + float(caps["host_tokens"])) / per_request))))
-        # host exists but reports no total (some backends): no second edge.
-        # The open band then starts right after HBM -- honest, since the L2
-        # size is unknown and the report already says so.
-    has_storage = ("storage" in layers
-                   or ("storage" in over)
-                   or bool(caps.get("storage_tokens")))
-    sto = caps.get("storage_tokens")
-    if has_storage and sto:                    # total reported: a finite edge
-        cum = float(dev) + float(caps.get("host_tokens") or 0) + float(sto)
-        edges.append(("storage",
-                      int(math.floor(args.safety * cum / per_request))))
-    # open tail == an unbounded storage tier beyond every known edge
-    unbounded = has_storage and not sto
-    out: List[Tuple[str, int]] = []
-    for layer, k in edges:                     # drop empty bands, keep order
-        if k >= 1 and (not out or k > out[-1][1]):
-            out.append((layer, k))
-    return out, unbounded
-
-
-def _band_points(a: int, b: int, want: int) -> List[int]:
-    """Up to `want` points inside the finite band [a, b]: both ends first (an
-    end IS an edge-pair point), then split the largest remaining gap."""
-    if a > b:
-        return []
-    if b - a + 1 <= want:
-        return list(range(a, b + 1))
-    pts = [a, b]
-    while len(pts) < want:
-        s = sorted(pts)
-        i = max(range(len(s) - 1), key=lambda j: s[j + 1] - s[j])
-        if s[i + 1] - s[i] < 2:
-            break
-        pts.append((s[i] + s[i + 1]) // 2)
-    return sorted(set(pts))
-
-
-def _open_band(boundary: int, cap: int, want: int) -> List[int]:
-    """Up to `want` points past the last known edge (storage is unbounded):
-    boundary+1 first -- the first spilling wave, the pair point -- then ~1.25x
-    and doubling outward, stopping at the cap."""
-    pts: List[int] = []
-    if boundary + 1 <= cap:
-        pts.append(boundary + 1)
-    x, first = boundary, True
-    while len(pts) < want and x < cap:
-        x = (math.ceil(x * 1.25) if first else x * 2) or 1
-        first = False
-        if x > cap:
-            break
-        if x not in pts:
-            pts.append(x)
-    return sorted(set(pts))
-
-
-def auto_concurrency(args) -> Optional[List[int]]:
-    """Default ladder: band edges from detect + footprint, every band sampled,
-    union over workloads.  None => no capacity basis; caller keeps a fixed
-    ladder.  A --concurrency the user typed bypasses this entirely."""
-    want = max(2, int(getattr(args, "conc_per_band", CONC_PER_BAND)
-                      or CONC_PER_BAND))
-    min_pts = max(2, int(getattr(args, "conc_min_points", CONC_MIN_POINTS)
-                         or CONC_MIN_POINTS))
-    workloads = args.workloads or {}
-    if not workloads:
-        return None
-    # every workload unmatchable (page-aligned prefix <= chunked_prefill):
-    # no band can ever be entered -- "加 L2/L3 也一样" -- a plain geometric
-    # ladder is all the answer needs
-    if len(degenerate_workloads(args.caps or {}, workloads,
-                                flat_replay(args))) == len(workloads):
-        rows0 = getattr(args, "dataset_rows", None)
-        return [c for c in CONC_GEOM_FALLBACK
-                if c <= (rows0 or 10 ** 12)] or [1]
-    # the only wall is the dataset's row count (no prefixes, no wave): a
-    # small-capacity engine gets a SMALL, cheap ladder -- nothing walks to
-    # 128 for the round number's sake, and an unbounded storage tail still
-    # takes exactly its 3 geometric points.
-    rows = getattr(args, "dataset_rows", None)
-    if _band_edges(args, row_footprint(next(iter(workloads.values())))) is None:
-        return None                            # no capacity basis at all
-    lim = rows or 10 ** 12
-    pts: set = set()
-    for wl in workloads.values():
-        edges, _unb = _band_edges(args, row_footprint(wl))
-        if edges is None:
-            return None
-        prev = 0
-        for _layer, edge in edges:
-            pts.update(_band_points(prev + 1, min(edge, lim), want))
-            prev = edge
-            if edge >= lim:
-                break                          # deeper bands start past the wall
-        else:                                  # tail within reach: sample it
-            pts.update(_open_band(prev, lim, want))
-    ladder = sorted({p for p in pts if 1 <= p <= lim}) or [1]
-    # min-total outvotes the per-band cap, but each extra point must be cheap:
-    # split the biggest GEOMETRIC gap (ratio, ties to the lower pair), so new
-    # points land where the curve is sparse relative to its own scale -- which
-    # is always low -- instead of doubling out toward the cap.  Stretching the
-    # tail past the last point is the last resort, only when the ladder is
-    # already dense at its low end (no gap >= 2 left).
-    while len(ladder) < min_pts:
-        fill = [(ladder[i + 1] / float(max(1, ladder[i])), -ladder[i], i)
-                for i in range(len(ladder) - 1)
-                if ladder[i + 1] - ladder[i] >= 2]
-        if fill:
-            _, _, i = max(fill)
-            ladder.append((ladder[i] + ladder[i + 1]) // 2)
-        elif ladder[-1] < lim:
-            ladder.append(min(lim, ladder[-1] * 2))
-        else:
-            break
-        ladder = sorted(set(ladder))
-    return ladder
-
-
-def _ladder_report(args) -> None:
-    """--dry-run console output: which concurrency points the ladder chose,
-    and the band edges that produced them -- so an hours-long run can be
-    sanity-checked in a second.  Console only; the report itself never
-    labels auto vs manual."""
-    caps = args.caps or {}
-    log("[capacity] 引擎 %s %s · 容量来源：%s"
-        % (caps.get("engine") or "-", caps.get("version") or "",
-           args.capacity_source))
-    layers = caps.get("cache_layers") or []
-    bits = []
-    for tier in ("device", "host", "storage"):
-        if tier not in layers and not caps.get("%s_tokens" % tier):
-            continue
-        v = caps.get("%s_tokens" % tier)
-        bits.append("%s %s" % (tier, _thousands(v) + " tok" if v
-                               else "有这一层但未报总量"))
-    log("[capacity] 各层容量：" + (" · ".join(bits) or "未探到"))
-    ladder = list(args.concurrency or [])
-    # comma-separated: the line pastes straight into --concurrency
-    log("[capacity] 并发采样点（%d 档）：%s"
-        % (len(ladder), ",".join(map(str, ladder)) or "—"))
-    if not ladder:
-        return
-    if args.unmatchable and len(args.unmatchable) >= len(args.workloads or {}):
-        log("[capacity] 所有负载 page 对齐前缀 ≤ chunked_prefill：任何层恒"
-            "零命中，容量边界是空刻度（c1 就全 miss，越过 K 也无变化）；"
-            "梯子取 c1..c64 低位等比，采的是纯重算的算力饱和拐点。")
-        return
-    names = {"device": "HBM 全命中", "host": "HBM+L2 覆盖",
-             "storage": "HBM+L2+L3 覆盖"}
-    rows = getattr(args, "dataset_rows", None)
-    # engine-level, exactly as auto_concurrency computed it
-    first = next(iter((args.workloads or {}).values()), None)
-    got = _band_edges(args, row_footprint(first)) if first else None
-    if not got:
-        return
-    unbounded = got[1]
-    lim = rows or 10 ** 12                 # the row count is the only wall
-    if rows and max(ladder) >= rows:
-        log("[capacity]   （数据集 rows%d 截住了更深的采样）" % rows)
-    for wl in (args.workloads or {}).values():
-        pr = row_footprint(wl)
-        got_w = _band_edges(args, pr)
-        if not got_w:
-            continue
-        edges = got_w[0]
-        log("[capacity] 负载 %s · 每请求 KV %s tok"
-            % (wl["label"], _thousands(pr)))
-        prev = 0
-        for layer, k in edges:
-            pts = [p for p in ladder if prev < p <= min(k, lim)]
-            over = ("（区间上界 c%d 超上限 %d，只采到 c%d）"
-                    % (k, lim, lim)) if k > lim else ""
-            log("    %s c%d..c%d → %s%s" % (names.get(layer, layer),
-                                            prev + 1, k,
-                                            "/".join(map(str, pts)) or "—",
-                                            over))
-            prev = k
-        if prev < lim:
-            pts = [p for p in ladder if p > prev]
-            if unbounded:
-                log("    开放区 c%d..（%s 之后：storage 空间不限，性能不再"
-                    "塌，只采 3 点即止） → %s"
-                    % (prev + 1, names.get(edges[-1][0], edges[-1][0]),
-                       "/".join(map(str, pts)) or "—"))
-            else:
-                log("    退化区 c%d..（%s 之后无任何缓存层：全部重算。这是"
-                    "拐点后的真实曲线，最多 3 点，上限是数据集行数） → %s"
-                    % (prev + 1, names.get(edges[-1][0], edges[-1][0]),
-                       "/".join(map(str, pts)) or "—"))
 
 
 def cell_name(wl: Dict[str, Any], profile: str, conc: int) -> str:
@@ -3974,32 +3716,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "cut this way is reported as a timeout, not as a "
                          "completed wave")
     ap.add_argument("--dry-run", action="store_true",
-                    help="probe the engine (read-only), print the "
-                         "concurrency points the ladder chose with the "
-                         "cache-band edges behind them, and send nothing. "
-                         "Works with an explicit --concurrency too: it "
-                         "shows how the given points fall into the bands")
+                    help="probe the engine (read-only), print the plan "
+                         "with the concurrency points in effect, and send "
+                         "nothing")
     ap.add_argument("--concurrency", default=None, metavar="LIST",
-                    help="comma list of concurrency points to sweep.  Omit "
-                         "to derive them from the engine detect (per-tier "
-                         "cache capacity) and the workload footprint: every "
-                         "cache hit band gets 2-3 samples, both sides of "
-                         "each capacity edge (K, K+1) are always included, "
-                         "the unbounded band is sampled just 3 points "
-                         "outward (~1.25x, 2x past the last edge), and the "
-                         "total never drops below --conc-min-points.  "
-                         "Without any capacity basis the fallback is %s"
+                    help="comma list of concurrency points to sweep "
+                         "(default: %s)"
                          % ",".join(str(c) for c in DEFAULT_CONCURRENCY))
-    ap.add_argument("--conc-min-points", type=int, default=CONC_MIN_POINTS,
-                    metavar="N",
-                    help="minimum total points of the auto ladder; the "
-                         "widest gap is densified when the bands give "
-                         "fewer (default %d)" % CONC_MIN_POINTS)
-    ap.add_argument("--conc-per-band", type=int, default=CONC_PER_BAND,
-                    metavar="N",
-                    help="target samples per cache hit band of the auto "
-                         "ladder, band edges included (default %d)"
-                         % CONC_PER_BAND)
     ap.add_argument("--tiers", default=None,
                     metavar="device,device+host,device+host+storage,nocache",
                     help="opt into the tier experiment with these deployments, "
@@ -4190,26 +3913,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     args.caps = caps
     args.capacity_source = source
 
-    # dataset rows cap any concurrency the auto ladder may ask for (every
-    # wave needs that many DISTINCT prefixes; rows512 => c>512 is impossible)
-    m_rows = re.search(r"rows(\d+)", str(getattr(args, "dataset", "") or ""))
-    args.dataset_rows = int(m_rows.group(1)) if m_rows else None
-
-    # the default ladder comes from the engine's own numbers (this must run
-    # after the probe and before resume widens the grid / the plan is built)
+    # the default sweep is a fixed low-end-dense list; an explicit
+    # --concurrency has always won verbatim and still does
     if args.concurrency is None:
-        auto = auto_concurrency(args)
-        if auto:
-            args.concurrency = auto
-            log("[capacity] 并发采样点由 detect 容量与负载 footprint 折算"
-                "（%d 档，每个命中区间 2~3 点、区间边界成对；唯一上限是"
-                "数据集行数）：%s"
-                % (len(auto), ",".join(map(str, auto))))
-        else:
-            args.concurrency = list(DEFAULT_CONCURRENCY)
-            log("[capacity] detect 没给出可折算的容量，并发退回固定 %d 档：%s"
-                % (len(DEFAULT_CONCURRENCY),
-                   "/".join(map(str, DEFAULT_CONCURRENCY))))
+        args.concurrency = list(DEFAULT_CONCURRENCY)
+        log("[capacity] 并发采样点用默认 %d 档：%s（--concurrency 可覆盖）"
+            % (len(args.concurrency),
+               ",".join(map(str, args.concurrency))))
 
     # A deployment line is a claim about hardware the engine has.  On a plain
     # engine (no L2, no L3) offering an "HBM + L2" curve would be a fiction, so
@@ -4318,8 +4028,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.dry_run:
         # read-only: engine probed, nothing sent
-        _ladder_report(args)
-        log("[capacity] dry-run：只探测与折算，不发送任何负载")
+        log("[capacity] dry-run：只探测与折算，不发送任何负载（并发 %s）"
+            % ",".join(map(str, args.concurrency)))
         return 0
 
     stamp = getattr(args, "resume_stamp", None) or time.strftime(

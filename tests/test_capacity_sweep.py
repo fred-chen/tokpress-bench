@@ -760,141 +760,6 @@ def test_coverage_defaults_to_coding_scenario():
     assert a.per_request_tokens == PER_REQ
 
 
-def _ladder(caps, pr, **over):
-    class _L:
-        pass
-    a = _L()
-    a.caps = caps
-    a.capacity = over.get("capacity")
-    a.safety = over.get("safety", 0.9)
-    a.conc_per_band = over.get("conc_per_band")
-    a.conc_min_points = over.get("conc_min_points")
-    a.dataset_rows = over.get("dataset_rows")
-    a.workloads = over.get("workloads") or {
-        "w": {"id": "w", "scenario": None, "prompt": pr, "decode": 0,
-              "turns": 1}}
-    return a
-
-
-def test_auto_ladder_samples_every_hit_band_edges_first():
-    """The worked example from the design: one row = 50 tokens, HBM fits 2
-    rows, +L2 fits 4, storage unbounded.  B1={1,2} B2={3,4} are sampled to
-    their edges (the pair (K, K+1) is where the knee lives), the open band
-    gets its first-spill point and two geometric steps, and the total is
-    padded to the 8-point minimum."""
-    a = _ladder({"device_tokens": 120, "host_tokens": 120,
-                 "cache_layers": ["device", "host", "storage"]}, 50)
-    got = cs.auto_concurrency(a)
-    # the 8th point densifies the LOW end (5-10 splits before 10-20 extends):
-    # cost grows with C, so extra samples go where they are cheap
-    assert got == [1, 2, 3, 4, 5, 7, 10, 20]
-    # every band edge has both sides present (2|3 and 4|5)
-    assert {2, 3} <= set(got) and {4, 5} <= set(got)
-    assert len(got) >= 8 and got == sorted(set(got))
-    # no upper-limit knob, and none needed: small edges => small ladder,
-    # nothing reaches for 128 just because it is round
-    assert max(got) <= 32
-
-
-def test_auto_ladder_on_real_numbers_brackets_the_real_knee():
-    """a100 run 20261209: 798,848 HBM / 1,110,624 host / footprint 8321 =>
-    edges at 86 (HBM full) and 206 (L2 full).  The ladder must contain BOTH
-    pairs 86|87 and 206|207 -- the manual 64/68 sweep missed the edge itself
-    -- plus the open band's 3 points and nothing more.  No upper-limit knob:
-    516 is the 3rd open point, and rows512 clips it honestly."""
-    a = _ladder({"device_tokens": 798848, "host_tokens": 1110624,
-                 "cache_layers": ["device", "host", "storage"]}, 8321)
-    got = cs.auto_concurrency(a)
-    assert got == [1, 43, 86, 87, 146, 206, 207, 258, 516]
-    assert len(got) >= 8
-    got_r = cs.auto_concurrency(_ladder(
-        {"device_tokens": 798848, "host_tokens": 1110624,
-         "cache_layers": ["device", "host", "storage"]}, 8321,
-        dataset_rows=512))
-    assert got_r == [1, 43, 86, 87, 146, 206, 207, 258]
-
-
-def test_finite_tail_samples_the_collapse_however_large_c_gets():
-    """l1 / l1+l2 engines (no storage): everything past the last hit edge is
-    RECOMPUTE -- and "how badly does it degrade" is the report's whole point
-    there.  There is no upper-limit knob anymore: the collapse section is
-    sampled however large C gets, with the dataset row count as the single
-    hard wall (no prefixes, no wave)."""
-    caps = {"device_tokens": 798848, "cache_layers": ["device"]}
-    got = cs.auto_concurrency(_ladder(caps, 8321))
-    assert {86, 87} <= set(got)            # the pair around the HBM edge
-    assert {108, 216} <= set(got)          # ~1.25x and ~2.5x: degradation
-    assert max(got) > 128                  # no upper-limit knob exists
-    # the rows512 dataset cannot serve a 516-row wave: clip, do not fail
-    got_r = cs.auto_concurrency(_ladder(caps, 8321, dataset_rows=512))
-    assert max(got_r) <= 512 and {86, 87, 108} <= set(got_r)
-    # l1+l2: the L2 band is sampled to its TRUE edge (nothing chops a
-    # finite band), and the pair (206, 207) straddles the last cliff
-    got2 = cs.auto_concurrency(_ladder(
-        {"device_tokens": 798848, "host_tokens": 1110624,
-         "cache_layers": ["device", "host"]}, 8321))
-    assert {206, 207} <= set(got2) and 146 in got2 and 516 in got2
-    got2b = cs.auto_concurrency(_ladder(
-        {"device_tokens": 798848, "host_tokens": 1110624,
-         "cache_layers": ["device", "host"]}, 8321, dataset_rows=512))
-    assert {206, 207} <= set(got2b) and 516 not in got2b
-    # an unbounded storage tier: no fake collapse either -- past K_dev the
-    # engine still hits from space that never runs out, so the tail is the
-    # same 3 geometric points (87/108/216), no dense walk upward
-    got3 = cs.auto_concurrency(_ladder(
-        {"device_tokens": 798848, "host_tokens": None,
-         "cache_layers": ["device", "host", "storage"]}, 8321))
-    assert {87, 108, 216} <= set(got3) and max(got3) == 216
-    assert len([c for c in got3 if c > 86]) == 3
-
-
-def test_auto_ladder_degenerate_and_edge_cases():
-    # one row already exceeds HBM: no device band at all, c1 is already
-    # spilling -- the first edge (here L2's) is still pair-sampled
-    got = cs.auto_concurrency(_ladder(
-        {"device_tokens": 5000, "host_tokens": 60000,
-         "cache_layers": ["device", "host", "storage"]}, 8321))
-    assert got[0] == 1 and {7, 8} <= set(got) and len(got) >= 8
-    # no capacity basis => None => caller keeps the fixed fallback
-    assert cs.auto_concurrency(_ladder({}, 8321)) is None
-    # workloads that can NEVER hit (page-aligned prefix <= chunk): a plain
-    # geometric ladder, because every band is equally uninformative
-    caps = {"device_tokens": 798848, "cache_layers": ["device", "host"],
-            "chunked_prefill_size": 8192, "page_size": 1}
-    a = _ladder(caps, 5000)
-    a.workloads = {"w": {"id": "w", "scenario": None, "prompt": 5000,
-                         "decode": 0, "turns": 1}}
-    # no CACHE knee exists (c1 already full-miss: the capacity edges are
-    # empty graduations), but the recompute baseline's COMPUTE knee does --
-    # the plateau sits ~c32-64, so the ladder is geometric to c64 and stops
-    assert cs.auto_concurrency(a) == [1, 2, 4, 8, 16, 32, 48, 64]
-    # the dataset row count holds everything: when the HBM edge (691) sits
-    # past rows512, the whole ladder shrinks to what the prefixes can
-    # actually serve, with the final point AT the wall
-    got = cs.auto_concurrency(_ladder(
-        {"device_tokens": 798848 * 8, "cache_layers": ["device"]}, 8321,
-        dataset_rows=512))
-    assert max(got) <= 512 and 512 in got and len(got) >= 8
-
-
-def test_auto_ladder_is_the_union_over_workloads():
-    """Two footprints => two sets of edges => one shared global grid (the
-    user chose the union, not per-facet ladders: cells and facets stay
-    rectangular)."""
-    caps = {"device_tokens": 798848, "cache_layers": ["device", "storage"]}
-    a = _ladder(caps, 8321)
-    a.workloads = {
-        "big": {"id": "big", "scenario": None, "prompt": 8321, "decode": 0,
-                "turns": 1},
-        "small": {"id": "small", "scenario": None, "prompt": 40000,
-                  "decode": 0, "turns": 1}}     # edge at 17
-    got = cs.auto_concurrency(a)
-    assert {17, 18} <= set(got)                  # small workload's edge pair
-    assert {86, 87} <= set(got)                  # big workload's edge pair
-    assert got == sorted(set(got))
-
-
-# ------------------------------------------------- crash salvage / resume --
 def _wave_file(runs, stamp, wid, cid, conc, k, n, hits, *, rep=None,
                endpoint="http://e"):
     """A completed wave exactly as kvpress writes it: run.config/summary plus
@@ -1261,48 +1126,19 @@ def test_checkpoint_records_the_continuation_regime(tmp_path, monkeypatch):
     assert payload["continuation"] == "replay"
 
 
-def test_dry_run_previews_ladder_and_bands_and_sends_nothing(tmp_path,
-                                                             monkeypatch,
-                                                             capsys):
-    """--dry-run = probe (read-only) + arithmetic: print the chosen points,
-    the band edges behind them, and stop.  No step may run, no report file
-    may appear -- the whole point is checking a ladder before committing
-    hours to it."""
+def test_default_concurrency_is_the_fixed_ten_points():
+    assert cs.DEFAULT_CONCURRENCY == [1, 2, 4, 8, 12, 16, 20, 24, 28, 32]
+
+
+def test_dry_run_uses_the_default_and_sends_nothing(tmp_path, monkeypatch,
+                                                    capsys):
+    """--dry-run = probe (read-only) + the points in effect, then stop.
+    No step may run, no report file may appear -- the whole point is
+    checking the plan before committing hours to it."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     monkeypatch.setattr(cs, "probe_capacities",
                         lambda ep, **kw: (dict(CAPS), "fake"))
-    monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
-
-    def boom(*a, **k):
-        raise AssertionError("--dry-run must never run a step")
-
-    monkeypatch.setattr(cs, "run_step", boom)
-    rc = cs.main(["--endpoint", "http://ai4090:30000",
-                  "--scenario", "coding", "--dry-run"])
-    assert rc == 0
-    out = capsys.readouterr().out
-    # coding x2 rounds => footprint 57,400 (M+N + N); CAPS edges:
-    # floor(.9*656768/57400)=10, floor(.9*1970368/57400)=30 -> each band
-    # sampled to its edges, the pair (10,11)/(30,31) included
-    assert "并发采样点（9 档）：1,5,10,11,20,30,31,38,76" in out
-    assert "HBM 全命中 c1..c10 → 1/5/10" in out
-    assert "HBM+L2 覆盖 c11..c30 → 11/20/30" in out
-    assert "开放区 c31.." in out and "31/38/76" in out
-    assert "只探测与折算，不发送任何负载" in out
-    assert not list(tmp_path.glob("e2e-capacity-*"))
-
-
-def test_dry_run_names_the_finite_collapse_tail(tmp_path, monkeypatch,
-                                                capsys):
-    """Same preview on a NO-STORAGE engine: the tail must be labeled 退化区
-    (recompute, any depth), not the open-band excuse."""
-    monkeypatch.setattr(cs, "RUNS", tmp_path)
-    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    finite = dict(CAPS)
-    finite["cache_layers"] = ("device", "host")       # no storage at all
-    monkeypatch.setattr(cs, "probe_capacities",
-                        lambda ep, **kw: (finite, "fake"))
     monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
     monkeypatch.setattr(cs, "run_step",
                         lambda *a, **k: (_ for _ in ()).throw(
@@ -1310,24 +1146,17 @@ def test_dry_run_names_the_finite_collapse_tail(tmp_path, monkeypatch,
     rc = cs.main(["--endpoint", "http://ai4090:30000",
                   "--scenario", "coding", "--dry-run"])
     assert rc == 0
-    out = capsys.readouterr().out
-    assert "并发采样点（9 档）：1,5,10,11,20,30,31,38,76" in out
-    assert "退化区 c31.." in out and "全部重算" in out
-    assert "开放区" not in out
+    got = capsys.readouterr()
+    out = got.out + got.err
+    assert "并发采样点用默认 10 档：1,2,4,8,12,16,20,24,28,32" in out
+    assert "只探测与折算，不发送任何负载" in out
+    assert not list(tmp_path.glob("e2e-capacity-*"))
 
 
-def test_explicit_concurrency_bypasses_the_auto_ladder():
-    """A typed list wins verbatim -- no re-anchoring to edges, no padding.
-    (The run log then simply has nothing to derive, and the report shows
-    exactly the points given.)"""
-    a = _ladder({"device_tokens": 798848,
-                 "cache_layers": ["device"]}, 8321)
-    a.concurrency = [3, 999]
-    assert a.concurrency == [3, 999]             # untouched by design
-    # and the coverage layer keeps the "not given => None => auto" signal
+def test_explicit_concurrency_wins_verbatim():
     c = _cov(concurrency="5,7")
     assert c.concurrency == [5, 7]
-    assert _cov().concurrency is None
+    assert _cov().concurrency is None   # omitted => main applies the default
 
 
 def test_coverage_scenario_mode_sweeps_concurrency_only():
