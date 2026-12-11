@@ -448,6 +448,20 @@ function logTicks(lo, hi) {
   }
   return t;
 }
+function logMinor(lo, hi) {
+  /* unlabeled guide lines at 3/4/6/7/8/9 per decade (1-2-5 keep the
+     labels): a taller axis with more reference lines is what makes the
+     gaps between series readable on a log scale */
+  const t = [];
+  for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi));
+       e += 1) {
+    [3, 4, 6, 7, 8, 9].forEach((m2) => {
+      const v = Number((m2 * Math.pow(10, e)).toPrecision(12));
+      if (v >= lo - 1e-9 && v <= hi + 1e-9) t.push(v);
+    });
+  }
+  return t;
+}
 function lineChart(opts) {
   const W = opts.width || 880, H = opts.height || 340;
   const m = { l: 70, r: 18, t: 14, b: 46 };
@@ -479,6 +493,13 @@ function lineChart(opts) {
   const ticks = opts.log ? logTicks(lo, hi) : niceTicks(lo, hi);
   let out = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
             '" height="' + H + '">';
+  if (opts.log) {
+    logMinor(lo, hi).forEach((v) => {
+      const y = yOf(v).toFixed(1);
+      out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
+        '" y2="' + y + '" stroke="#f1f4f8"/>';
+    });
+  }
   ticks.forEach((v) => {
     const y = yOf(v).toFixed(1);
     out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
@@ -585,6 +606,13 @@ function barFrame(opts) {
   const group = (W - m.l - m.r) / xs.length;
   let out = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
             '" height="' + H + '">';
+  if (opts.log) {
+    logMinor(lo, hi).forEach((v) => {
+      const y = yOf(v).toFixed(1);
+      out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
+        '" y2="' + y + '" stroke="#f1f4f8"/>';
+    });
+  }
   ticks.forEach((v) => {
     const y = yOf(v).toFixed(1);
     out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
@@ -1252,7 +1280,8 @@ function capLineMet(runs, xs, profs, wid, key) {
     yUnit: key === "wall_s" ? "s（秒）" : (key === "ttft_mean_ms" ? "s（秒）"
       : (key === "tpot_mean_ms" ? "ms/token" : "tokens/s")),
     xUnit: X_UNIT_CONC,
-    height: key === "ttft_mean_ms" ? 320 : 300 });
+    height: (key === "ttft_mean_ms" || key === "wall_s") ? 480
+            : (key === "tpot_mean_ms" ? 420 : 340) });
 }
 function capHitsSeries(runs, xs, profs, wid, colorOf) {
   const out = [];
@@ -1311,7 +1340,7 @@ function capPctlBlock(runs, xs, profs, wid, prefix, colorOf) {
   }));
   return sets.length
     ? pctlBlock(xs, sets, { yFmt: fmtSec, yUnit: "s（秒）",
-                            xUnit: X_UNIT_CONC, height: 320 })
+                            xUnit: X_UNIT_CONC, height: 480 })
     : '<p class="empty">这份数据没有分位数字段（旧数据文件）</p>';
 }
 
