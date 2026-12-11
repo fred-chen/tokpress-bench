@@ -28,24 +28,6 @@ CAPS = {"cache_layers": ("device", "host", "storage"),
 PER_REQ = 56700
 
 
-# --------------------------------------------------------------- capacity --
-def test_warm_target_derates_and_floors():
-    assert cs.warm_target("device", 64, CAPS, PER_REQ, 0.9) == 10
-    # device+host is one cumulative budget: 1.97M tok * .9 / 56700 = 31.3
-    assert cs.warm_target("device+host", 64, CAPS, PER_REQ, 0.9) == 31
-    # L3 reports no total => unbounded
-    assert cs.warm_target("device+host+storage", 64, CAPS, PER_REQ, 0.9) is None
-    # device+storage also has no bound here: the backend reports no total
-    assert cs.warm_target("device+storage", 64, CAPS, PER_REQ, 0.9) is None
-    # a smaller safety factor shrinks the budget proportionally
-    assert cs.warm_target("device", 64, CAPS, PER_REQ, 0.45) == 5
-
-
-def test_warm_target_unknown_capacity_is_unbounded():
-    caps = {"device_tokens": None, "host_tokens": None, "storage_tokens": None}
-    assert cs.warm_target("device", 8, caps, PER_REQ, 0.9) is None
-
-
 class _Ns:
     pass
 
@@ -63,18 +45,6 @@ def _args(**kw):
     return a
 
 
-def test_resolve_warm_clamps_to_concurrency_and_cap():
-    pr = PER_REQ
-    assert cs.resolve_warm(_args(), "device+host", 8, pr) == 8      # capacity > C
-    assert cs.resolve_warm(_args(), "device+host", 64, pr) == 31
-    assert cs.resolve_warm(_args(warm_cap=6), "device+host", 64, pr) == 6
-    # unbounded profile is bounded by the wave size itself
-    assert cs.resolve_warm(_args(), "device+host+storage", 32, pr) == 32
-    assert cs.resolve_warm(_args(capacity={"device": 3}), "device", 64, pr) == 3
-    # a shorter workload fits more prefixes: K scales with 1/(prompt+decode)
-    assert cs.resolve_warm(_args(), "device", 64, pr // 2) == 20
-
-
 # ------------------------------------------------------------------ plan ----
 def _plan_args(**kw):
     a = _args(**kw)
@@ -85,11 +55,11 @@ def _plan_args(**kw):
     a.api_key = None
     a.workloads = kw.get("workloads") or {
         "coding": {"id": "coding", "scenario": "coding",
-                   "label": "编程 (Coding)", "prompt": 56000, "decode": 700}}
+                   "label": "编程 (Coding)", "prompt": 56000, "decode": 700,
+                   "turns": kw.get("turns", 1)}}
     a.mode = kw.get("mode", "scenario")
-    a.profiles = kw.get("profiles", list(cs.AVAILABLE_PROFILES))
+    a.profiles = kw.get("profiles", ["live"])
     a.concurrency = kw.get("concurrency", [1, 2, 4])
-    a.flat = kw.get("flat", False)
     a.continuation = kw.get("continuation")
     a.warm_chunk = kw.get("warm_chunk", 8)
     a.repeats = kw.get("repeats", 1)
@@ -100,22 +70,23 @@ def _plan_args(**kw):
 
 
 def test_plan_chains_shares_fully_served_waves():
-    """conc 1/2/4 all fit every deployment's budget, so the three deployments
-    describe the SAME experiment: one reset, one wave per concurrency, and
-    warm rows only where a new row is actually needed."""
+    """A replay conversation warms exactly the rows it records: conc 1/2/4
+    are ONE chain -- one reset, one warm+measure wave per concurrency, no
+    purge in between (the recorded prefix was just written by its own warm)."""
     args = _plan_args()
+    for wl in args.workloads.values():
+        wl["turns"] = 2
+    args.continuation = "replay"
     chains = cs.plan_chains(args, "20261208-000000")
     assert len(chains) == 1
     ch = chains[0]
+    assert ch["flat_conv"] is True
     assert [w["c"] for w in ch["waves"]] == [1, 2, 4]
-    assert [len(w["cells"]) for w in ch["waves"]] == [3, 3, 3]
-    assert [w["inherited"] for w in ch["waves"]] == [False, True, True]
-    assert [w["k"] for w in ch["waves"]] == [1, 2, 4]
-    assert ch["warm_rows"] == 4                  # rows 0 | 1 | 2,3 -- deltas
+    assert [len(w["cells"]) for w in ch["waves"]] == [1, 1, 1]
     steps = cs._flatten(chains)
     kinds = [x["kind"] for x in steps]
-    assert kinds.count("control") == 1           # ONE reset for 9 cells
-    assert kinds.count("measure") == 3           # 3 waves measure all 9
+    assert kinds.count("control") == 1           # ONE reset for 3 cells
+    assert kinds.count("measure") == 3
     labels = [x["label"] for x in steps if x.get("label")]
     assert len(labels) == len(set(labels)), "labels must be unique"
     assert steps[0]["grace"] == 15 and steps[0]["settle"] == 5
@@ -123,19 +94,15 @@ def test_plan_chains_shares_fully_served_waves():
                                 w["k"], "per_request": PER_REQ}
                                for w in ch["waves"] for c in w["cells"]],
                         chains)
-    assert (cost["purges"], cost["naive_purges"]) == (1, 9)
+    assert (cost["purges"], cost["naive_purges"]) == (1, 3)
 
 
 def test_the_nocache_line_is_a_cold_full_recompute_reference():
-    """`--tiers ...,nocache` is the zero line: nothing is warmed, the wave must
-    start from an empty device+host+L3, and it can never share a wave with a
-    cache line (that would hand it the other line's warm rows)."""
-    args = _plan_args(concurrency=[1, 4], profiles=["device", "nocache"],
+    """The no-warmup baseline is the zero line: nothing is warmed, the wave
+    starts from an empty device+host+L3, and it can never share a wave with
+    a cache line (that would hand it the other line's warm rows)."""
+    args = _plan_args(concurrency=[1, 4], profiles=["live", "nocache"],
                       warm_chunk=8)
-    # nothing may be warm, not even with an explicit --capacity override
-    assert cs.resolve_warm(args, "nocache", 64, PER_REQ) == 0
-    args.capacity = {"nocache": 512, "device": 8}
-    assert cs.resolve_warm(args, "nocache", 64, PER_REQ) == 0
     chains = cs.plan_chains(args, "s")
     nocache_chains = [ch for ch in chains
                       if any("nocache" in c for w in ch["waves"]
@@ -216,69 +183,16 @@ def test_the_default_request_timeout_is_an_hour():
     assert cs._timeout_used(_render_args(), []) == 3600.0
 
 
-def test_plan_chains_splits_at_the_capacity_crossing():
-    """A cell whose K sits between two concurrency levels cannot inherit: the
-    previous wave already computed rows it needs cold.  Ascending K inside one
-    concurrency makes the cold-tail cell run first, and its cold tail then
-    serves as the fully served sibling's warm rows for free."""
-    args = _plan_args(concurrency=[16, 64], profiles=["device", "device+host"],
-                      warm_chunk=8)
-    chains = cs.plan_chains(args, "s")
-    assert [[(w["k"], w["c"]) for w in ch["waves"]] for ch in chains] == [
-        [(10, 16), (16, 16)],        # tail 10..15 of the hbm wave warms c16
-        [(10, 64)],                  # needs 10..63 cold -> fresh reset
-        [(31, 64)]]                  # needs 31..63 cold -> fresh reset
-    ch0, ch1, ch2 = chains
-    assert ch0["warm_rows"] == 10                    # rows 0..9 only
-    assert ch0["waves"][1]["inherited"] and not ch0["waves"][0]["inherited"]
-    assert [w["offset"] for w in ch2["warms"]] == [0, 8, 16, 24]
-    assert [w["n"] for w in ch2["warms"]] == [8, 8, 8, 7]
-    # every warm row is a first touch since the purge -> floor 0, so a stale
-    # replica on ANY row of the warm set is caught
-    assert [w["warm"] for w in ch2["warms"]] == [0, 0, 0, 0]
-    assert all(w["warm"] == 0 for ch in chains for w in ch["warms"])
-    steps = cs._flatten(chains)
-    controls = [x for x in steps if x["kind"] == "control"]
-    assert [x for x in controls
-            if x.get("action", "drop_cache") == "drop_cache"].__len__() == 3
-    clears = [x for x in controls if x.get("action") == "clear_storage"]
-    # waves shared with the full-open line keep their L3; a wave belonging
-    # only to deployments without L3 gets storage emptied in front of it
-    assert clears and len(clears) == sum(
-        1 for ch in chains for w in ch["waves"] if w["step"].get("clear_l3"))
-    assert all(any("storage" in cs.PROFILES[cs.parse_cell(c)[1]]["tiers"]
-                   for c in w["cells"]) != bool(w["step"].get("clear_l3"))
-               for ch in chains for w in ch["waves"])
-    # a wave's cold tail is charged as cold, its warm head as a hit
-    cost = cs.plan_cost(args, [{"cell": c, "conc": w["c"], "warm_target":
-                                w["k"], "per_request": PER_REQ}
-                               for ch in chains for w in ch["waves"]
-                               for c in w["cells"]], chains)
-    assert cost["cold_rows"] == 10 + 6 + 0 + 10 + 54 + 31 + 33
-    assert cost["purges"] == 3 < cost["naive_purges"] == 4
-    assert cost["l3_clears"] == len(clears)
-
-
 def test_plan_repeats_follow_the_wave_type():
-    """Fully served waves repeat in place (same state, so they sample
-    wave-to-wave noise); a wave with cold rows must redo reset + warm, since
-    its own first run made those rows warm."""
-    fs = cs.plan_chains(_plan_args(concurrency=[4], profiles=["device"],
-                                   repeats=2), "s")
-    assert fs[0]["waves"][0]["in_place"] is True
-    assert fs[0]["waves"][0]["redos"] == []
-    # reset + one warm chunk + L3 clear (device has no storage) + wave
-    assert len(cs._flatten(fs)) == 4
-
-    bt = cs.plan_chains(_plan_args(concurrency=[64], profiles=["device"],
-                                   repeats=2), "s")
-    w = bt[0]["waves"][0]
+    """A single-shot wave (K=0) has cold rows, so a repeat must redo the
+    reset + wave; there are no warm rows to redo."""
+    fs = cs.plan_chains(_plan_args(concurrency=[4], repeats=2), "s")
+    w = fs[0]["waves"][0]
     assert w["in_place"] is False and len(w["redos"]) == 1
     unit = w["redos"][0]
     assert [x["kind"] for x in [unit["purge"]] + unit["warms"]
-           + [unit["wave"]]] == ["control", "warm", "warm", "measure"]
-    assert [x["n"] for x in unit["warms"]] == [8, 2]      # K(hbm)=10
-    labels = [x["label"] for ch in bt for w in ch["waves"]
+            + [unit["wave"]]] == ["control", "measure"]
+    labels = [x["label"] for ch in fs for w in ch["waves"]
               for x in ([w["step"]] + [u["purge"] for u in w["redos"]]
                         + [x2 for u in w["redos"]
                            for x2 in u["warms"] + [u["wave"]]])]
@@ -301,12 +215,10 @@ def test_plan_descending_order_is_never_planned():
 def test_hits_and_beyond_classify_tiers():
     m = {"tier_counts": {"device": 3, "host": 2, "storage": 1, "miss": 4},
          "requests": 10}
-    assert cs._hits(m, "device") == 3
-    assert cs._hits(m, "device+host") == 5
-    assert cs._hits(m, "device+host+storage") == 6
-    assert cs._beyond(m, "device") == 3      # host+storage were unreachable
-    assert cs._beyond(m, "device+host") == 1
-    assert cs._beyond(m, "device+host+storage") == 0
+    assert cs._hits(m, "live") == 6        # every tier counts as a hit
+    assert cs._hits(m, "nocache") == 0     # nothing may be cached
+    assert cs._beyond(m, "live") == 0
+    assert cs._beyond(m, "nocache") == 6   # any hit is contamination
 
 
 def test_parse_measurement_reads_samples_and_attributions(tmp_path,
@@ -771,13 +683,12 @@ def _warm_file(runs, stamp, wid, cid, off, turn=1, n=8, hits=0):
         json.dumps(doc), encoding="utf-8")
 
 
-def _salv_args(flat=True, profiles=("live",)):
+def _salv_args(profiles=("live",)):
     class _S:
         pass
     a = _S()
     a.endpoint = "http://e"
     a.config = None
-    a.flat = flat
     a.safety = 0.9
     a.capacity = None
     a.turns = 2
@@ -864,7 +775,7 @@ def test_resume_accepts_multi_round_prompt_lengths(tmp_path, monkeypatch):
                   "measure": {"requests": 1, "prompt_tokens": 16513,
                               "ttft_mean_ms": 1.0}}}
     doc = {"schema": cs.SCHEMA, "stamp": "S", "endpoint": "http://e",
-           "flat": True, "safety": 0.9, "version": "0.5.20",
+           "safety": 0.9, "version": "0.5.20",
            "capacities": {"device_tokens": 262144.0, "host_tokens": 524352.0,
                           "storage_tokens": None},
            "cells": rows}
@@ -895,7 +806,6 @@ def test_checkpoint_run_writes_partial_json_per_chain(tmp_path, monkeypatch):
 
 # ------------------------------------------------- replay conversation ----
 def _replay_plan(**kw):
-    kw.setdefault("flat", True)
     kw.setdefault("turns", 2)
     kw.setdefault("continuation", "replay")
     kw.setdefault("profiles", ["live"])
@@ -988,7 +898,7 @@ def test_rendering_a_migrated_file_relative_does_not_delete_it(
            "per_request_tokens": PER_REQ, "safety": 0.9, "settle": 5,
            "grace": 30, "warm_chunk": 8, "warm_cap": None,
            "capacity_override": None, "concurrency": [1],
-           "profiles": ["device"], "mode": "scenario",
+           "profiles": ["live"], "mode": "scenario",
            "scenario_set": ["coding-t2"],
            "workloads": {"coding-t2": {"id": "coding-t2",
                                        "scenario": "coding",
@@ -997,7 +907,7 @@ def test_rendering_a_migrated_file_relative_does_not_delete_it(
                                        "turns": 2}},
            "cells": {c["cell"]: dict(c, workload="coding-t2")
                      for c in _cells()
-                     if c["conc"] == 1 and c.get("profile") == "device"}}
+                     if c["conc"] == 1 and c.get("profile") == "live"}}
     jp = tmp_path / "e2e-capacity-REL-coding-t2.json"
     jp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     rel = Path(jp.name)                # same file, spelled relative
@@ -1048,7 +958,7 @@ def test_M_plus_N_combo_lives_in_every_file_name(tmp_path, monkeypatch):
 
 def test_resume_and_render_refuse_split_files(tmp_path):
     doc = {"schema": cs.SCHEMA, "stamp": "S", "endpoint": "http://e",
-           "flat": True, "safety": 0.9, "turns": 2,
+           "safety": 0.9, "turns": 2,
            "continuation": "replay", "split_of": "e2e-capacity-S",
            "capacities": {"device_tokens": 262144.0,
                           "host_tokens": 524352.0,
@@ -1167,7 +1077,7 @@ def test_record_rounds_alternate_entry_direction():
 
 
 def test_replay_chain_prices_only_the_frontier_growth():
-    args = _plan_args(flat=True, turns=2, continuation="replay",
+    args = _plan_args(turns=2, continuation="replay",
                       profiles=["live"], concurrency=[1, 4, 8])
     for wl in args.workloads.values():
         wl["turns"] = 2
@@ -1181,7 +1091,7 @@ def test_replay_chain_prices_only_the_frontier_growth():
 
 
 def test_dataset_flat_keeps_the_legacy_per_cell_reset():
-    args = _plan_args(flat=True, turns=2, continuation="dataset",
+    args = _plan_args(turns=2, continuation="dataset",
                       profiles=["live"], concurrency=[1, 4])
     chains = cs.plan_chains(args, "s")
     assert all(not ch.get("flat_conv") for ch in chains)
@@ -1203,7 +1113,7 @@ def test_replay_hit_material_is_one_generation_deeper():
 
 def test_resume_refuses_to_mix_replay_and_dataset_continuation(tmp_path):
     doc = {"schema": cs.SCHEMA, "stamp": "S", "endpoint": "http://e",
-           "flat": True, "safety": 0.9, "turns": 2,
+           "safety": 0.9, "turns": 2,
            "capacities": {"device_tokens": 262144.0, "host_tokens": 524352.0,
                           "storage_tokens": None, "version": "0.5.20"},
            "cells": {"c": {"cell": "c", "profile": "live", "conc": 1,
@@ -1323,7 +1233,7 @@ def test_render_only_upgrades_pre_workload_json(tmp_path, monkeypatch):
            "per_request_tokens": PER_REQ, "safety": 0.9, "settle": 5,
            "grace": 30, "warm_chunk": 8, "warm_cap": None,
            "capacity_override": None, "concurrency": [1, 8, 64],
-           "profiles": ["device", "device+host", "device+host+storage"],
+           "profiles": ["live"],
            "scenarios": {"coding": {"label": "编程 (Coding)",
                                     "prompt": 56000, "decode": 700}},
            "cells": cells}
@@ -1333,7 +1243,7 @@ def test_render_only_upgrades_pre_workload_json(tmp_path, monkeypatch):
     out = next(tmp_path.glob("e2e-capacity-OLD-*.json"))
     assert not jp.exists()     # legacy bundle superseded by scenario files
     md = _md_of(out)
-    assert "≤ 8" in md and "10/64" in md          # real values, not dashes
+    assert "≤ 64" in md and "64/64" in md         # real values, not dashes
     assert "|---|---|---|---|" in md               # tier table well formed
 
 
@@ -1483,8 +1393,8 @@ def test_report_tables_are_faceted_per_workload(tmp_path, monkeypatch):
     md = cs.render_markdown(args, "S", cells, {})
     assert md.count("#### 编程 (Coding)") >= 3      # §1..§4 sub-tables
     assert "智能体 (Agent)" in md
-    assert md.count("结论（") == 2                  # one verdict per workload
-    assert "| 工作负载 | 部署 |" in md              # §0 grows the column
+    assert md.count("**实测**：") == 2              # one verdict per workload
+    assert "| 工作负载 | 可全服务的并发 |" in md     # §0 grows the column
 
 
 def test_report_documents_the_chain_strategy(tmp_path, monkeypatch):
@@ -1608,8 +1518,8 @@ def test_report_annotates_unmatchable_without_hiding_data(tmp_path,
     args = _render_args()
     args.unmatchable = {"coding": 8192}
     md = cs.render_markdown(args, "S", _cells(), {})
-    assert "注意（不可命中负载）" in md
-    assert "三层皆不可命中" in md
+    assert "**注意**：" in md
+    assert "即使多轮也命中不了" in md
     # the six trends are numbered in the order the report presents them
     heads = ["## 1. 一、总 tokens/s 随并发",
              "## 2. 二、prefill tokens/s 随并发",
@@ -1621,8 +1531,8 @@ def test_report_annotates_unmatchable_without_hiding_data(tmp_path,
     assert pos == sorted(pos)                 # exactly this order
     # absent the condition, no note is printed
     args.unmatchable = {}
-    assert "注意（不可命中负载）" not in cs.render_markdown(args, "S",
-                                                          _cells(), {})
+    assert "能被命中的前缀不超过一个 prefill chunk" not in cs.render_markdown(
+        args, "S", _cells(), {})
 
 
 def test_render_only_backfills_geometry_from_analysis_files(tmp_path,
@@ -1637,9 +1547,9 @@ def test_render_only_backfills_geometry_from_analysis_files(tmp_path,
     ap = tmp_path / "runs" / "kvpress-x.analysis.json"
     ap.write_text(json.dumps({"detection": {"server_info": {
         "chunked_prefill_size": 8192, "page_size": 64}}}), encoding="utf-8")
-    cells = {"len8192-hbm-x": {
-        "cell": "device-len8192xc1xd80", "scenario": None,
-        "workload": "len8192xd80", "profile": "device", "conc": 1,
+    cells = {"len8192-live-x": {
+        "cell": "live-len8192xc1xd80", "scenario": None,
+        "workload": "len8192xd80", "profile": "live", "conc": 1,
         "warm_target": 1, "warm_runs": [], "hits": 0, "nohit": 1,
         "beyond": 0, "false_hits": [], "unproven": 0, "all_served": False,
         "measure": {"requests": 1, "ok": 1, "prompt_tokens": 8192,
@@ -1652,7 +1562,7 @@ def test_render_only_backfills_geometry_from_analysis_files(tmp_path,
            "capacity_source": "saved", "per_request_tokens": 8272,
            "safety": 0.9, "settle": 5, "grace": 30, "warm_chunk": 8,
            "warm_cap": None, "capacity_override": None,
-           "concurrency": [1], "profiles": ["device"],
+           "concurrency": [1], "profiles": ["live"],
            "mode": "manual",
            "workloads": {"len8192xd80": {"id": "len8192xd80",
                                          "scenario": None,
@@ -1664,41 +1574,33 @@ def test_render_only_backfills_geometry_from_analysis_files(tmp_path,
     assert cs.render_only(jp) == 0
     out = next(tmp_path.glob("e2e-capacity-GEO-*.json"))
     md = _md_of(out)
-    assert "注意（不可命中负载）" in md
+    assert "**注意**：" in md
 
 
 # ----------------------------------------------------------------- report ---
 def _cells():
     cells = []
-    for profile in cs.AVAILABLE_PROFILES:
-        for conc in (1, 8, 64):
-            hits = {"device": 1, "device+host": 1,
-                    "device+host+storage": 1}[profile] if conc == 1 else \
-                {"device": 10, "device+host": 31,
-                 "device+host+storage": 64}[profile]
-            cells.append({
-                "cell": "coding-%s-len56000xc%dxd700" % (profile, conc),
-                "scenario": "coding", "workload": "coding",
-                "profile": profile, "conc": conc,
-                "warm_target": conc
-                if profile == "device+host+storage" else min(hits, conc),
-                "warm_runs": [], "hits": hits, "nohit": max(0, conc - hits),
-                "beyond": 0, "all_served": hits >= conc,
-                "measure": {"requests": conc, "ok": conc,
-                            "ttft_mean_ms": 220.0 if hits >= conc else 21000.0,
-                            "ttft_p95_ms": 260.0 if hits >= conc else 40000.0,
-                            "wall_mean_ms": 8000.0 if hits >= conc else 50000.0,
-                            "wall_s": 12.0 if hits >= conc else 300.0,
-                            "wall_span_ms": (12000.0 if hits >= conc
-                                             else 300000.0),
-                            "decode_tps_mean": 80.0, "agg_tps": 150.0,
-                            "prefill_tps_wall": 4000.0,
-                            "decode_tps_wall": 900.0,
-                            "tpot_mean_ms": 12.0 if hits >= conc else 30.0,
-                            "tier_counts": {"device": hits}
-                            if hits else {},
-                            "analysis_path": "runs/x.analysis.json"},
-            })
+    for conc in (1, 8, 64):
+        cells.append({
+            "cell": "coding-live-len56000xc%xd700" % conc,
+            "scenario": "coding", "workload": "coding",
+            "profile": "live", "conc": conc,
+            "warm_target": conc,
+            "warm_runs": [], "hits": conc, "nohit": 0,
+            "beyond": 0, "all_served": True,
+            "measure": {"requests": conc, "ok": conc,
+                        "ttft_mean_ms": 220.0,
+                        "ttft_p95_ms": 260.0,
+                        "wall_mean_ms": 8000.0,
+                        "wall_s": 12.0,
+                        "wall_span_ms": 12000.0,
+                        "decode_tps_mean": 80.0, "agg_tps": 150.0,
+                        "prefill_tps_wall": 4000.0,
+                        "decode_tps_wall": 900.0,
+                        "tpot_mean_ms": 12.0,
+                        "tier_counts": {"device": conc},
+                        "analysis_path": "runs/x.analysis.json"},
+        })
     return cells
 
 
@@ -1712,7 +1614,7 @@ def _render_args():
                               "decode": 700}}
     a.mode = "scenario"
     a.scenario_prompt, a.scenario_decode = 56000, 700
-    a.profiles = list(cs.AVAILABLE_PROFILES)
+    a.profiles = ["live"]
     a.concurrency = [1, 8, 64]
     a.settle, a.grace, a.warm_chunk = 5, 15, 8
     a.warm_cap = None
@@ -1730,9 +1632,8 @@ def test_render_markdown_has_verdict_and_tables(tmp_path, monkeypatch):
     assert "charts-capacity/S/span-vs-conc.svg" in charts
     assert (tmp_path / "charts-capacity" / "S" / "hits-vs-conc.svg").is_file()
     md = cs.render_markdown(args, "S", cells, charts)
-    assert "## 0. 速览" in md
-    assert "结论：" in md
-    assert "仅 HBM" in md and "HBM + L2 + L3（全开）" in md
+    assert "## 0. 速览：实测汇总" in md
+    assert "**实测**：" in md and "个并发档全部实测" in md
     assert "## 1. 一、总 tokens/s 随并发" in md
     assert "## 6. 六、完成所有请求的时间随并发" in md
     assert "## 7. 七、可服务并发与命中" in md
@@ -1740,8 +1641,8 @@ def test_render_markdown_has_verdict_and_tables(tmp_path, monkeypatch):
     assert "charts-capacity/S/ttft-vs-conc.svg" in md
     assert "charts-capacity/S/span-vs-conc.svg" in md
     assert "整波完成" in md and "完成所有请求的时间" in md
-    # the verdict names the largest fully-served concurrency per profile
-    assert "c8" in md and "c64" in md
+    # the summary names the largest fully-served concurrency for the curve
+    assert "≤ 64" in md
 
 
 def vw_catalogue_name():
@@ -1964,11 +1865,11 @@ def test_legacy_runs_are_described_as_unchained(tmp_path, monkeypatch):
 
 
 def test_chain_ids_match_the_chain_that_owns_them():
-    """Labels embed the chain id; an inherited wave must carry its OWN
-    chain's id, or two chains could write the same analysis filename."""
-    args = _plan_args(concurrency=[16, 64], profiles=["device", "device+host"])
+    """Labels embed the chain id; every step of a chain must carry its OWN
+    id, or two chains could write the same analysis filename."""
+    args = _plan_args(concurrency=[16, 64], profiles=["live"])
     chains = cs.plan_chains(args, "s")
-    assert len(chains) == 3
+    assert len(chains) == 2                      # one chain per concurrency
     steps = cs._flatten(chains)
     for ch in chains:
         own = [s["label"] for s in steps if s.get("chain") == ch["id"]]
@@ -1977,9 +1878,8 @@ def test_chain_ids_match_the_chain_that_owns_them():
             assert "-%s-" % ch["id"] in lbl, lbl      # id agrees with the label
     labels = [s["label"] for s in steps]
     assert len(labels) == len(set(labels)), "chain ids must not collide"
-    # the inherited wave of ch0 keeps ch0's prefix, not ch1's
-    w16 = chains[0]["waves"][1]
-    assert w16["inherited"] and w16["step"]["label"].count("ch1") == 0
+    # single-shot K=0: every chain opens with its own purge, nothing inherits
+    assert all(not w["inherited"] for ch in chains for w in ch["waves"])
 
 
 # ------------------------------------------------------------------ flat mode --
@@ -1991,8 +1891,8 @@ def test_parse_cell_rejects_unknown_profiles():
     assert cs.parse_cell("coding-live-len56000xc8xd700")[1] == "live"
 
 
-def test_flat_mode_collapses_the_axis(tmp_path, monkeypatch, capsys):
-    """--no-tiers with --turns 1: no K, no warm phase, one cold reset per cell
+def test_single_shot_plan_has_no_warm_axis(tmp_path, monkeypatch, capsys):
+    """--turns 1: no K, no warm phase, one cold reset per cell
     (K >= M only holds when nothing has been touched), one live deployment."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
@@ -2006,7 +1906,7 @@ def test_flat_mode_collapses_the_axis(tmp_path, monkeypatch, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "live" in cs.PROFILES
-    assert "形态：直跑（默认）" in out
+    assert "形态：不折算 K、不预热" in out
     assert "冷重置 2 次" in out                # nothing can be inherited
     assert "增量预热 0 行" in out
     assert "warm=0" in out
@@ -2031,13 +1931,14 @@ def _write_run(tmp_path, name, concs, prompt, ttft0, flat=True, label="",
                         "tier_counts": {"miss": c},
                         "analysis_path": "runs/x.analysis.json"}}
     doc = {"schema": cs.SCHEMA, "stamp": name, "endpoint": endpoint,
-           "engine": "sglang", "version": "0.5.20", "flat": flat,
+           "engine": "sglang", "version": "0.5.20",
+           **({} if flat else {"flat": False}),
            "label": label, "cells": cells,
            "capacities": dict(caps if caps is not None else CAPS),
            "safety": safety, "capacity_override": None, "settle": 5,
            "grace": 30, "warm_chunk": 8, "warm_cap": None,
            "generated_at": "2026-12-08T14:45:41",
-           "profiles": ["live"] if flat else list(cs.PROFILE_ORDER),
+           "profiles": ["live"] if flat else ["device", "device+host"],
            "workloads": {wid: {"id": wid, "scenario": None, "label": "自定义 %d×1 tok" % prompt,
                                "prompt": prompt, "decode": 1}}}
     (tmp_path / ("e2e-capacity-%s.json" % name)).write_text(
@@ -2059,9 +1960,9 @@ def test_centre_lists_compare_reports(tmp_path):
     assert "hicache 对照" in rows[0]["detail"]
 
 
-def test_flat_run_reports_without_tier_claims(tmp_path, monkeypatch):
-    """The flat report must not borrow the tier narrative: no K, no capacity
-    derivation, no chain ledger -- and a verdict that only states what the
+def test_live_run_reports_without_tier_claims(tmp_path, monkeypatch):
+    """The live report makes no tier claim: no K, no capacity
+    derivation -- and a verdict that only states what the
     waves measured."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
@@ -2080,26 +1981,24 @@ def test_flat_run_reports_without_tier_claims(tmp_path, monkeypatch):
                   "--scenario", "coding", "--concurrency", "1,4"])
     assert rc == 0
     md = _md_of(next(tmp_path.glob("e2e-capacity-*.json")))
-    assert "直跑模式（默认）" in md
-    # flat = one deployment: no 部署 / K columns, no repeated label
+    # one live curve: no deployment columns, no old axis spellings
     assert "—（不分层，不预热）" not in md
     assert "| 并发 | 实测（命中/请求） |" in md
     assert "当前部署" not in md
     assert "引擎现状（仅作记录" in md
-    assert "**直跑**" in md                        # flat verdict
+    assert "直跑" not in md                         # retired mode word
     assert "容量推算依据" not in md               # no tier claim made
     assert "执行策略：**replay 链**" in md        # one purge serves the ladder
     doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json")
                           ).read_text(encoding="utf-8"))
-    assert doc["flat"] is True and doc["profiles"] == ["live"]
+    assert "flat" not in doc and doc["profiles"] == ["live"]
     assert doc["continuation"] == "replay"
 
 
 def test_legacy_payloads_normalise_to_the_current_vocabulary(tmp_path,
                                                              monkeypatch):
     """Old runs stored hbm/l2/l3.  Re-rendering them must map onto the current
-    deployment keys instead of crashing on a KeyError, and the cumulative l3
-    rows must land on the full-open line."""
+    vocabulary (everything lands on the one live curve) instead of crashing."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     cell = "coding-hbm-len56000xc1xd700"
@@ -2127,11 +2026,11 @@ def test_legacy_payloads_normalise_to_the_current_vocabulary(tmp_path,
     assert cs.render_only(jp) == 0
     out = next(tmp_path.glob("e2e-capacity-OLDV-*.json"))
     md = _md_of(out)
-    assert "仅 HBM" in md and "KeyError" not in md
-    args = cs._args_from_doc(doc)
-    assert args.profiles == ["device", "device+host",
-                             "device+host+storage"]   # legacy l2/l3 mapped
-    assert cs.parse_cell(cell)[1] == "device"
+    assert "KeyError" not in md and "实测曲线" in md
+    normalised = json.loads(out.read_text(encoding="utf-8"))
+    args = cs._args_from_doc(normalised)
+    assert args.profiles == ["live"]      # every legacy name collapses here
+    assert cs.parse_cell(cell)[1] == "live"
 
 
 # ------------------------------------------------------------- resume --
@@ -2222,15 +2121,18 @@ def test_resume_refuses_a_changed_regime(tmp_path, monkeypatch, capsys):
     assert "host_tokens" in capsys.readouterr().err
 
 
-def test_resume_refuses_mixing_flat_with_tiered(tmp_path, monkeypatch,
-                                                capsys):
+def test_resume_refuses_a_retired_ladder_run(tmp_path, monkeypatch,
+                                             capsys):
+    """A payload written under the retired deployment ladder (flat is False)
+    cannot be resumed at all -- its cells belong to a dead experiment shape."""
     _resume_args(monkeypatch, tmp_path)
-    flat = _write_run(tmp_path, "FLAT1", [1, 2], 16385, 100.0, flat=False)
+    old = _write_run(tmp_path, "FLAT1", [1, 2], 16385, 100.0, flat=False)
     capsys.readouterr()
     with pytest.raises(SystemExit):
-        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(flat), "--prompt-tokens", "16385",
+        cs.main(["--endpoint", "http://ai4090:30000", "--resume", str(old),
+                 "--prompt-tokens", "16385",
                  "--decode-tokens", "1", "--concurrency", "1,2,4"])
-    assert "形态" in capsys.readouterr().err
+    assert "旧版运行（已退役的部署梯子时代），不能续跑" in capsys.readouterr().err
 
 
 def test_resume_refuses_to_mix_warmed_and_no_warmup(tmp_path, monkeypatch,
@@ -2385,7 +2287,7 @@ def test_resume_in_flat_mode_fills_a_single_hole(tmp_path, monkeypatch,
     assert rc == 0
     out = capsys.readouterr().out
     assert "沿用已有 3 格（不重跑），本次待跑 1 格" in out
-    assert "形态：直跑（默认）" in out
+    assert "# 形态：" in out
     assert "冷尾 8 行" in out                  # the one new wave, own reset
     assert "warm=1 " not in out and "warm=2 " not in out
 
@@ -2433,10 +2335,10 @@ def test_legacy_cumulative_rows_land_on_the_reference_line(tmp_path,
     assert cs.render_only(jp) == 0
     out = next(tmp_path.glob("e2e-capacity-OLDL3-*.json"))
     md = _md_of(out)
-    assert "HBM + L2 + L3（全开）" in md
+    assert "device×3,host×5" in md
     # cumulative legacy rows may never be presented as the no-L2 deployment
     assert "HBM + L3（device+storage）" not in md
-    assert "HBM + L2 + L3（全开）" in md
+    assert "device×3,host×5" in md
     assert "是折算线" not in md and "（折算）" not in md
 
 
@@ -2454,21 +2356,19 @@ def _comps(*specs):
     return [{"device": d, "host": h, "storage": s} for d, h, s in specs]
 
 
-def test_mixed_rows_count_as_hits_only_for_deployments_that_have_both_tiers():
+def test_mixed_rows_count_as_hits_for_the_live_curve():
+    """One curve against the engine as it stands: every tier -- including a
+    device/host stitched row -- is a legitimate hit, and nothing is beyond."""
     m = {"requests": 3, "tier_counts": {"device": 1, "mixed": 2},
          "row_components": _comps((500, 0, 0), (250, 250, 0), (0, 500, 0))}
-    assert cs._hits(m, "device") == 1          # page from host is not servable
-    assert cs._hits(m, "device+host") == 3            # device+host both available
-    assert cs._hits(m, "device+host+storage") == 3         # ...and so is everything deeper
-    assert cs._beyond(m, "device") == 2        # the two stitched rows spill
-    assert cs._beyond(m, "device+host") == 0
-    assert cs._multi_tier_rows(m) == 1
+    assert cs._hits(m, "live") == 3            # every tier counts as a hit
+    assert cs._beyond(m, "live") == 0          # no deployment can spill deeper
+    assert cs._multi_tier_rows(m) == 1         # the evidence still records it
 
 
-def test_mixed_without_the_split_falls_back_to_a_documented_approximation():
+def test_mixed_without_the_split_still_counts_for_live():
     legacy = {"requests": 2, "tier_counts": {"device": 1, "mixed": 1}}
-    assert cs._hits(legacy, "device") == 1     # cannot claim the mixed row
-    assert cs._hits(legacy, "device+host") == 2       # multi-tier deployment: likely ok
+    assert cs._hits(legacy, "live") == 2
 
 
 def test_backfill_evidence_recovers_the_split_and_recounts(tmp_path,
@@ -2483,18 +2383,17 @@ def test_backfill_evidence_recovers_the_split_and_recounts(tmp_path,
     result.write_text(json.dumps({"samples": [{"ttft_ms": 100.0},
                                               {"ttft_ms": 200.0}]}),
                       encoding="utf-8")
-    doc = {"cells": {"device-len512xc2xd1": {
-        "cell": "device-len512xc2xd1", "profile": "device", "conc": 2, "hits": 1,
+    doc = {"cells": {"live-len512xc2xd1": {
+        "cell": "live-len512xc2xd1", "profile": "live", "conc": 2, "hits": 1,
         "beyond": 0, "nohit": 1, "all_served": False,
         "measure": {"requests": 2, "tiers": ["device", "mixed"],
                     "tier_counts": {"device": 1, "mixed": 1},
                     "analysis_path": str(analysis),
                     "result_path": str(result)}}}}
-    assert cs.backfill_evidence(doc) == 1          # beyond 0 -> 1 (host spill)
-    assert doc["cells"]["device-len512xc2xd1"]["hits"] == 1
-    doc["cells"]["device-len512xc2xd1"]["profile"] = "device+host"
-    assert cs.backfill_evidence(doc) == 1          # host: now 2/2
-    row = doc["cells"]["device-len512xc2xd1"]
+    # the live curve counts every tier as a hit: the stale hits=1/nohit=1
+    # recount to 2/0 from the analysis evidence, and row TTFTs are recovered
+    assert cs.backfill_evidence(doc) == 1
+    row = doc["cells"]["live-len512xc2xd1"]
     assert row["hits"] == 2 and row["all_served"] is True
     assert row["measure"]["row_ttft"] == [100.0, 200.0]
 
@@ -2546,58 +2445,42 @@ def test_render_only_writes_the_recounted_payload_back(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------- deployment vocabulary --
-def test_each_deployment_is_hbm_plus_its_own_tiers():
-    assert cs.PROFILES["device"]["tiers"] == ("device",)
-    assert cs.PROFILES["device"]["missing"] == ("host", "storage")
-    assert cs.PROFILES["device+host"]["tiers"] == ("device", "host")
-    assert cs.PROFILES["device+host"]["missing"] == ("storage",)
-    assert cs.PROFILES["device+host+storage"]["tiers"] == (
-        "device", "host", "storage")
-    assert cs.PROFILES["device+host+storage"]["missing"] == ()
-    # HBM is never optional, so no deployment starts without it -- except the
-    # full-recompute reference line, which has no cache at all on purpose
-    assert all("device" in p["tiers"] for k, p in cs.PROFILES.items()
-               if k != "nocache")
+def test_profiles_are_live_plus_the_nocache_reference():
+    # exactly two profiles: the as-is curve (all tiers count) and the zero line
+    assert set(cs.PROFILES) == {"live", "nocache"}
+    assert cs.PROFILES["live"]["tiers"] == ("device", "host", "storage")
+    assert cs.PROFILES["live"]["budget"] == ("device", "host", "storage")
+    assert cs.PROFILES["live"]["label"] == ""       # one curve: no label noise
+    # the full-recompute reference has no cache at all on purpose
     assert cs.PROFILES["nocache"]["tiers"] == ()
     assert cs.PROFILES["nocache"]["budget"] == ()
-    assert cs.AVAILABLE_PROFILES == ["device", "device+host",
-                                     "device+host+storage"]
+    assert cs.PROFILES["nocache"]["label"] == "无 KV 缓存（全重算基准）"
+    # no separate ladder vocabulary is advertised any more
+    assert not hasattr(cs, "AVAILABLE_PROFILES")
 
 
-def test_cell_names_map_bare_tier_tokens_to_the_cumulative_line():
-    # stored names: bare l3 / storage always meant "everything on"
-    assert cs.parse_cell("coding-l3-len56000xc8xd700")[1] == \
-        "device+host+storage"
-    assert cs.parse_cell("coding-storage-len56000xc8xd700")[1] == \
-        "device+host+storage"
-    assert cs.parse_cell("coding-device+host-len56000xc8xd700")[1] == \
-        "device+host"
-    assert cs.parse_cell("coding-device+host+storage-len56000xc8xd700")[1] == \
-        "device+host+storage"
+def test_legacy_cell_names_map_onto_the_live_line():
+    # stored names: every retired deployment token maps onto live
+    assert cs.parse_cell("coding-l3-len56000xc8xd700")[1] == "live"
+    assert cs.parse_cell("coding-storage-len56000xc8xd700")[1] == "live"
+    assert cs.parse_cell("coding-device+host-len56000xc8xd700")[1] == "live"
+    assert cs.parse_cell("coding-device-len56000xc8xd700")[1] == "live"
+    assert cs.parse_cell("coding-nocache-len56000xc8xd700")[1] == "nocache"
 
 
-def test_section5_says_how_each_line_is_isolated_and_what_leaks(
-        tmp_path, monkeypatch):
+def test_section5_says_how_the_run_is_isolated(tmp_path, monkeypatch):
+    """The per-line isolation narrative is gone with the ladder, but §5 still
+    documents the cold reset protocol itself (and its self-healing retry)."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     args = _render_args()
     args.l3_clears, args.l3_clear_failures = 5, 1
     cells = _cells()
-    for c in cells:
-        if c["profile"] == "device":
-            c["beyond"] = 3                       # three rows rescued by L2
     md = cs.render_markdown(args, "S", cells, {})
-    assert "每档部署怎么保证物理干净" in md
-    assert "drop_cache --include-storage" in md
-    assert "从未执行过的新请求补齐" in md           # the C-K fresh rows
-    assert "只清 host" in md and "device+storage" in md
-    assert "本场共 **9 行**由本部署不该有的层代劳" in md   # 3 × 3 cells
-    # §6 names the leaking rows per cell rather than hiding them
-    assert "3 行由本部署没有的层代劳" in md
-    # and it says what was done about L3 for the lines that must not see it
-    assert "每次测量波前把 L3 清空" in md
-    assert "clear_storage" in md and "执行 5 次" in md
-    assert "失败 1 次" in md
+    assert "## 9. 九、证据链" in md
+    assert "drop_cache" in md and "冷重置自愈" in md
+    # retired per-deployment leak narrative
+    assert "只清 host" not in md and "device+storage" not in md
 
 
 def test_custom_scenario_plus_and_legacy_dash_are_the_same_workload():
@@ -2849,7 +2732,6 @@ def test_flat_two_turn_cell_warms_itself_then_measures_the_grown_prefix(
     arrives with a prefix the earlier round just grew."""
     a = _plan_args(workloads={"len8193xd128-t2": _convo()}, profiles=["live"],
                    concurrency=[4], turns=2)
-    a.flat = True
     steps = cs.build_steps(a, "S")
     assert [s["kind"] for s in steps] == ["control", "warm", "measure"]
     warm, meas = steps[1], steps[2]
@@ -2880,25 +2762,27 @@ def test_flat_two_turn_cell_warms_itself_then_measures_the_grown_prefix(
 def test_flat_one_turn_cell_is_still_the_historic_single_shot():
     a = _plan_args(workloads={"len8193xd128": _convo(turns=1)},
                    profiles=["live"], concurrency=[4], turns=1)
-    a.flat = True
     steps = cs.build_steps(a, "S")
     assert [s["kind"] for s in steps] == ["control", "measure"]
     assert "prompt_tokens" not in steps[1] and "turn" not in steps[1]
     assert not steps[1]["cell"].endswith("t1")
 
 
-def test_tiered_rounds_shrink_the_warm_budget():
-    """K = capacity ÷ what a row occupies.  A second round adds its own decode
-    length, so fewer conversations fit and the warm count goes down."""
+def test_rounds_grow_the_row_footprint():
+    """Capacity is divided by what a row OCCUPIES (row_footprint).  A second
+    round adds its own decode length, so a conversation row is bigger than a
+    single-shot row.  (The retired ladder translated that into a smaller K;
+    the live plan no longer folds capacity into K at all.)"""
     one = _plan_args(workloads={"len8193xd128": _convo(turns=1)},
-                     profiles=["device"], concurrency=[128], turns=1)
+                     profiles=["live"], concurrency=[128], turns=1)
     two = _plan_args(workloads={"len8193xd128-t2": _convo()},
-                     profiles=["device"], concurrency=[128], turns=2)
-    k1 = [w["k"] for ch in cs.plan_chains(one, "S") for w in ch["waves"]][0]
-    k2 = [w["k"] for ch in cs.plan_chains(two, "S") for w in ch["waves"]][0]
-    assert k1 == int(656768 * 0.9) // 8321
-    assert k2 == int(656768 * 0.9) // 8449
-    assert k2 < k1
+                     profiles=["live"], concurrency=[128], turns=2)
+    f1 = cs.row_footprint(one.workloads["len8193xd128"])
+    f2 = cs.row_footprint(two.workloads["len8193xd128-t2"])
+    assert f1 == 8321 and f2 == 8449
+    # the planned waves stop folding the old capacity budget into K
+    assert [w["k"] for ch in cs.plan_chains(one, "S") for w in ch["waves"]] \
+        == [0]                                   # single-shot: K = 0
 
 
 def test_two_rounds_cost_about_twice_the_work():
@@ -2906,8 +2790,6 @@ def test_two_rounds_cost_about_twice_the_work():
                      profiles=["live"], concurrency=[8], turns=1)
     two = _plan_args(workloads={"len8193xd128-t2": _convo()},
                      profiles=["live"], concurrency=[8], turns=2)
-    for a in (one, two):
-        a.flat = True
     t1 = cs.plan_cost(one, [], cs.plan_chains(one, "S"))
     t2 = cs.plan_cost(two, [], cs.plan_chains(two, "S"))
     w1, w2 = t1["cold_tokens"] + t1["hit_tokens"], t2["cold_tokens"] + t2["hit_tokens"]
@@ -2947,7 +2829,7 @@ def test_new_prompt_tokens_shape_the_three_segment_chain():
     """--new-prompt-tokens L: every recorded round keeps the dataset slice
     at M, its prompt grows M+(t-1)*(N+L), and the runner is told to
     interleave L fresh tokens between the replayed answers."""
-    args = _plan_args(flat=True, turns=3, continuation="replay",
+    args = _plan_args(turns=3, continuation="replay",
                       profiles=["live"], concurrency=[4],
                       new_prompt_tokens=256)
     for wl in args.workloads.values():
@@ -3079,7 +2961,6 @@ def test_section5_explains_the_conversation_and_its_bias(tmp_path, monkeypatch):
     assert "M+(K-2)N" in md                      # what may hit at all
     assert "比真对话保守一个 N" in md             # and which way it errs
     args.continuation = "replay"
-    args.flat = True                             # replay exists only flat
     md = cs.render_markdown(args, "S", _cells(), {})
     assert "引擎上一轮实际回吐的那 N 个" in md      # replay: the engine's own answer
     assert "return_token_ids" in md              # ids really came from the wire
@@ -3110,7 +2991,7 @@ def test_only_the_first_round_is_a_first_touch(tmp_path, monkeypatch):
     assert meas["prompt_tokens"] == 8193 + 2 * 128
 
 
-def test_flat_two_turn_run_end_to_end(tmp_path, monkeypatch):
+def test_replay_two_turn_run_end_to_end(tmp_path, monkeypatch):
     """Whole path with a faked engine: purge, round 1 at M, recorded round 2 at
     M+N, and a report that says so.  Also proves the progress ledger counts the
     extra warm waves."""
@@ -3141,7 +3022,7 @@ def test_flat_two_turn_run_end_to_end(tmp_path, monkeypatch):
                     ("measure", 2, 8321, True, 8193)]
     js = sorted(tmp_path.glob("e2e-capacity-*.json"))[-1]
     doc = json.loads(js.read_text(encoding="utf-8"))
-    assert doc["turns"] == 2 and doc["flat"] is True
+    assert doc["turns"] == 2 and "flat" not in doc
     cells = sorted(doc["cells"].values(), key=lambda c: c["conc"])
     # each cell warmed exactly its own rows, and the recorded round hit them
     assert [c["warm_target"] for c in cells] == [1, 4]
@@ -3290,31 +3171,26 @@ def test_render_only_keeps_the_name_and_refreshes_the_label(tmp_path,
 
 
 def test_section0_says_shared_waves_are_one_measurement(tmp_path, monkeypatch):
-    """Two lines lying on top of each other reads as "the other one was never
-    measured"; below the warm cap they ARE the same wave, so say it."""
+    """One curve per run now: a wave shared by cells is ONE measurement, and
+    §0/§5 state the chain reuse honestly.  The multi-deployment "同一次实测"
+    narrative is gone with the retired ladder."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     args = _render_args()
-    args.profiles = ["device", "device+host"]
     args.concurrency = [1, 8, 64]
-    cells = [c for c in _cells() if c["profile"] in args.profiles]
+    cells = _cells()
     for c in cells:
-        # c1 and c8 sit below the HBM line's warm cap (same wave for both
-        # lines); c64 exceeds it, so there each line got its own wave
-        c["shared_by"] = 2 if c["conc"] in (1, 8) else 1
+        c["shared_by"] = 1
     md = cs.render_markdown(args, "S", cells, {})
-    assert "同一次实测" in md and "不是没测到" in md
-    assert "c1、c8" in md
-    assert "c64" in md                       # and it names where they diverge
+    assert "同一次实测" not in md               # the retired ladder's wording
+    assert "**实测**：" in md
 
 
-def test_section0_separates_keeping_prefixes_from_serving_concurrency(
-        tmp_path, monkeypatch):
-    """"K=255 ≥ 128" reads as "c128 is covered".  It is not: K counts prefixes
-    a deployment can KEEP, while a wave of C conversations needs C working sets
-    in HBM at the same instant (and with rounds, the previous round's branch is
-    still resident).  The report must state the serving ceiling, or the reader
-    blames the engine for arithmetic."""
+def test_report_states_the_working_set_per_conversation(tmp_path, monkeypatch):
+    """The old deployment ladder computed a KEEP capacity K and needed to warn
+    that K does not mean "serves C concurrent".  With one live curve there is
+    no K at all; what the report still owes the reader is the working set a
+    conversation occupies (prompt + the tokens it is generating)."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     args = _render_args()
@@ -3324,69 +3200,52 @@ def test_section0_separates_keeping_prefixes_from_serving_concurrency(
     wl.update({"id": "len8193xd128-t2", "scenario": None})
     args.workloads = {"len8193xd128-t2": wl}
     args.per_request_tokens = cs.row_footprint(wl)
+    assert cs.row_footprint(wl) == 8321 + 128        # M+N + N, in flight too
     md = cs.render_markdown(args, "S", _cells(), {})
-    assert "K 是「存得住多少前缀」，不是「能同时跑多少并发」" in md
-    assert "每场对话约 **16898 tok**" in md       # 2 x (8321 prefix + 128 in flight)
-    assert "同时约 47 路" in md                   # 798848 / 16898
-    assert "attention 只能在 HBM 上跑" in md
-    assert "全覆盖" not in md                     # the misleading claim is gone
-    # one round: the hit branch IS the running branch, so no doubling
+    assert "冷重置" in md
+    assert "K 是「存得住多少前缀」" not in md         # retired ladder wording
+    # one round: footprint is prefix + its own decode
     args1 = _render_args()
     args1.caps = dict(args.caps)
     one = _convo(turns=1, prompt=8193, decode=128)
     one.update({"id": "len8193xd128", "scenario": None})
     args1.workloads = {"len8193xd128": one}
     args1.per_request_tokens = cs.row_footprint(one)
+    assert cs.row_footprint(one) == 8193 + 128
     md1 = cs.render_markdown(args1, "S", _cells(), {})
-    # one round costs prefix + its own decode: 8193 + 128 = 8321 -> 96 rows
-    assert "每场对话约 **8321 tok**" in md1
-    assert "同时约 96 路" in md1
+    assert "每请求 KV 8321" in md1
 
 
-def test_a_line_missing_a_tier_is_not_a_measurement_of_lacking_it(
-        tmp_path, monkeypatch):
-    """On ONE engine --tiers cannot withhold a tier: a `device` line still gets
-    its KV from the host tier and merely declines to count it as a hit.  The
-    report must call that TTFT optimistic instead of publishing it as "HBM
-    only", and must point at the two-configuration A/B that can measure it."""
+def test_missing_tier_tokens_stay_honest(tmp_path, monkeypatch):
+    """The helper that once flagged a `device` line served by host still works
+    for whatever profile names a payload carries (legacy lines normalise to
+    live); the one live curve counts every tier as a hit, so nothing leaks."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     args = _render_args()
-    args.profiles = ["device", "device+host"]
-    args.caps = dict(caps := {"device_tokens": 798848.0,
-                              "host_tokens": 1597728.0,
-                              "storage_tokens": None,
-                              "cache_layers": ("device", "host")})
+    args.caps = {"device_tokens": 798848.0, "host_tokens": 1597728.0,
+                 "storage_tokens": None,
+                 "cache_layers": ("device", "host")}
     wl = _convo(turns=2, prompt=8193, decode=128)
     wl.update({"id": "len8193xd128-t2", "scenario": None,
                "label": "自定义 8193×128 tok ×2 轮（记录第 2 轮，前缀 8321）"})
     args.workloads = {"len8193xd128-t2": wl}
     args.per_request_tokens = cs.row_footprint(wl)
-    cells = [c for c in _cells() if c["profile"] in args.profiles]
+    cells = _cells()
     for c in cells:
         c["workload"] = "len8193xd128-t2"
-        c["shared_by"] = 2
-        # every wave here was fed by host, including the device line's
+        c["shared_by"] = 1
+        # every wave here was fed by host -- and host counts as a hit now
         c["measure"]["tier_tokens"] = {"device": 1000, "host": 40000,
                                        "storage": 0}
-    assert cs._missing_tier_tokens(cells[0]["measure"], "device") == 40000
-    assert cs._missing_tier_tokens(cells[0]["measure"], "device+host") == 0
+    assert cs._missing_tier_tokens(cells[0]["measure"], "live") == 0
+    # a legacy name that LACKS host would flag the host tokens (the helper is
+    # vocabulary-agnostic: unknown/legacy profiles simply have no tier set)
+    assert cs._missing_tier_tokens(cells[0]["measure"], "nocache") == 41000
     md = cs.render_markdown(args, "S", cells, {})
-    assert "线的 TTFT 不是「没有 host+storage」的时延" in md
-    assert "由 host+storage 供给了" in md
-    assert "乐观值" in md
-    assert "两种引擎配置" in md and "浏览器页" in md
-    # one engine cannot answer "with vs without L2" -- said explicitly
-    assert "`--tiers` 单台引擎给不出这一项" in md
-    # the overview table marks the affected TTFT rather than hiding it, and
-    # only the line that actually leaked gets the mark
-    dev_row = next(l for l in md.splitlines()
-                   if l.startswith("| 仅 HBM（device） |"))
-    both_row = next(l for l in md.splitlines()
-                    if l.startswith("| HBM + L2（device+host） |"))
-    assert "⚠" in dev_row and "⚠" not in both_row
-    # the line that HAS both tiers is not accused of leaking
-    assert "device+host 线的 TTFT 不是" not in md
+    # the retired per-line optimism narrative is gone; one curve, one engine
+    assert "线的 TTFT 不是「没有 host+storage」的时延" not in md
+    assert "`--tiers` 单台引擎给不出这一项" not in md
 
 
 def test_plan_says_whether_storage_is_attached(monkeypatch, capsys,

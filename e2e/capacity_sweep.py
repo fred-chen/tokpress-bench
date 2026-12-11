@@ -95,104 +95,36 @@ SCHEMA = "kvpress.e2e.capacity-sweep/1"
 DEFAULT_CONCURRENCY = [1, 2, 4, 8, 12, 16, 20, 24, 28, 32]
 DEFAULT_SCENARIO = "coding"
 
-# profile -> (label, tiers it may legitimately hit, tiers whose tokens count
-# toward its warm budget).  storage is unbounded by default: an L3 copy is
-# addressable for as long as the backend keeps it, so l3 is capped only by
-# --warm-cap / the concurrency itself.
 PROFILES: Dict[str, Dict[str, Any]] = {
-    # HBM is always there, so every deployment is "HBM plus these tiers".
-    "device": {"label": "仅 HBM（device）", "tiers": ("device",),
-               "budget": ("device",), "color": "#c9543f",
-               "missing": ("host", "storage")},
-    "device+host": {"label": "HBM + L2（device+host）",
-                    "tiers": ("device", "host"),
-                    "budget": ("device", "host"), "color": "#2f6feb",
-                    "missing": ("storage",)},
-    # Not measurable on a host-enabled engine: the engine has no run-time way
-    # to make the L2 tier invisible (flush takes device AND host together;
-    # `evict_host()` exists in the tree cache but is not exposed as a route),
-    # so warmed rows spilled into host would be served from host and the wave
-    # would measure device+host, not device+storage.  Refused rather than
-    # quietly reporting a modelled stand-in.
-    "device+storage": {"label": "HBM + L3（device+storage）",
-                       "tiers": ("device", "storage"),
-                       "budget": ("device", "storage"), "color": "#2da44e",
-                       "missing": ("host",),
-                       "unavailable": "需要运行时把 KV 挤进 storage 后单独丢弃 host 层缓存的能力："
-                                      "引擎只有 device+host 一起清的 /flush_cache，"
-                                      "没有只清 host 的路由（tree_cache.evict_host 未被暴露）。"
-                                      "要做这条线请重启引擎时关掉 host 层（不开 hierarchical cache "
-                                      "或 host 仅作搬运），然后跑默认直跑模式，在浏览器页多选对比。"},
-    "device+host+storage": {"label": "HBM + L2 + L3（全开）",
-                            "tiers": ("device", "host", "storage"),
-                            "budget": ("device", "host", "storage"),
-                            "color": "#57606a", "missing": ()},
-    # Full-recompute baseline: the wave runs on an EMPTY cache with no warmup,
-    # so every prompt token is computed again.  It is not a tier the engine
-    # has -- it is the zero line that the tier ladder is measured against
-    # (`tiers: ()` = no cache hit is legitimate, so any hit here is
-    # contamination from an incomplete reset, not a saving).
-    "nocache": {"label": "无 KV 缓存（全重算基准）", "tiers": (),
-                "budget": (), "color": "#1f2328", "missing": ()},
-    # default mode (no --tiers): no capacity emulation at all, one curve
-    # engine is currently configured as.  Every tier counts as a hit, so the
-    # run makes no claim about WHICH level served it -- it only reports what
-    # the engine said, which is exactly what a manual A/B of engine settings
-    # needs.  Not in PROFILE_ORDER, so ordinary sweeps never pick it up.
-    # flat mode is a single deployment measured as-is; it has no name to show,
-    # so its label is empty and every table/chart drops the deployment column
-    # (a report that repeats "当前部署（未分层）" 20 times says nothing).
+    # The as-is run: no capacity emulation, one curve against the engine as
+    # it stands.  Every tier counts as a hit, so the run makes no claim
+    # about WHICH level served it -- it only reports what the engine said,
+    # which is exactly what a manual A/B of engine settings needs.  Its
+    # label is empty: naming the one deployment everywhere is noise, so
+    # every table/chart drops the deployment column.
     "live": {"label": "",
              "tiers": ("device", "host", "storage"),
              "budget": ("device", "host", "storage"), "color": "#8250df"},
+    # Full-recompute baseline (--no-warmup): the wave runs on an EMPTY cache
+    # with no warmup, so every prompt token is computed again.  `tiers: ()`
+    # = no cache hit is legitimate, so any hit here is contamination from an
+    # incomplete reset, not a saving.
+    "nocache": {"label": "无 KV 缓存（全重算基准）", "tiers": (),
+                "budget": (), "color": "#1f2328"},
+}
+# payloads written by the retired --tiers deployment ladder (and the older
+# hbm/l2/l3/dev vocabulary) map onto the as-is run for rendering; nothing can
+# produce them any more, this only keeps old JSONs readable.
+LEGACY_PROFILE_MAP = {
+    "device": "live", "dev": "live", "hbm": "live",
+    "host": "live", "l2": "live", "device+host": "live",
+    "storage": "live", "l3": "live", "device+storage": "live",
+    "all": "live", "full": "live", "device+host+storage": "live",
+    "nocache": "nocache", "no-cache": "nocache", "none": "nocache",
+    "recompute": "nocache",
 }
 DEFAULT_SAFETY = 0.9
 DEFAULT_WARM_CHUNK = 8
-# the ladder, named after the engine's own tiers (device = HBM only,
-# host = +L2, storage = +L3): --tiers device,host,storage
-PROFILE_ORDER = ("device", "device+host", "device+storage",
-                 "device+host+storage", "nocache")
-# what the run-time isolation of each line can and cannot guarantee, in one
-# sentence each -- printed in §8 so a reader knows what "device+host" means
-# physically here
-# the lines a sweep can run today (device+storage needs a host-tier drop the
-# engine does not expose); used by the report, the docs and the test fixtures
-# the cache-tier ladder (opt-in via --tiers).  `nocache` is deliberately NOT
-# here: it is the full-recompute reference line, only run when named, and
-# nothing else (fixtures, docs, the "which lines can I run" hint) should pick
-# it up by accident.
-AVAILABLE_PROFILES = [x for x in PROFILE_ORDER
-                      if not PROFILES[x].get("unavailable")
-                      and x != "nocache"]
-# everything --tiers accepts today, for the error hint
-ISOLATION_NOTE = {
-    "nocache": "链开头 flush device+host 并清空 L3，然后**不预热**直接跑该轮："
-               "这一波每个 token 都现算，是「完全没有 KV 缓存」的基准线。"
-               "任何命中都说明重置没做干净，按越界计入。",
-    "device": "链开头 flush device+host 并清空 L3，然后只预热 HBM 装得下的 K 行；"
-              "但 L2 无法在运行时摘除，波内被挤进 host 的行仍会被 host 兜住，"
-              "这些行由 §9 的「越界」逐格计入。",
-    "device+host": "链开头 flush + 清空 L3；越界（storage 代劳）行数逐格计入。",
-    "device+host+storage": "引擎原样，无需隔离；这是所有线的上界参照。",
-}
-# older payloads and hand-written command lines used hbm/dev/l2/l3, and the
-# bare tier names host/storage; both spellings resolve to a deployment
-PROFILE_ALIASES = {
-    "device": "device", "dev": "device", "hbm": "device",
-    "host": "device+host", "l2": "device+host", "device+host": "device+host",
-    "storage": "device+storage", "l3": "device+host+storage",
-    "device+storage": "device+storage",
-    "all": "device+host+storage", "full": "device+host+storage",
-    "nocache": "nocache", "no-cache": "nocache", "none": "nocache",
-    "recompute": "nocache",
-    "device+host+storage": "device+host+storage",
-}
-# cell names / payloads written earlier used bare tier tokens, and there they
-# always meant the cumulative ladder
-CELL_PROFILE_MAP = dict(PROFILE_ALIASES)
-CELL_PROFILE_MAP.update({"storage": "device+host+storage",
-                         "l3": "device+host+storage",
-                         "all": "device+host+storage"})
 IDEAL_LABEL = "理想（全命中）"
 IDEAL_COLOR = "#9aa4b2"
 
@@ -200,8 +132,6 @@ IDEAL_COLOR = "#9aa4b2"
 # chart builders already know (they fall back to grey for unknown names).
 cb.CHART_COLORS.update({PROFILES[p]["label"]: PROFILES[p]["color"]
                         for p in PROFILES})   # incl. the derived reference line
-# the HBM+L3 line carries a （折算） marker wherever its latencies were
-# modelled; keep it coloured like its unmarked twin
 cb.CHART_COLORS[IDEAL_LABEL] = IDEAL_COLOR
 
 TIER_PREFIX = ("sglang:", "vllm:")
@@ -402,48 +332,6 @@ def degenerate_workloads(caps: Dict[str, Any],
     return bad
 
 
-def warm_target(profile: str, conc: int, caps: Dict[str, Any],
-                per_request_tokens: int, safety: float
-                ) -> Optional[int]:
-    """How many distinct prefixes this profile can be expected to keep warm.
-    None = unbounded (profile's budget has no finite tier)."""
-    if per_request_tokens <= 0:
-        return None
-    allowed = PROFILES[profile]["budget"]
-    total = 0.0
-    for tier in allowed:
-        tokens = caps.get("%s_tokens" % tier)
-        if tokens is None:
-            if tier == "storage":
-                return None                       # L3 treated as unbounded
-            return None                           # unknown tier: no estimate
-        total += float(tokens)
-    if total <= 0:
-        return None
-    return max(1, int(math.floor(safety * total / per_request_tokens)))
-
-
-def resolve_warm(args, profile: str, conc: int,
-                 per_request: int) -> Optional[int]:
-    """warm count for one cell: capacity estimate, explicit override, cap.
-    per_request is the WORKLOAD's prompt+decode: K = capacity ÷ per-request
-    KV, so a manual length changes the budget and must never reuse the
-    scenario's pre-computed number."""
-    if profile == "nocache":
-        return 0                    # nothing may be warm: this IS full recompute
-    if args.capacity and profile in args.capacity:
-        k: Optional[int] = args.capacity[profile]
-    else:
-        k = warm_target(profile, conc, args.caps, per_request, args.safety)
-    if k is None:
-        k = conc if args.warm_cap is None else min(conc, args.warm_cap)
-    else:
-        k = min(k, conc)
-    if args.warm_cap is not None:
-        k = min(k, args.warm_cap)
-    return int(max(0, k))
-
-
 # ------------------------------------------------------------------- steps --
 # --------------------------------- multi-turn conversation model ----------
 DEFAULT_TURNS = 2
@@ -479,11 +367,11 @@ def measured_prompt(wl: Dict[str, Any]) -> int:
 def hit_prefix(wl: Dict[str, Any], replay: bool = False) -> int:
     """Longest prefix the recorded turn can find already cached.
 
-    dataset-continuation (tiered mode, legacy flat): the previous turn's
-    whole prompt, M+(K-2)N -- its decoded tail is the model's own tokens and
-    diverges from the dataset's, so the request cannot match past the slice.
+    dataset continuation: the previous turn's whole prompt, M+(K-2)N --
+    its decoded tail is the model's own tokens and diverges from the
+    dataset's, so the request cannot match past the slice.
 
-    replay (flat conversation mode): the warm rounds replay the engine's OWN
+    replay continuation: the warm rounds replay the engine's OWN
     answers, so the previous round leaves EXACTLY the recorded round's full
     prompt in the tree: M+(K-1)N.  One full generation deeper, which is what
     makes no-purge chaining sound -- every cell measures a first pass through
@@ -495,12 +383,10 @@ def hit_prefix(wl: Dict[str, Any], replay: bool = False) -> int:
     return measured_prompt(wl) if replay else turn_prompt(wl, k - 1)
 
 
-def flat_replay(args) -> bool:
-    """Flat conversation mode on replay continuation -- the regime where cells
-    may share the cache (see plan_chains).  Tiered mode and dataset-
-    continuation flat keep the per-cell cold reset."""
-    return (bool(getattr(args, "flat", False))
-            and str(getattr(args, "continuation", "dataset")) == "replay")
+def replay_regime(args) -> bool:
+    """Replay continuation -- the regime where cells may share the cache
+    (see plan_chains).  Dataset continuation keeps the per-cell cold reset."""
+    return str(getattr(args, "continuation", "dataset")) == "replay"
 
 
 def row_footprint(wl: Dict[str, Any]) -> int:
@@ -575,9 +461,9 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
         # capacity is divided by what a conversation ACTUALLY occupies while
         # the recorded round runs (its prompt plus the tokens it is generating)
         per_request = row_footprint(wl)
-        # flat mode with a conversation warms exactly the rows it records:
-        # C users each send round 1, then the same C are measured on round 2.
-        flat_multi = bool(getattr(args, "flat", False)) and turns_n >= 2
+        # a conversation warms exactly the rows it records: C users each
+        # send round 1, then the same C are measured on round 2.
+        multi_turn = turns_n >= 2
         prof_set = getattr(args, "plan_profiles", None) or args.profiles
         grid = getattr(args, "plan_concurrency", None) or args.concurrency
         rep_cell = cell_name(wl, args.profiles[0], max(args.concurrency))
@@ -590,16 +476,11 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
             for conc in grid:
                 if (wid, profile, conc) in skip:
                     continue
-                # flat mode measures the wave itself: no prefix is warmed,
-                # so K=0 and the chain rule gives every cell its own cold
-                # reset (nothing may hit -- that is the point of the curve)
-                if flat_multi:
-                    k = conc
-                elif getattr(args, "flat", False):
-                    k = 0        # single-shot flat: nothing is warmed, nothing
-                                 # may hit -- that is what the curve measures
-                else:
-                    k = resolve_warm(args, profile, conc, per_request)
+                # no prefix is warmed beyond the recorded wave itself:
+                # single-shot K=0 (any hit is contamination -- that is what
+                # the curve measures); a conversation's round-1 wave IS the
+                # warm (K=C).
+                k = conc if multi_turn else 0
                 jobs.setdefault((k, conc,
                                  "nocache" if profile == "nocache" else ""),
                                 []).append(cell_name(wl, profile, conc))
@@ -737,7 +618,7 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
         # tree.  Dataset-continuation flat and tiered mode keep per-cell /
         # per-chain resets: there, a re-sent turn-2 prompt WOULD match its own
         # previous pass and silently deepen every hit.
-        conv_flat = (flat_multi and flat_replay(args)
+        conv_flat = (multi_turn and replay_regime(args)
                      and any((wid, pf, cc) not in skip
                              for pf in prof_set for cc in grid))
         if conv_flat:
@@ -794,7 +675,7 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
         for (k, conc, solo), shared in sorted(jobs.items(),
                                               key=lambda kv: (kv[0][1], kv[0][0],
                                                               kv[0][2])):
-            if cur is None or k < m or flat_multi or solo or cur.get("solo"):
+            if cur is None or k < m or multi_turn or solo or cur.get("solo"):
                 # a new chain: the id must come from the chain count, and it
                 # is stamped into every label of THIS chain only (an earlier
                 # draft recomputed it per job, so inherited waves were
@@ -996,7 +877,7 @@ def parse_cell(cell: str) -> Tuple[Optional[str], str, int, int, int]:
     Manual (no scenario) cells start with the profile:
     'hbm-len51201xc8xd8' -> (None, hbm, 51201, 8, 8)."""
     alt = "|".join(re.escape(x) for x in list(PROFILES) + sorted(
-        set(CELL_PROFILE_MAP) - set(PROFILES)))
+        set(LEGACY_PROFILE_MAP) - set(PROFILES)))
     m = re.fullmatch(r"(?:([a-z]+)-)?(%s)-len(\d+)xc(\d+)xd(\d+)(?:t\d+)?"
                      % alt, cell)
     if not m:
@@ -1008,7 +889,7 @@ def parse_cell(cell: str) -> Tuple[Optional[str], str, int, int, int]:
     scen, profile, length, conc, decode = m.groups()
     # old cells were named coding-l2-len..; report them under the current
     # vocabulary so one renderer handles both generations
-    return (scen, CELL_PROFILE_MAP.get(profile, profile),
+    return (scen, LEGACY_PROFILE_MAP.get(profile, profile),
             int(length), int(conc), int(decode))
 
 
@@ -1176,10 +1057,17 @@ def _sorted_tiers(counts: Dict[str, int]) -> List[Tuple[str, int]]:
                                                   kv[0]))
 
 
+def _canon_profile(profile: str) -> str:
+    """Retired ladder names (and their legacy spellings) render as the as-is
+    run; only the two current flavors are first-class."""
+    return LEGACY_PROFILE_MAP.get(profile, profile if profile in PROFILES
+                                  else "live")
+
+
 def plabel(profile: str, args=None) -> str:
     """Deployment label.  One accessor so tables, charts and §9 all read the
-    same wording.  Empty for the flat single-deployment run."""
-    return PROFILES[profile]["label"]
+    same wording.  Empty: the single deployment is not named everywhere."""
+    return PROFILES[_canon_profile(profile)]["label"]
 
 
 def dlab(profile: str, args=None, fallback: str = "实测") -> str:
@@ -1190,7 +1078,7 @@ def dlab(profile: str, args=None, fallback: str = "实测") -> str:
 def _served_sets(measure: Dict[str, Any], profile: str
                  ) -> Tuple[List[Dict[str, int]], set]:
     """(per-row tier split, tiers this deployment may legitimately read)."""
-    allowed = set(PROFILES[profile]["tiers"])
+    allowed = set(PROFILES[_canon_profile(profile)]["tiers"])
     return list(measure.get("row_components") or []), allowed
 
 
@@ -1229,7 +1117,7 @@ def _beyond(measure: Dict[str, Any], profile: str) -> int:
     if comps:
         return sum(1 for c in comps
                    if any(v > 0 for t, v in c.items() if t not in allowed))
-    tiers = PROFILES[profile]["tiers"]
+    tiers = PROFILES[_canon_profile(profile)]["tiers"]
     # a deployment with no tiers at all (the full-recompute line) has ceiling
     # -1: every cached tier is "beyond", because nothing may be cached there.
     ceiling = max((LAYER_ORDER.index(t) for t in tiers), default=-1)
@@ -1314,25 +1202,14 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         "%s（前缀 %d + decode %d ⇒ 每请求 KV %d tok）"
         % (w["label"], w["prompt"], w["decode"], row_footprint(w))
         for w in args.workloads.values())
-    flat_mode = bool(getattr(args, "flat", False))
-    A(lines, "# %s" % (("无预热·全量重算曲线：场景 × 并发"
-                        if getattr(args, "no_warmup", False)
-                        else "直跑曲线：场景 × 并发") if flat_mode else
-                       "缓存扩容性能：每加一层缓存，能多撑多少并发、"
-                       "性能掉多少（场景 × 并发）"))
+    A(lines, "# %s" % ("无预热·全量重算曲线：场景 × 并发"
+                       if getattr(args, "no_warmup", False)
+                       else "实测曲线：场景 × 并发"))
     A(lines, "")
-    if flat_mode:
-        A(lines, "- 目标：同一份工作集（每请求一个**不同**前缀）在并发 "
-          "%s 下，这台引擎各能撑住多少并发；越界之后每请求平均 TTFT / "
-          "decode 速度 / 端到端时间怎么变。"
-          % "/".join(str(c) for c in args.concurrency))
-    else:
-        A(lines, "- 目标：同一份工作集（每请求一个**不同**前缀）在并发 "
-          "%s 下，%s（共 %d 种部署）各能撑住多少并发；越界之后每请求平均 "
-          "TTFT / decode 速度 / 端到端时间怎么变。"
-          % ("/".join(str(c) for c in args.concurrency),
-             "、".join("**%s**" % plabel(p, args) for p in args.profiles),
-             len(args.profiles)))
+    A(lines, "- 目标：同一份工作集（每请求一个**不同**前缀）在并发 "
+      "%s 下，这台引擎各能撑住多少并发；越界之后每请求平均 TTFT / "
+      "decode 速度 / 端到端时间怎么变。"
+      % "/".join(str(c) for c in args.concurrency))
     A(lines, "- 工作负载（%s）：%s" % ("场景模式" if args.mode == "scenario"
                                     else "手动模式", wlist))
     A(lines, "- 端点：%s · 引擎：%s %s · 配置：`%s`"
@@ -1357,207 +1234,68 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                    for r in runs_hist), kept,
              len(cells) - kept))
         A(lines, "")
-    if not flat_mode and args.profiles:
-        A(lines, "**三条线在哪里分开**（并发越过某层的容量，那一层的收益才谈得上）")
-        A(lines, "")
-        A(lines, "| 负载 | HBM 饱和并发 | +L2 累计饱和并发 | 本网格最大并发 |"
-          " 结论 |")
-        A(lines, "|---|---|---|---|---|")
-        top = max(args.concurrency)
-        for w in list(args.workloads.values()):
-            pr = int(w["prompt"]) + int(w["decode"])
-            dev = args.caps.get("device_tokens")
-            host = args.caps.get("host_tokens")
-            d_rows = int(dev // pr) if dev and pr > 0 else None
-            h_rows = int((dev + host) // pr) if dev and host and pr > 0 \
-                else None
-            if h_rows is None:
-                verdict = "容量未知，无法预判"
-            elif top <= (d_rows or 0):
-                verdict = ("全部落在 HBM 未饱和区 ⇒ 三条线预期**重合**；"
-                           "并发要超过 %d 才看得到任何一层的收益" % d_rows)
-            elif top <= h_rows:
-                has_l3 = any("storage" in PROFILES[p]["tiers"]
-                             for p in args.profiles)
-                verdict = ("越过 HBM 饱和点（%d）但不到 L2 饱和点（%d）⇒ 能看"
-                           "到 L2 的收益；**引擎不会去读 L3**，%s"
-                           % (d_rows, h_rows,
-                              "含 L3 的那条线在此区间必然与 device+host 重合"
-                              if has_l3 else "本场没有含 L3 的部署线"))
-            else:
-                verdict = ("越过 L2 饱和点（%d）⇒ L3 会被真正读到，三条线各有"
-                           "实测依据" % h_rows)
-            A(lines, "| %s | %s | %s | %d | %s |"
-              % (w["label"], "—" if d_rows is None else d_rows,
-                 "—" if h_rows is None else h_rows, top, verdict))
-        A(lines, "")
-    A(lines, "## 0. 速览：%s" % ("实测汇总" if flat_mode else
-                                "每一档能撑住多少并发"))
+    A(lines, "## 0. 速览：实测汇总")
     A(lines, "")
-    if flat_mode:
-        head = ("| 工作负载 | 可全服务的并发 | 最大命中/请求 | 最大并发格 TTFT "
-                "| 端到端 |" if multi else
-                "| 可全服务的并发 | 最大命中/请求 | 最大并发格 TTFT | 端到端 |")
-        A(lines, head)
-        A(lines, "|---" * (5 if multi else 4) + "|")
-    else:
-        head = "| 工作负载 | 部署 | 预热上限 K | 可全服务的并发 | 最大命中/请求 |" \
-            " 最大并发格 TTFT | 端到端 |" if multi else \
-            "| 部署 | 预热上限 K | 可全服务的并发 | 最大命中/请求 | " \
-            "最大并发格 TTFT | 端到端 |"
-        A(lines, head)
-        A(lines, "|---" * (7 if multi else 6) + "|")
+    head = ("| 工作负载 | 可全服务的并发 | 最大命中/请求 | 最大并发格 TTFT "
+            "| 端到端 |" if multi else
+            "| 可全服务的并发 | 最大命中/请求 | 最大并发格 TTFT | 端到端 |")
+    A(lines, head)
+    A(lines, "|---" * (5 if multi else 4) + "|")
+    profile = args.profiles[0] if args.profiles else "live"
     for wid, wl in args.workloads.items():
-        # same number the plan divides capacity by (a conversation holds its
-        # prompt plus every round's decode), or this table would advertise a
-        # warm cap the run never used
-        pr = row_footprint(wl)
-        for profile in args.profiles:
-            if getattr(args, "flat", False):
-                ktxt, full = "—（不分层，不预热）", None
-            elif profile == "nocache":
-                ktxt, full = "0（不预热，全重算）", None
-            else:
-                k = _profile_k(args, profile, max(args.concurrency), pr)
-                ktxt = "不限" if k is None else str(k)
-                if k is not None and k >= max(args.concurrency):
-                    ktxt = "%d（前缀存得下；**同时能跑几路是另一回事**，见下）" \
-                        % (k,)
-                full = _full_served_upto(cells, wid, profile,
-                                         args.concurrency)
-            top = _find_any(cells, wid, profile)
-            hits = top["hits"] if top else None
-            reqs = top["measure"].get("requests") if top else None
-            row = ([wl["label"]] if multi else []) + (
-                [] if flat_mode else [plabel(profile, args), ktxt]) + [
-                ("≤ %d" % full) if full else "—",
-                "%d/%s" % (hits, reqs) if top else "—",
-                # ⚠ = this wave was fed by a tier the line lacks, so this TTFT
-                # is an optimistic number, not "what it costs without that tier"
-                ("%s%s" % (cb._fmt_s(top["measure"].get("ttft_mean_ms")),
-                           " ⚠" if _missing_tier_tokens(top["measure"],
-                                                        profile) else ""))
-                if top else "—",
-                cb._fmt_s(top["measure"].get("wall_mean_ms")) if top else "—"]
-            A(lines, "| %s |" % " | ".join(row))
+        full = _full_served_upto(cells, wid, profile, args.concurrency)
+        top = _find_any(cells, wid, profile)
+        hits = top["hits"] if top else None
+        reqs = top["measure"].get("requests") if top else None
+        row = ([wl["label"]] if multi else []) + [
+            ("≤ %d" % full) if full else "—",
+            "%d/%s" % (hits, reqs) if top else "—",
+            # ⚠ = hits the engine cannot prove belong to a resident tier, so
+            # this TTFT may be optimistic (a stale replica fed the wave)
+            ("%s%s" % (cb._fmt_s(top["measure"].get("ttft_mean_ms")),
+                       " ⚠" if _missing_tier_tokens(top["measure"],
+                                                    profile) else ""))
+            if top else "—",
+            cb._fmt_s(top["measure"].get("wall_mean_ms")) if top else "—"]
+        A(lines, "| %s |" % " | ".join(row))
     A(lines, "")
     verdict = _verdict(cells, args)
     if verdict:
         for v in verdict:
             A(lines, v)
             A(lines, "")
-    for c in _caveats(cells, args):
-        A(lines, c)
-        A(lines, "")
-    flat = getattr(args, "flat", False)
-    if flat:
-        A(lines, "**引擎现状（仅作记录：直跑模式不按容量折算 K%s）**"
-          % ("；每格自己预热前 %d 轮" % (max(
-              (turns_of(wl) for wl in args.workloads.values()), default=1) - 1)
-             if max((turns_of(wl) for wl in args.workloads.values()),
-                    default=1) > 1 else "，也不预热任何前缀"))
-        A(lines, "")
-        A(lines, "| 累计层级 | 可用 token | 来源 |")
-        A(lines, "|---|---|---|")
-        for tier, src in (("device", "`/server_info.max_total_num_tokens`"),
-                          ("host", "`/metrics sglang:hicache_host_total_"
-                                   "tokens`"),
-                          ("storage", "后端不上报总量")):
-            tok = args.caps.get("%s_tokens" % tier)
-            if tier == "storage":
-                att, bk, stok = _storage_state(args.caps)
-                if not att:
-                    A(lines, "| %s | %s | %s |"
-                      % (tier, "未接（引擎没有这一层）", "—"))
-                    continue
-                if stok is None:
-                    A(lines, "| %s | %s | %s |"
-                      % (tier, "已接 %s（后端不报总容量）" % (bk or "？"),
-                         src))
-                    continue
-            A(lines, "| %s | %s | %s |"
-                % (tier, "未上报（无此层或开放段）" if tok is None
-                   else _thousands(tok), src))
-        A(lines, "")
-    else:
-        A(lines, "**容量推算依据**")
-        A(lines, "")
-        wlist2 = list(args.workloads.values())
-        A(lines, "| 累计层级 | 可用 token | %s | 来源 |"
-          % " | ".join("折算前缀数（%s）" % w["label"] for w in wlist2))
-        A(lines, "|" + "---|" * (len(wlist2) + 3))
-        dev = args.caps.get("device_tokens")
-        host = args.caps.get("host_tokens")
-        sto = args.caps.get("storage_tokens")
-        cum = 0.0
-        att, bk, _stok = _storage_state(args.caps)
-        sto_src = ("未接（引擎没有这一层）" if not att else
-                   ("%s · 后端不上报总量（视作足够大）" % bk if bk
-                    else "后端不上报总量（视作足够大）"))
-        rows = [("device (HBM)", dev,
-                 "`/server_info.max_total_num_tokens`"),
-                ("+ host (L2)", host,
-                 "`/metrics sglang:hicache_host_total_tokens`"),
-                ("+ storage (L3)", sto, sto_src)]
-        for label, tok, src in rows:
-            if tok is not None:
-                cum += float(tok)
-                ttxt = _thousands(cum)
-                ks = []
-                for w in wlist2:
-                    # rows per tier at THIS workload's footprint: prompt plus
-                    # every round's decode, because the conversation holds them
-                    pr = row_footprint(w)
-                    # a payload without lengths (older or hand-trimmed JSON)
-                    # must still render: no claim instead of a crash
-                    ks.append("—" if pr <= 0 else str(max(
-                        0, int(math.floor(args.safety * cum / pr)))))
-            else:
-                if label.startswith("+ storage") and not att:
-                    ttxt, ks = "—", ["—"] * len(wlist2)
-                else:
-                    ttxt = ("%s（累计）" % _thousands(cum)) \
-                        if label.startswith("+") else "—"
-                    ks = ["不限"] * len(wlist2)
-            A(lines, "| %s | %s | %s | %s |"
-              % (label, ttxt, " | ".join(ks), src))
-        A(lines, "")
-        A(lines, "安全系数 %.2f（留出引擎自身开销与在飞 KV 的余量）。K 是**"
-          "预热目标**；实测命中数见 §7，越界即标 ⚠。" % args.safety)
-        # K answers "how many prefixes can this deployment KEEP".  It is NOT
-        # the concurrency it can SERVE: a wave of C conversations needs C
-        # working sets resident in HBM at the same instant, and with a
-        # conversation the previous round's branch is still in the tree taking
-        # room as well.  A bigger L2 cannot lift that -- attention runs on HBM,
-        # so a host hit only counts once it has been copied back.  Say the
-        # number out loud, or a reader takes "K=255 ≥ 128" to mean c128 is safe.
-        row_tk = max((row_footprint(w) for w in args.workloads.values()),
-                     default=0)
-        dev = (args.caps or {}).get("device_tokens")
-        if dev and row_tk:
-            conv_tk = row_tk * (2 if max(
-                (turns_of(w) for w in args.workloads.values()),
-                default=1) >= 2 else 1)
-            A(lines, "- **K 是「存得住多少前缀」，不是「能同时跑多少并发」**。一次并发 "
-                  "C 的波要在 HBM 里同时放下 C 份正在跑的对话工作集；多轮形态下上一"
-                  "轮那条分支也还在树里占位 ⇒ 每场对话约 **%d tok** ⇒ 这台引擎**同时约"
-                  " %d 路**（HBM 共 %s tok）。C 超过它，必然有请求重算，**L2 开到多大都"
-                  "救不了**：L2 决定「存不存得住」，而 attention 只能在 HBM 上跑，host 的"
-                  "命中必须先搬回 HBM 才算数。实测拐点见 §7。"
-                  % (conv_tk, int(dev // conv_tk), _thousands(int(dev))))
-        A(lines, "")
+
+    A(lines, "**引擎现状（仅作记录：不按容量折算 K%s）**"
+      % ("；每格自己预热前 %d 轮" % (max(
+          (turns_of(wl) for wl in args.workloads.values()), default=1) - 1)
+         if max((turns_of(wl) for wl in args.workloads.values()),
+                default=1) > 1 else "，也不预热任何前缀"))
+    A(lines, "")
+    A(lines, "| 累计层级 | 可用 token | 来源 |")
+    A(lines, "|---|---|---|")
+    for tier, src in (("device", "`/server_info.max_total_num_tokens`"),
+                      ("host", "`/metrics sglang:hicache_host_total_"
+                               "tokens`"),
+                      ("storage", "后端不上报总量")):
+        tok = args.caps.get("%s_tokens" % tier)
+        if tier == "storage":
+            att, bk, stok = _storage_state(args.caps)
+            if not att:
+                A(lines, "| %s | %s | %s |"
+                  % (tier, "未接（引擎没有这一层）", "—"))
+                continue
+            if stok is None:
+                A(lines, "| %s | %s | %s |"
+                  % (tier, "已接 %s（后端不报总容量）" % (bk or "？"),
+                     src))
+                continue
+        A(lines, "| %s | %s | %s |"
+            % (tier, "未上报（无此层或开放段）" if tok is None
+               else _thousands(tok), src))
+    A(lines, "")
     unm = getattr(args, "unmatchable", None) or {}
     unm = {w: a for w, a in unm.items() if w in args.workloads}
-    if unm and not flat:
-        A(lines, "**注意（不可命中负载）**：%s 的前缀在本引擎上不超出一个 "
-          "prefill chunk，读侧匹配覆盖 `chunk × (⌈对齐长度/chunk⌉ − 1)` 恒为 "
-          "0 ⇒ **三层皆不可命中**，所以三档部署的曲线必然重合、看不到拐点。"
-          "这不是故障也不是拒跑，而是该负载的真实结论：这里只剩重算基线，"
-          "层级差异要等前缀超过 `chunked_prefill_size` 才显现。"
-          % "、".join("%s（对齐 %d）" % (args.workloads[w]["label"], a)
-                      for w, a in unm.items()))
-        A(lines, "")
-    elif unm and flat:
+    if unm:
         A(lines, "**注意**：%s 能被命中的前缀不超过一个 prefill chunk（记录轮"
           "可命中的是上一轮的整个前缀）；即使多轮也命中不了，指标照常统计。"
           % "、".join(args.workloads[w]["label"] for w in unm))
@@ -1666,7 +1404,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
          "场景自带上下文与 decode 长度。" if args.mode == "scenario"
          else "每个长度组合是独立的工作负载，各自一份 K 与一组曲线。"))
     rounds = max((turns_of(wl) for wl in args.workloads.values()), default=1)
-    conv = flat_replay(args) and rounds > 1
+    conv = replay_regime(args) and rounds > 1
     if rounds > 1:
         A(lines, "- **每格是一场 %d 轮对话**（`--turns %d`）：并发 C 个请求 = C 个"
               "用户，第 t 轮发前缀 M+(t-1)N、解码 N；第 1..%d 轮只用来把 KV 写"
@@ -1691,40 +1429,37 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
               "N）来除，所以对话越长、装得下的行数越少。" % rounds)
         A(lines, "")
 
-    if getattr(args, "flat", False):
-        A(lines, "- **直跑模式（默认）**，replay 续写：不折算 "
-              "K，**一条链只做一次冷重置**——`drop_cache --include-storage` → "
-              "grace 之后，各并发档按升序连着跑：每格 = 第 1..K-1 轮预热波 → 第 "
-              "K 轮记录波，**格间不清缓存**；记录波按行号**从高到低**入场——"
-              "预热在树上留住的是最后触碰的尾部行，升序入场会让前排重算在尾部"
-              "行被准入前就把它们挤出（g1 c30 实测 0/30，理论保底本有 ~4 行）。"
-              "这在 replay 口径下是干净的：记录轮"
-              "请求的前缀由**本格的预热轮刚刚写成**，早先格子留下的是同一批会话"
-              "的等深/更深副本——命中深度由请求自身封顶，多出来的树内容既进不了"
-              "这次命中、也只是同一会话的旁支；旧行的预热因此变成便宜的恢复，省"
-              "下的正是这些重复 prefill。第 2..K 轮都是记录轮，报告数字取它们的"
-              "**均值**（逐轮原值在 rounds_detail）；每轮的前缀在上一轮回答之后"
-              "拼接 L 个新增提示词 token（`--new-prompt-tokens`，默认 0 = 纯回"
-              "答续写）。tier 归属照实记录（那是**真命中**：上一轮回吐的 KV 被这"
-              "一轮读到），但直跑没有「部署」概念，不作层级结论；跨配置比较在浏"
-              "览器页多选曲线；dataset 口径是分层模式的口径，`--resume` 按各运行"
-              "自己的记录沿用其口径。"
-              if conv else
-              "- **直跑模式（默认）**：不折算 K、**格间不复"
-              "用**——每格自己 `drop_cache --include-storage` → grace →（多轮"
-              "形态下）第 1..K-1 轮的预热波 → 第 K 轮的测量波，C 个请求各带一条"
-              "绝不相同的 row。每格自带一次冷重置是语义要求而非浪费：上一格留下的"
-              "副本会污染下一个并发档的起点。tier 归属照实记录（多轮形态下那是"
-              "**真命中**：上一轮写进去的 KV 被这一轮读到），但直跑没有「部署」概"
-              "念，不作层级结论；跨配置比较在浏览器页多选曲线。"
-              if max((turns_of(wl) for wl in args.workloads.values()),
-                     default=1) > 1 else
-              "- **直跑模式（默认）**：不折算 K、不预热。"
-              "`drop_cache --include-storage` → grace → 一次并发 C 的波（C 个绝不"
-              "相同的前缀）。链式条件 `K ≥ M` 在 K=0 时只有 M=0 成立 ⇒ **每格自带"
-              "一次冷重置**，这是语义要求而非浪费：任何残留副本都会污染下一个并发"
-              "档。tier 归属照实记录，只当「清理是否彻底」的证据，不作层级结论；"
-              "跨运行比较在浏览器页多选进行。")
+    if conv:
+        A(lines, "- **replay 续写**：不折算 K，**一条链只做一次冷重置**——"
+              "`drop_cache --include-storage` → grace 之后，各并发档按升序连着"
+              "跑：每格 = 第 1..K-1 轮预热波 → 第 K 轮记录波，**格间不清缓存**；"
+              "记录波按行号**从高到低**入场——预热在树上留住的是最后触碰的尾部"
+              "行，升序入场会让前排重算在尾部行被准入前就把它们挤出（g1 c30 "
+              "实测 0/30，理论保底本有 ~4 行）。这在 replay 口径下是干净的："
+              "记录轮请求的前缀由**本格的预热轮刚刚写成**，早先格子留下的是同"
+              "一批会话的等深/更深副本——命中深度由请求自身封顶，多出来的树内容"
+              "既进不了这次命中、也只是同一会话的旁支；旧行的预热因此变成便宜的"
+              "恢复，省下的正是这些重复 prefill。第 2..K 轮都是记录轮，报告数字"
+              "取它们的**均值**（逐轮原值在 rounds_detail）；每轮的前缀在上一轮"
+              "回答之后拼接 L 个新增提示词 token（`--new-prompt-tokens`，"
+              "默认 0 = 纯回答续写）。tier 归属照实记录（那是**真命中**：上一轮"
+              "回吐的 KV 被这一轮读到），只作「缓存是否真在干活」的证据；跨配置"
+              "比较在浏览器页多选曲线。")
+    elif max((turns_of(wl) for wl in args.workloads.values()),
+             default=1) > 1:
+        A(lines, "- **dataset 续写**：不折算 K、**格间不复用**——每格自己 "
+              "`drop_cache --include-storage` → grace → 第 1..K-1 轮的预热波 → "
+              "第 K 轮的测量波，C 个请求各带一条绝不相同的 row。每格自带一次冷"
+              "重置是语义要求而非浪费：上一格留下的副本会污染下一个并发档的起"
+              "点。tier 归属照实记录（多轮形态下那是**真命中**：上一轮写进去的 "
+              "KV 被这一轮读到），只作清理证据；跨配置比较在浏览器页多选曲线。")
+    else:
+        A(lines, "- **不预热**：不折算 K、不预热。"
+          "`drop_cache --include-storage` → grace → 一次并发 C 的波（C 个绝不"
+          "相同的前缀）。链式条件 `K ≥ M` 在 K=0 时只有 M=0 成立 ⇒ **每格自带"
+          "一次冷重置**，这是语义要求而非浪费：任何残留副本都会污染下一个并发"
+          "档。tier 归属照实记录，只当「清理是否彻底」的证据；跨运行比较在浏"
+          "览器页多选进行。")
     if runs_hist and kept:
         A(lines, "- **补跑（`--resume`）只跑缺的格**：沿用格不进规划，所以没有"
               " purge、没有预热、没有波。链式复用**只在本次新测的格之间**成立——"
@@ -1760,7 +1495,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
           "热，c16(K=10) 就测不到自己的冷尾了。"
           % ("链式复用" if reused else "逐格冷重置",
          "复用可证明干净的 KV：增量预热、按链共享波次" if reused else
-         ("本场没有**跨格**复用的 KV（直跑每格自成一条链：格内预热轮与测量波连着"
+         ("本场没有**跨格**复用的 KV（每格自成一条链：格内预热轮与测量波连着"
           "跑，格与格之间一律冷重置），所以每格各自冷重置" if chained else
           "本运行每格独立：各自 drop_cache、各自预热、各自测量，没有"
           "跨格复用")))
@@ -1781,44 +1516,8 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
           "报警即整链重跑（上限 %d 次）。"
           % (cost.get("purges", 0), cost.get("cold_rows", 0),
              cost.get("hit_rows", 0), cost.get("waves", 0), MAX_ATTEMPTS))
-    if not flat_mode:
-        A(lines, "- **每档部署怎么保证物理干净**（HBM 永远在，所以每档都是「HBM + "
-              "这些层」）：每条链开头 `drop_cache --include-storage` = flush "
-              "device+host + 清空 L3，然后只预热该档装得下的 K 行，其余 "
-              "C−K 行用从未执行过的新请求补齐（并发超出容量就排队，脚本不要求"
-              "全部容纳）。")
-        for prof in args.profiles:
-            note = ISOLATION_NOTE.get(prof)
-            if note:
-                A(lines, "  - `%s`：%s" % (prof, note))
-        spilled = sum(int(c.get("beyond") or 0) for c in cells)
-        A(lines, "  - 运行时**没有**只清 host 层的路由（`/flush_cache` 把 device"
-              " 与 host 一起清；`tree_cache.evict_host` 存在但未暴露），所以 L2 "
-              "无法在跑动中摘除。本场共 **%d 行**由本部署不该有的层代劳，逐格见 "
-              "§9 的「越界」列与注记——这些行的时延比该档部署的真实值**偏乐观**。"
-              % spilled)
-        layers = (getattr(args, "caps", None) or {}).get("cache_layers")
-        if layers is not None and "storage" not in layers:
-            A(lines, "- 这台引擎**没有挂 L3**（探测到 cache_layers=%s）：本场不"
-                  "存在 storage 干扰，也就不需要波前清 L3 的步骤。"
-                  % ("/".join(layers) or "?"))
-        clears = int(getattr(args, "l3_clears", 0) or 0)
-        fails = int(getattr(args, "l3_clear_failures", 0) or 0)
-        if clears:
-            A(lines, "  - 不含 L3 的部署线，**每次测量波前把 L3 清空**（"
-                  "`kvpress control clear_storage` → `/hicache/storage-backend"
-                  "/clear`，只清 storage，device/host 副本不动）：本场执行 "
-                  "%d 次%s。" % (clears, "、失败 %d 次（该波可能仍有 storage 兜底）"
-                              % fails if fails else "、全部成功"))
-        A(lines, "- `device+storage`（HBM+L3，无 L2）需要上述能力，因此本脚本"
-              "**暂不提供**：`--tiers device+storage` 会直接报错说明原因。要测这"
-              "条线请重启引擎时关掉 host 层，跑默认直跑模式，在浏览器页与本场"
-              "多选叠加（那是实测值，不是折算值）。")
-    if reused:
-        A(lines, "- 同一 `(K,C)` 的格子是**同一个实验**：引擎不认识「部署」，"
-          "部署只决定哪些层算命中、哪些算越界。因此一次共享波同时测量它们，"
-          "§9 的「波次来源」列标 `共享×n`，各档的命中/越界仍从同一份 tier "
-          "证据分别归属。")
+
+
     A(lines, "- grace **%ss 不缩短**：12-04 实测 purge 返回 200 后 2s 与 20s "
       "的探测轮仍报 storage 命中（20s 是假冷点），≥30s 才真冷。省时间的办法是"
       "**少重置**，不是缩短安全等待。" % args.grace)
@@ -1857,13 +1556,12 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     # ---- 6. evidence ------------------------------------------------------
     A(lines, "## 9. 九、证据链（每格测量轮）")
     A(lines, "")
-    # a flat run has no deployment column: naming the one line everywhere was
-    # pure noise (the ⚠ marker then rides on the concurrency cell)
-    flat_col = bool(getattr(args, "flat", False))
-    A(lines, "| %s%s并发 | K(预热) | 波次来源 | 命中/请求 | TTFT ms | "
+    # no deployment column: naming the one line everywhere is pure noise (the
+    # ⚠ marker then rides on the concurrency cell)
+    A(lines, "| %s并发 | K(预热) | 波次来源 | 命中/请求 | TTFT ms | "
       "TTFT p95 | decode tok/s | 端到端 ms | tier 归属 | 文件 |"
-      % ("工作负载 | " if multi else "", "" if flat_col else "部署 | "))
-    A(lines, "|" + "---|" * ((10 if flat_col else 11) + (1 if multi else 0)))
+      % ("工作负载 | " if multi else ""))
+    A(lines, "|" + "---|" * (10 + (1 if multi else 0)))
     for cell in sorted(cells, key=lambda c: (c.get("workload") or "",
                                              c["profile"], c["conc"])):
         bad_mark = " ⚠" if cell["beyond"] or cell.get("false_hits") else ""
@@ -1875,9 +1573,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         if cell.get("beyond"):
             tiers += " ⟵ %d 行由本部署没有的层代劳" % cell["beyond"]
         row = [args.workloads[cell["workload"]]["label"]] if multi else []
-        if not flat_col:
-            row.append(PROFILES[cell["profile"]]["label"] + bad_mark)
-        row += [str(cell["conc"]) + (bad_mark if flat_col else ""),
+        row += [str(cell["conc"]) + bad_mark,
                 "—" if cell["warm_target"] is None else str(cell["warm_target"]),
                 _reuse_tag(cell),
                 "%d/%d" % (cell["hits"], cell["measure"].get("requests") or 0),
@@ -1919,7 +1615,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
           "（`capture_raw` 必须为 first，见 §8）；这些格的命中数只计"
           "**已证明**的副本，unavailable 请求按未命中处理，指标偏保守。"
           % "、".join("%s/c%d（%d 请求）" % (
-              PROFILES[c["profile"]]["label"] or "直跑",
+              PROFILES[_canon_profile(c["profile"])]["label"] or "实测",
               c["conc"], c["unproven"])
                       for c in unknown))
         A(lines, "")
@@ -1927,7 +1623,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
     if bad:
         A(lines, "⚠ **越界命中**：%s —— 相应格的 K 超过该档真实容量，"
           "指标偏乐观，勿直接引用（--strict 下脚本退出 3）。"
-          % "、".join("%s/c%d" % (PROFILES[c["profile"]]["label"] or "直跑",
+          % "、".join("%s/c%d" % (PROFILES[_canon_profile(c["profile"])]["label"] or "实测",
                                  c["conc"])
                       for c in bad))
         A(lines, "")
@@ -1936,7 +1632,7 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         A(lines, "⚠ **假命中（冷重置不彻底）**：%s —— 第 K 行之后仍出现"
           "命中，自愈重试后依旧；这些格的重算占比被低估，勿直接引用。"
           % "、".join("%s/c%d（行 %s）" % (
-              PROFILES[c["profile"]]["label"] or "直跑",
+              PROFILES[_canon_profile(c["profile"])]["label"] or "实测",
                                           c["conc"],
                                           ",".join(map(str,
                                                       c["false_hits"][:4])))
@@ -1959,15 +1655,6 @@ def _k_int(tokens: Optional[float], per_req: int, safety: float) -> str:
     if tokens is None or per_req <= 0:
         return "—"
     return "%d" % max(0, int(math.floor(safety * tokens / per_req)))
-
-
-def _profile_k(args, profile: str, conc: int,
-               per_request: Optional[int] = None) -> Optional[int]:
-    if args.capacity and profile in args.capacity:
-        return args.capacity[profile]
-    if per_request is None:
-        per_request = args.per_request_tokens
-    return warm_target(profile, conc, args.caps, per_request, args.safety)
 
 
 def _wl(args, wid: str) -> Dict[str, Any]:
@@ -2069,138 +1756,26 @@ def _missing_tier_tokens(measure: Optional[Dict[str, Any]],
     return int(sum(v or 0 for t, v in toks.items() if t not in have))
 
 
-def _caveats(cells, args) -> List[str]:
-    """Say out loud that a line's TTFT was measured WITH the other tiers.
-
-    On one engine `--tiers` cannot withhold a tier: it can only decline to
-    count its hits.  So a deployment missing L2 still gets its KV from L2 --
-    and, below the point where the working set exceeds HBM, that is also the
-    only honest answer (both configurations keep everything resident and both
-    curves SHOULD coincide).  The difference between "with L2" and "without"
-    appears where a wave no longer fits in HBM, and only two engine
-    configurations can measure it.
-    """
-    if getattr(args, "flat", False):
-        return []
-
-    def prompt_total(conc: int) -> float:
-        """Prompt tokens the wave actually sent: one row_footprint per request,
-        counted ONCE even though two sibling cells share the same wave."""
-        seen, total = set(), 0
-        for c in cells:
-            if int(c["conc"]) != conc:
-                continue
-            wid = c.get("workload") or ""
-            if wid in seen:
-                continue
-            wl = args.workloads.get(wid) or {}
-            if wl:
-                seen.add(wid)
-                total += int(conc) * row_footprint(wl)
-        return float(total or conc)
-
-    lines: List[str] = []
-    for profile in args.profiles:
-        rows = []
-        for c in cells:
-            if c["profile"] != profile:
-                continue
-            tok = _missing_tier_tokens(c["measure"], profile)
-            if tok:
-                rows.append((int(c["conc"]), tok))
-        if not rows:
-            continue
-        worst = max(rows, key=lambda kv: kv[1])
-        share = 100.0 * worst[1] / max(1.0, prompt_total(worst[0]))
-        lack = [t for t in ("host", "storage")
-                if t not in set(PROFILES[profile]["tiers"])]
-        lines.append(
-            "- **%s 线的 TTFT 不是「没有 %s」的时延**：本场它缺 %s，但引擎上有，"
-            "测量波里最多有 **%s tok**（c%d，占该波 prompt 的 %d%%）由 %s 供给了，"
-            "这些行被记成「越界」。所以这条线的时延是**乐观值**（它测的是一台挂着 "
-            "%s 的引擎），不能当作去掉 %s 之后的性能。工作集一旦超过 HBM，无 %s 的"
-            "配置必须整段重算，差别就在这里产生 —— 要真实差值只能在**两种引擎配置**"
-            "上各跑一场，再在浏览器页叠加两条曲线（`--tiers` 单台引擎给不出"
-            "这一项）。"
-            % (dlab(profile, args), "+".join(lack), "+".join(lack),
-               _thousands(worst[1]), worst[0], int(round(share)),
-               "+".join(lack), "+".join(lack), "+".join(lack),
-               "+".join(lack)))
-    return lines
-
-
 def _verdict(cells, args) -> List[str]:
-    """One-sentence reading per workload, derived from the cells."""
+    """One-sentence reading per workload: the curve and the hit count only."""
     out: List[str] = []
     multi = len(args.workloads) > 1
-    if getattr(args, "flat", False):
-        # No tier claim to make: report the curve and the hit count only.
-        for wid, wl in args.workloads.items():
-            got = [c for c in cells if c.get("workload") == wid]
-            if not got:
-                continue
-            top = max(got, key=lambda c: c["conc"])
-            hit = sum(int(c["hits"] or 0) for c in got)
-            req = sum(int((c["measure"] or {}).get("requests") or 0)
-                      for c in got)
-            out.append("%s**直跑**：%d 个并发档全部实测；总命中 "
-                       "%d/%d 请求%s。曲线是「当前引擎配置下 场景×并发」的"
-                       "绝对值，层级归因不适用；换引擎参数再跑一次，在浏览器页叠加对比。"
-                       % ("%s：" % wl["label"] if multi else "",
-                          len(got), hit, req,
-                          "" if hit == 0 else
-                          "（非 0：说明冷重置后仍有副本，比较时注意）"
-                          if req else ""))
-        return out
     for wid, wl in args.workloads.items():
-        parts = []
-        for profile in args.profiles:
-            cell = _find_any(cells, wid, profile)
-            if not cell:
-                continue
-            full = _full_served_upto(cells, wid, profile, args.concurrency)
-            top = _find(cells, wid, profile, max(args.concurrency))
-            if full and full >= max(args.concurrency):
-                parts.append("**%s** 在全部并发下都命中（c%d 仍有 %d/%d）"
-                             % (dlab(profile, args),
-                                max(args.concurrency), cell["hits"],
-                                cell["measure"].get("requests") or 0))
-            elif full:
-                tail = ""
-                if top and not top.get("all_served"):
-                    tail = "；c%d 时只命中 %d/%d，平均 TTFT %s" % (
-                        max(args.concurrency), top["hits"],
-                        top["measure"].get("requests") or 0,
-                        cb._fmt_s(top["measure"].get("ttft_mean_ms")))
-                parts.append("**%s** 可全服务到 c%d%s"
-                             % (dlab(profile, args), full, tail))
-            else:
-                parts.append("**%s** 没有任何并发档全部命中"
-                             % dlab(profile, args))
-        if parts:
-            out.append(("结论（%s）：" % wl["label"] if multi else "结论：")
-                       + "；".join(parts) + "。")
-        # The single most common misreading of this report: the lines look
-        # "not measured" because they lie exactly on top of each other.  Below
-        # the smallest deployment's warm cap the (K, C) of every line coincide,
-        # so the engine runs ONE wave and each line is a different ledger over
-        # the same requests -- identical TTFT is arithmetic, not a gap.
-        shared = sorted({int(c["conc"]) for c in cells
-                         if c.get("workload") == wid
-                         and int(c.get("shared_by") or 1) > 1})
-        apart = sorted(set(args.concurrency) - set(shared))
-        if len(args.profiles) > 1 and shared:
-            out.append(
-                "读图提醒：%s 这些并发档上，各档部署是**同一次实测**（预热行数与"
-                "并发都相同 ⇒ 引擎只跑一波），按各自口径记账后 TTFT 必然一模一样，"
-                "曲线重合不是没测到。%s两条线的实际差别在命中/越界（§7）以及 %s。"
-                % ("、".join("c%d" % x for x in shared),
-                   "共用上限 %d 行，超过才分波。"
-                   % max(int(c.get("warm_target") or 0) for c in cells
-                         if int(c["conc"]) == max(shared))
-                   if apart else "本次所有并发都在上限之内，所以全程共用实测。",
-                   "、".join("c%d" % x for x in apart) if apart
-                   else "没有更高的档"))
+        got = [c for c in cells if c.get("workload") == wid]
+        if not got:
+            continue
+        top = max(got, key=lambda c: c["conc"])
+        hit = sum(int(c["hits"] or 0) for c in got)
+        req = sum(int((c["measure"] or {}).get("requests") or 0)
+                  for c in got)
+        out.append("%s**实测**：%d 个并发档全部实测；总命中 "
+                   "%d/%d 请求%s。曲线是「当前引擎配置下 场景×并发」的"
+                   "绝对值，层级归因不适用；换引擎参数再跑一次，在浏览器页叠加对比。"
+                   % ("%s：" % wl["label"] if multi else "",
+                      len(got), hit, req,
+                      "" if hit == 0 else
+                      "（非 0：说明冷重置后仍有副本，比较时注意）"
+                      if req else ""))
     return out
 
 
@@ -2441,7 +2016,6 @@ def build_payload(args, stamp: str, cells: List[Dict[str, Any]],
         "new_prompt_tokens": int(getattr(args, "new_prompt_tokens", 0)
                                  or 0),
         "cost": dict(getattr(args, "cost", None) or {}),
-        "flat": bool(getattr(args, "flat", False)),
         # the run's own per-request timeout (kvpress's --timeout).  None means
         # kvpress's default 3600 s; the report and the page name whichever was
         # used when they mark a † cell.
@@ -2618,9 +2192,8 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
     a.resume_from = list(doc.get("resumed_runs") or [])
     a.kept_cells = int(doc.get("kept_cells") or 0)
     a.concurrency = doc.get("concurrency") or DEFAULT_CONCURRENCY
-    a.profiles = [CELL_PROFILE_MAP.get(p, p)
-                  for p in (doc.get("profiles") or list(PROFILE_ORDER))]
-    a.flat = bool(doc.get("flat"))
+    a.profiles = [LEGACY_PROFILE_MAP.get(p, "live")
+                  for p in (doc.get("profiles") or ["live"])]
     wls = doc.get("workloads")
     if not wls:                                   # legacy scenario-only JSON
         wls = {}
@@ -2672,7 +2245,6 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
             if a.caps.get("chunked_prefill_size"):
                 break
     a.cost = doc.get("cost") or {}
-    a.flat = bool(doc.get("flat"))
     a.run_label = doc.get("label") or ""
     a.l3_clears = int(doc.get("l3_clears") or 0)
     a.l3_clear_failures = int(doc.get("l3_clear_failures") or 0)
@@ -2683,7 +2255,7 @@ def _args_from_doc(doc: Dict[str, Any]) -> Any:
         # derivable from the capacities + workload lengths
         a.unmatchable = {w["id"]: aligned for w, aligned
                          in degenerate_workloads(a.caps, a.workloads,
-                                                 flat_replay(a))}
+                                                 replay_regime(a))}
     return a
 
 
@@ -2743,11 +2315,11 @@ def salvage_from_analysis(args, stamp: str) -> Optional[Dict[str, Any]]:
     warm round -- wrote its own `kvpress-cap-*.analysis.json` the moment it
     finished.  The label re-states the plan coordinates (workload, chain,
     conc, K), and parse_measurement + summarise_cell turn the files back into
-    exactly the cell rows a bundle would have carried.  Which deployments a
-    wave belongs to is re-derived from the SAME resolve_warm the planner used
-    (a wave is shared by precisely the profiles whose K it equals), so a
-    salvaged run skips exactly the cells -- and only the cells -- that really
-    completed.  Returns None when the stamp owns no wave files at all."""
+    exactly the cell rows a bundle would have carried.  A wave belongs to
+    the run's single flavor (the as-is line, or the no-warmup recompute
+    line), so a salvaged run skips exactly the cells -- and only the cells
+    -- that really completed.  Returns None when the stamp owns no wave
+    files at all."""
     waves: Dict[Tuple[str, str, int, int], List[Tuple[int, Path]]] = {}
     warms: Dict[Tuple[str, str], List[Tuple[int, int, Path]]] = {}
     endpoints: set = set()
@@ -2775,25 +2347,9 @@ def salvage_from_analysis(args, stamp: str) -> Optional[Dict[str, Any]]:
         if not wl:
             skipped.append("%s/c%d（负载不在本次网格里）" % (wid, conc))
             continue
-        if getattr(args, "flat", False):
-            profiles = ["live"]
-        else:
-            pr = row_footprint(wl)
-            prof_pool = getattr(args, "plan_profiles", None) or args.profiles
-            profiles = [pf for pf in prof_pool
-                        if resolve_warm(args, pf, conc, pr) == k]
-            if not profiles:            # e.g. a nocache wave (k is always 0)
-                profiles = [pf for pf in prof_pool
-                            if pf == "nocache" and k == 0]
-        if not profiles:
-            if getattr(args, "flat", False):
-                # flat direct-run: K is the concurrency itself (or 0 single
-                # shot) and there is exactly one deployment; trust the wave
-                profiles = ["live"]
-            else:
-                skipped.append("%s/%s/c%d（没有任何档位的 K=%d；若崩溃那次是"
-                               "直跑，请加 --flat）" % (wid, cid, conc, k))
-                continue
+        # the wave's K is the concurrency itself (or 0 single-shot) and there
+        # is exactly one flavor per run; trust the wave
+        profiles = [args.profiles[0]]
         measures = [parse_measurement(f, k) for _r, f in
                     sorted(rep_files, key=lambda x: x[0])]
         measures = [m for m in measures if m.get("requests")]
@@ -2844,7 +2400,7 @@ def salvage_from_analysis(args, stamp: str) -> Optional[Dict[str, Any]]:
         "capacities": {t: args.caps.get(t) for t in
                        ("device_tokens", "host_tokens", "storage_tokens")},
         "capacity_source": args.capacity_source,
-        "safety": args.safety, "flat": bool(getattr(args, "flat", False)),
+        "safety": args.safety,
         "capacity_override": args.capacity or None,
         "turns": int(getattr(args, "turns", None) or 1),
         # replay waves recorded continuation in their run config; everything
@@ -2917,7 +2473,7 @@ def load_resume(args) -> None:
     Carrying data over is only honest when both halves describe the same
     experiment, so the capacity regime is compared field by field and a
     difference is refused rather than silently blended: mixing two K
-    derivations, two endpoints or flat with tiered into one ladder would
+    derivations, two endpoints or two run flavors into one ladder would
     produce a curve that no single engine configuration ever produced.
     """
     salvaged = False
@@ -2983,9 +2539,8 @@ def load_resume(args) -> None:
     bad: List[str] = []
     if doc.get("endpoint") != args.endpoint:
         bad.append("端点 %s → %s" % (doc.get("endpoint"), args.endpoint))
-    if bool(doc.get("flat")) != bool(args.flat):
-        bad.append("形态 %s → %s" % ("分层" if doc.get("flat") else "直跑",
-                                  "分层" if args.flat else "直跑"))
+    if doc.get("flat") is False:
+        bad.append("旧版运行（已退役的部署梯子时代），不能续跑；请直接重跑")
     if float(doc.get("safety") or 0) != float(args.safety):
         bad.append("安全系数 %s → %s" % (doc.get("safety"), args.safety))
     if (doc.get("capacity_override") or None) != (args.capacity or None):
@@ -3081,16 +2636,12 @@ def normalise_doc_profiles(doc: Dict[str, Any]) -> Dict[str, Any]:
     payload to the current keys, so one renderer serves both generations.
     Cell NAMES keep their old text (they are evidence labels); only the
     profile field used for lookups is mapped."""
-    # In stored cell names the bare `storage` / `l3` tokens always meant the
-    # CUMULATIVE ladder (device+host+storage); on the command line the same
-    # bare token means the device+storage deployment.  Two maps, no ambiguity.
     if doc.get("profiles"):
-        doc["profiles"] = sorted(
-            {CELL_PROFILE_MAP.get(p, p) for p in doc["profiles"]},
-            key=lambda x: (list(PROFILE_ORDER) + ["live"]).index(x))
+        doc["profiles"] = sorted({LEGACY_PROFILE_MAP.get(p, p)
+                                  for p in doc["profiles"]})
     for c in (doc.get("cells") or {}).values():
-        c["profile"] = CELL_PROFILE_MAP.get(c.get("profile"),
-                                           c.get("profile"))
+        c["profile"] = LEGACY_PROFILE_MAP.get(c.get("profile"),
+                                              c.get("profile"))
     return doc
 
 
@@ -3587,44 +3138,36 @@ def _print_plan(args, cells: Sequence[Dict[str, Any]],
             " ".join(str(w["prompt"]) + "x" + str(w["decode"])
                      for w in args.workloads.values()))))
     _log_recommended_ladders(args)
-    top_c = max(args.concurrency)
     asked = getattr(args, "plan_profiles", None) or args.profiles
     if asked != args.profiles:
         log("# 本次只扩测 %s；%s 沿用已有格子"
             % ("、".join(asked),
                "、".join(x for x in args.profiles if x not in asked)))
+    turns_n = max((turns_of(wl) for wl in args.workloads.values()),
+                  default=1)
     for wid, wl in args.workloads.items():
         # the SAME number plan_chains divides capacity by: a conversation
-        # occupies its prompt plus the tokens it is generating.  Printing
-        # prompt+decode here would show a K the run never used.
+        # occupies its prompt plus the tokens it is generating.
         pr = row_footprint(wl)
         ks = []
         for profile in asked:          # K only matters for what gets measured
-            if profile == "nocache":   # nothing is ever warmed
-                ks.append("%s K=0（不预热）" % dlab(profile, args))
-                continue
-            k = None if pr <= 0 else _profile_k(args, profile, top_c, pr)
-            ks.append("%s K=%s" % (dlab(profile, args),
-                                   ("0（不预热）" if profile == "nocache"
-                    else ("unbounded" if k is None else k))))
+            d = dlab(profile, args)
+            if profile == "nocache" or turns_n <= 1:
+                ks.append("%s K=0（不预热）" % d)
+            else:
+                ks.append("%s K=C（预热行=记录行）" % d)
         log("#   %-22s prompt %-6d decode %-5d KV %-6d | %s"
-            % (wl["label"], wl["prompt"], wl["decode"],
-             # what K is divided by: the recorded round's footprint
-             row_footprint(wl), " · ".join(ks)))
-    conv = flat_replay(args) and max(
-        (turns_of(wl) for wl in args.workloads.values()), default=1) >= 2
-    single_shot = max((turns_of(wl) for wl in args.workloads.values()),
-                      default=1) <= 1
+            % (wl["label"], wl["prompt"], wl["decode"], pr,
+               " · ".join(ks)))
+    conv = replay_regime(args) and turns_n >= 2
     log("# 形态：%s" % (
-        ("直跑（默认）：replay 续写——第 t 轮前缀 = 上一轮前缀 ⊕ 引擎回吐"
-         " N ⊕ 新增提示词 L（数据集连续段，本次 L=%d）；记录第 2..K 轮取"
-         "均值；一条实测曲线"
-         % int(getattr(args, "new_prompt_tokens", 0) or 0) if conv else
-         "直跑（dataset 续写）：不折算 K、格间不复用，一条实测曲线"
-         if not single_shot else
-         "直跑（默认）：不折算 K、不预热，一条实测曲线")
-        if args.flat else
-        "分层 --tiers %s" % ",".join(args.profiles)))
+        "replay 续写——第 t 轮前缀 = 上一轮前缀 ⊕ 引擎回吐 N ⊕ 新增提示词 L"
+        "（数据集连续段，本次 L=%d）；记录第 2..K 轮取均值；一条实测曲线"
+        % int(getattr(args, "new_prompt_tokens", 0) or 0)
+        if conv else
+        "dataset 续写：不折算 K、格间不复用，一条实测曲线"
+        if turns_n >= 2 else
+        "不折算 K、不预热，一条实测曲线"))
     log("# 执行策略：%s" % (
         "replay 链：每个负载一次冷重置，之后每格 预热(第1..K-1轮)→记录(第K轮) "
         "按并发升序连着跑，格间不清缓存，记录波按轮次奇偶交替入场方向（偶数轮"
@@ -3633,10 +3176,8 @@ def _print_plan(args, cells: Sequence[Dict[str, Any]],
         "的只是同会话的等深/更深副本，不改变命中深度"
         if conv else
         "每格自成一条链：格内按轮发（第 1..K-1 轮预热 → 第 K 轮记录），格与格"
-        "之间一律冷重置" if getattr(args, "flat", False) and max(
-            (turns_of(wl) for wl in args.workloads.values()), default=1) >= 2
-        else "链式复用（并发升序、同并发按 warm 升序；warm ≥ 链内已触碰行上限"
-             "则继承状态并只增量预热，否则另起一链冷重置）"))
+        "之间一律冷重置" if turns_n >= 2 else
+        "每格一次冷重置：不预热，直接测一条 C 个不同前缀的波"))
     for ch in chains:
         wl = args.workloads[ch["workload"]]
         # with a conversation the warm rows are walked turn by turn, so the
@@ -3649,13 +3190,11 @@ def _print_plan(args, cells: Sequence[Dict[str, Any]],
         log("#   %s [%s] 冷重置1 · %s · 波 %d"
             % (ch["id"], wl["label"], warm_note, len(ch["waves"])))
         for w in ch["waves"]:
-            who = "、".join(PROFILES[parse_cell(c)[1]]["label"]
-                            for c in w["cells"])
-            log("#      c%-3d warm=%-4s 共享 %d 档部署(%s)%s%s"
-                % (w["c"], w["k"], len(w["cells"]), who,
+            log("#      c%-3d warm=%-4s %s%s"
+                % (w["c"], w["k"],
                    "" if w["k"] >= w["c"] else
-                   "  ← 冷尾 %d 行" % (w["c"] - w["k"]),
-                   " · 波前清 L3" if w["step"].get("clear_l3") else ""))
+                   "← 冷尾 %d 行 " % (w["c"] - w["k"]),
+                   "· 波前清 L3" if w["step"].get("clear_l3") else ""))
     cost = plan_cost(args, cells, chains)
     tokens = cost["cold_tokens"]
     est = (tokens / 5170.0 + cost["hit_tokens"] / 20000.0
@@ -3853,13 +3392,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         _die("--endpoint (or --config with [target].endpoint) is required")
 
     # ONE mode: walk the concurrency ladder against the engine as it
-    # stands (the old `--tiers` deployment ladder is gone -- its payloads
-    # still render in the viewer, they are just no longer producible).
-    # `--no-warmup` runs the same ladder WITHOUT the warm phase: every row
-    # is recomputed, one cold reset per point (physics: a cold wave may
-    # not ride on the previous wave's KV).
+    # stands.  `--no-warmup` runs the same ladder WITHOUT the warm phase:
+    # every row is recomputed, one cold reset per point (physics: a cold
+    # wave may not ride on the previous wave's KV).
     args.profiles = ["nocache" if args.no_warmup else "live"]
-    args.flat = True
     args.safety = DEFAULT_SAFETY
     args.capacity = None
     args.capacity_override = None
@@ -3901,21 +3437,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         # the carried cells widen the reported grid (and the axes the report
         # iterates), but never the plan: they are in skip_cells below
         carried = {r["profile"] for r in args.resume_rows}
-        # --tiers on a resume means "extend THESE lines, carry the rest": a
-        # line the user did not ask for keeps its old cells and gets no new
-        # ones, otherwise a resume quietly re-measures deployments they only
-        # wanted to see again.  The report still shows every line.
-        args.plan_profiles = [x for x in PROFILE_ORDER if x in args.profiles]
-        if args.flat:
-            args.plan_profiles = ["live"]
+        args.plan_profiles = list(args.profiles)
         args.plan_concurrency = list(args.concurrency)
-        idle = [x for x in carried if x not in args.plan_profiles]
-        if idle:
-            log("NOTE: 未指定但将沿用的部署：%s —— 只带入已有格子，不扩测"
-                % "、".join(idle))
-        args.profiles = ([x for x in PROFILE_ORDER if x in carried
-                          or x in args.profiles]
-                         + (["live"] if "live" in carried else []))
+        args.profiles = sorted({*args.profiles, *carried})
         for r in args.resume_rows:
             wid = r["workload"]
             if wid and wid not in args.workloads:
@@ -3957,7 +3481,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                  measured_prompt(wl), wl["prompt"],
                                  turns_of(wl), wl["decode"], max(1, fit)))
 
-    bad = degenerate_workloads(args.caps, args.workloads, flat_replay(args))
+    bad = degenerate_workloads(args.caps, args.workloads, replay_regime(args))
     args.unmatchable = {w["id"]: aligned for w, aligned in bad}
     if bad:
         chunk = int(args.caps["chunked_prefill_size"])

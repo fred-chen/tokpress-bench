@@ -335,6 +335,17 @@ const fmtDur = (ms) => {
   if (s >= 1) return s.toFixed(2) + "s";
   return Math.round(ms) + "ms";
 };
+/* axis formatters for duration charts: ONE unit (seconds) across every
+   tick so equal visual gaps stay equal ratios -- fmtDur's ms/s/m/h mix made
+   the same 1-2-5 decade read like different scales */
+const fmtSecV = (s) => {
+  if (s == null || !isFinite(s)) return "—";
+  const v = s >= 100 ? Math.round(s)
+          : s >= 10 ? Math.round(s * 10) / 10
+          : Math.round(s * 100) / 100;
+  return String(v) + "s";
+};
+const fmtSec = (ms) => (ms == null || !isFinite(ms)) ? "—" : fmtSecV(ms / 1000);
 const fmtSpan = (s) => {
   /* `measure.wall_s` is a wall SPAN in seconds, not a latency in ms */
   if (s == null || !isFinite(s)) return "—";
@@ -538,9 +549,7 @@ function chartBlock(xs, series, opts) {
 /* ---- picker -------------------------------------------------------------- */
 function badge(run) {
   let t = run.series === "benefit"
-    ? '<span class="tag">收益阶梯</span>'
-    : (run.flat ? '<span class="tag flat">直跑</span>'
-                : '<span class="tag">分层</span>');
+    ? '<span class="tag">收益阶梯</span>' : "";
   if ((run.turns || 1) > 1) t += '<span class="tag">' + run.turns + " 轮</span>";
   return t;
 }
@@ -845,8 +854,7 @@ function summaryTable(runs) {
       esc(r.file) + "</code></td><td>" + esc(d.stamp || "") + "</td><td>" +
       esc(d.endpoint || "") + "</td><td>" +
       (r.series === "benefit" ? "收益阶梯（" + ((d.layers || []).join(" → ") ||
-        "?") + "）" : (d.flat ? "直跑" : "分层 --tiers") +
-        ((d.turns || 1) > 1 ? " · " + d.turns + " 轮" : "")) +
+        "?") + "）" : ((d.turns || 1) > 1 ? d.turns + " 轮" : "")) +
       "</td><td>" + esc(wl) + "</td><td>" +
       [...new Set(Object.keys(d.cells || {}).map((k) => {
         const m = /xc(\d+)xd/.exec(k); return m ? Number(m[1]) : 0;
@@ -902,11 +910,11 @@ const CAP_METRICS = [
   { key: "decode_tps_wall", head: "3. decode tokens/s（wall 口径，整波合计）",
     fmt: fmtTps, log: false, height: 300, unit: "tokens/s" },
   { key: "ttft_mean_ms", head: "4. 每请求 TTFT（首 token 时延，对数轴）",
-    fmt: fmtDur, log: true, height: 320, unit: "ms" },
+    fmt: fmtSec, log: true, height: 320, unit: "s（秒）" },
   { key: "tpot_mean_ms", head: "5. 每请求 TPOT（ms/token，对数轴）",
     fmt: fmtMs, log: true, height: 300, unit: "ms/token" },
   { key: "wall_s", head: "6. 完成所有请求的时间（该轮派发 → 全部结束，对数轴）",
-    fmt: fmtSpan, log: true, height: 300, unit: "s（秒）" },
+    fmt: (s) => fmtSecV(s), log: true, height: 300, unit: "s（秒）" },
 ];
 
 const CLIENT_TIMEOUT_S = 3600;  // kvpress's default; payload may override
@@ -1192,7 +1200,7 @@ function benRender(runs) {
     if (!ttft.length) return;
     out.push("<h3>" + esc(f.label) + "</h3>" +
       "<h4>每请求 TTFT（对数轴）</h4>" +
-      chartBlock(uniq, ttft, { log: true, yFmt: fmtDur, yUnit: "ms",
+      chartBlock(uniq, ttft, { log: true, yFmt: fmtSec, yUnit: "s（秒）",
                                xUnit: X_UNIT_CONC, height: 320 }) +
       "<h4>每请求 decode 速度</h4>" +
       chartBlock(uniq, tps, { yFmt: (v) => v.toFixed(0) + " tok/s",
