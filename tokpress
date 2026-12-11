@@ -56,7 +56,6 @@ import numpy as np
 
 VERSION = "0.1.0"
 RESULT_SCHEMA = "tokpress.result/1"
-MAX_CONCURRENCY = 128
 DEFAULT_ENDPOINT = "http://127.0.0.1:30000"
 
 # Dataset generation constants.
@@ -862,9 +861,6 @@ def prepare_args(args: argparse.Namespace,
         raise SystemExit("--prompt-tokens must be >= 1")
     if args.num_requests < 1:
         raise SystemExit("--num-requests must be >= 1")
-    if args.num_requests > MAX_CONCURRENCY:
-        raise SystemExit("--num-requests must be <= %d (got %d)"
-                         % (MAX_CONCURRENCY, args.num_requests))
     if args.dataset_offset < 0:
         raise SystemExit("--dataset-offset must be >= 0 (got %d)"
                          % args.dataset_offset)

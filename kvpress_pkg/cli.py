@@ -121,7 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--prompt-tokens", type=int, default=None,
                      help="prompt token ids per request")
     run.add_argument("--num-requests", type=int, default=None,
-                     help="number of prompts in flight (>= 1, <= 128)")
+                     help="number of prompts in flight (>= 1; bounded by the dataset's row count)")
     run.add_argument("--dataset-offset", type=int, default=None,
                      help="request i uses row offset+i; rows are never cycled")
     run.add_argument("--decode-tokens", type=int, default=None,
