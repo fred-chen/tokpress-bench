@@ -636,19 +636,36 @@ function renderHomeList() {
       (rows.length === total ? "" : "（筛出 " + rows.length + " 个）");
   }
 }
-function renderPicker(runs) {
-  if (!runs || !runs.length) {
+function pickerRows() {
+  /* this series' files, narrowed by the keyword box in the toolbar --
+     the box filters the list above it, it no longer loads anything by
+     name (the catalogue is the only source of files) */
+  return fileFilter((STATE.files || []).filter((r) => r.series === SERIES),
+                    { q: STATE.q });
+}
+function renderPicker() {
+  const mine = (STATE.files || []).filter((r) => r.series === SERIES);
+  if (!mine.length) {
     $("picker").innerHTML = '<p class="hint">暂无运行：跑一次对应的 e2e 脚本' +
       "之后，数据文件会出现在这里。</p>";
     return;
   }
+  const rows = pickerRows();
+  if (!rows.length) {
+    $("picker").innerHTML = '<p class="hint">没有符合筛选条件的文件（共 ' +
+      mine.length + " 个）。清空关键字看全部。</p>";
+    return;
+  }
+  const loaded = {};
+  (STATE.runs || []).forEach((r) => { loaded[r.file] = true; });
   let h = "<table><thead><tr><th></th><th>数据文件</th><th>系列名</th>" +
     "<th>类别</th><th>并发档</th><th>格数</th><th>修改时间</th>" +
     "</tr></thead><tbody>";
-  runs.forEach((run, i) => {
+  rows.forEach((run, i) => {
     const sid = "pick" + i;
     h += '<tr><td><input type=checkbox id="' + sid + '" data-file="' +
-      esc(run.file) + '"></td><td><label for="' + sid + '"><code>' +
+      esc(run.file) + '"' + (loaded[run.file] ? " checked" : "") +
+      '></td><td><label for="' + sid + '"><code>' +
       esc(run.file) + "</code></label></td><td>" +
       esc(run.label || run.stamp) + "</td><td>" + badge(run) + "</td><td>" +
       (run.concurrency || []).map((c) => "c" + c).join(",") + "</td>" +
@@ -658,8 +675,10 @@ function renderPicker(runs) {
   h += "</tbody></table>";
   h += '<p class="hint">同一张图里可以选多个文件：<b>每个系列一种颜色</b>（同一' +
     "部署的不同运行也会分到不同颜色），曲线都是浏览器现在就从" +
-    "这些 JSON 画出来的。</p>";
+    "这些 JSON 画出来的。已加载的文件保持勾选；刷新清单不会丢这个状态。</p>";
   $("picker").innerHTML = h;
+  setStatus("清单里本系列 " + mine.length + " 个运行" +
+    (rows.length === mine.length ? "" : "（筛出 " + rows.length + " 个）"));
 }
 async function refreshCatalogue() {
   setStatus("读取清单…");
@@ -671,14 +690,11 @@ async function refreshCatalogue() {
       renderHomeList();
       return;
     }
-    const mine = STATE.files.filter((r) => r.series === SERIES);
-    renderPicker(mine);
-    setStatus("清单里本系列 " + mine.length + " 个运行（" +
-      (cat.generated_at || "?") + "）");
+    renderPicker();
   } catch (e) {
     $("picker").innerHTML = '<p class="warn">读不到清单 <code>' + CATALOGUE +
       "</code>（" + esc(e.message) + "）。若本页不在 <code>runs/</code> 下，" +
-      "请把页面和 JSON 放在同一目录；也可以在下面直接输入文件名。</p>";
+      "请把页面和 JSON 放在同一目录，然后点「刷新清单」。</p>";
     setStatus("清单不可用");
   }
 }
@@ -723,6 +739,7 @@ async function loadFiles(files) {
       setStatus("两类数据混选：在本页一起显示（每个系列一种颜色）");
     }
   }
+  if (SERIES !== null) renderPicker();   // loaded files stay checked
   render();
   setStatus("已加载 " + STATE.runs.length + " 个运行" + (bad.length
     ? "；失败 " + bad.length + " 个：" + bad.map((b) => b.file).join(", ") : ""));
@@ -1302,13 +1319,10 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("load")) $("load").addEventListener(
     "click", () => loadFiles(selectedFiles()));
   if ($("clear")) $("clear").addEventListener("click", clearAll);
-  if ($("addmanual")) {
-    $("addmanual").addEventListener("click", () => {
-      const v = $("manual").value.trim();
-      if (v) loadFiles([v]);
-    });
-    $("manual").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") { $("addmanual").click(); }
+  if ($("q")) {
+    $("q").addEventListener("input", () => {
+      STATE.q = $("q").value;
+      renderPicker();
     });
   }
   refreshCatalogue().then(() => { if (pre.length) loadFiles(pre); });
@@ -1359,16 +1373,14 @@ def render_page(*, series: Optional[str], css: str, switcher: str = "",
             "<button id=refresh>刷新清单</button>"
             "<button id=load class=primary>加载选中</button>"
             "<button id=clear>清空</button>"
+            "<input id=q placeholder=\"输入关键字筛选上面的文件"
+            "（文件名 / 系列名 / 时间戳）\" "
+            "style=\"flex:1;min-width:240px;padding:5px 8px;"
+            "border:1px solid #b8c2d0;border-radius:6px;font:inherit\">"
             "<span id=status></span></div>"
             "<h2>选择数据文件</h2>"
             "<div id=picker class=pick><p class=hint>暂无运行：正在扫描…</p>"
             "</div>"
-            "<div class=bar style=\"margin-top:10px\">"
-            "<input id=manual placeholder=\"或输入文件名，如 "
-            "e2e-capacity-20261209-112413-a100-l1-l2.json\" "
-            "style=\"flex:1;min-width:320px;padding:5px 8px;"
-            "border:1px solid #b8c2d0;border-radius:6px;font:inherit\">"
-            "<button id=addmanual>按名字加载</button></div>"
             "<section id=out hidden></section>")
 
     head = ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"

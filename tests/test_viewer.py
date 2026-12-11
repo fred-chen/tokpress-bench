@@ -310,7 +310,12 @@ def _smoke(page, payloads):
     line = [ln for ln in got.stdout.splitlines()
             if ln.startswith("SMOKE_JSON ")]
     assert line, got.stdout[-500:]
-    return json.loads(line[0][len("SMOKE_JSON "):])
+    out = json.loads(line[0][len("SMOKE_JSON "):])
+    pick = [ln for ln in got.stdout.splitlines()
+            if ln.startswith("SMOKE_PICK ")]
+    if pick:
+        out["pick"] = json.loads(pick[0][len("SMOKE_PICK "):])
+    return out
 
 
 def test_recalc_baseline_and_warm_runs_share_one_panel(tmp_path):
@@ -349,6 +354,26 @@ def test_recalc_baseline_and_warm_runs_share_one_panel(tmp_path):
     assert cap["svg"] >= 7             # six metrics + the hits chart together
     # a lone turns=1 run also renders -- the shape key must not need -t2
     assert _smoke(page, [r])["series"]["capacity"]["facets"] == 1
+
+
+def test_series_page_filters_the_list_and_keeps_loaded_checked(tmp_path):
+    """The old "type a filename to load it" box is gone: the keyword box
+    narrows the file list above it, and runs that are already loaded come
+    back checked -- otherwise 刷新清单 would silently drop the reader's
+    selection mid-comparison."""
+    page = vw.write_page(tmp_path, "capacity", css="body{}")[
+        "capacity-index.html"]
+    html = page.read_text(encoding="utf-8")
+    assert "addmanual" not in html and "按名字加载" not in html
+    assert 'id=q' in html and "筛选上面的文件" in html
+    payload = tmp_path / "e2e-capacity-C1-a100-l1.json"
+    payload.write_text(json.dumps(_capacity_payload("C1", "a100")),
+                       encoding="utf-8")
+    pick = _smoke(page, [payload])["pick"]
+    assert pick["rows"] == 2 and pick["checked"] == 1
+    assert pick["narrow_rows"] == 1 and pick["narrow_has_b"]
+    assert not pick["narrow_has_a"]
+    assert "筛出 1 个" in pick["status"]
 
 
 def test_timeout_cut_cells_are_marked_in_the_browser_page(tmp_path):

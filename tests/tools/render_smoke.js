@@ -22,8 +22,11 @@ const payloads = process.argv.slice(3).map((f) => ({
 
 const stub = { textContent: "", innerHTML: "", hidden: true, value: "",
                addEventListener() {} };
+const _els = {};
 globalThis.document = { addEventListener() {},
-  getElementById() { return Object.assign({}, stub); },
+  getElementById(id) {
+    return (_els[id] = _els[id] || Object.assign({ id: id }, stub));
+  },
   querySelectorAll() { return []; } };
 globalThis.window = {};
 globalThis.location = { search: "", replace() {} };
@@ -93,6 +96,30 @@ const SAMPLE = [
   { file: "e2e-cache-benefit-c.json", series: "benefit", mtime: "2026-12-09 09:00:00" },
   { file: "e2e-capacity-a.json", series: "capacity", mtime: "2026-12-05 12:00:00" },
 ];
+// picker: the keyword box narrows the list above it (it no longer loads by
+// name), and files that are already loaded come back checked
+const PICK = [
+  { file: "x-a.json", series: SERIES || "capacity", label: "alpha" },
+  { file: "x-b.json", series: SERIES || "capacity", label: "beta" },
+  { file: "y-c.json", series: (SERIES || "capacity") === "capacity"
+      ? "benefit" : "capacity", label: "gamma" },
+];
+STATE.files = PICK;
+STATE.runs = [{ file: "x-b.json", series: SERIES || "capacity", doc: {} }];
+STATE.q = "";
+renderPicker();
+const pickAll = document.getElementById("picker").innerHTML;
+STATE.q = "beta";
+renderPicker();
+const pickNarrow = document.getElementById("picker").innerHTML;
+console.log("SMOKE_PICK " + JSON.stringify({
+  rows: (pickAll.match(/data-file=/g) || []).length,
+  checked: (pickAll.match(/ checked/g) || []).length,
+  narrow_rows: (pickNarrow.match(/data-file=/g) || []).length,
+  narrow_has_b: pickNarrow.indexOf("x-b.json") >= 0,
+  narrow_has_a: pickNarrow.indexOf("x-a.json") >= 0,
+  status: document.getElementById("status").textContent,
+}));
 console.log("SMOKE_LIST " + JSON.stringify({
   default_order: fileOrder(SAMPLE, "time_desc").map((r) => r.file),
   oldest_first: fileOrder(SAMPLE, "time_asc").map((r) => r.file),
