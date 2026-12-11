@@ -636,7 +636,7 @@ function lineChart(opts) {
       if (b < a * 1.5) return;
       [[i - 1, q.y], [i, p.y]].forEach((iv) => {
         allMarks.push({ dk: sidx + ":" + iv[0],
-                        x: xOf(iv[0]), y: yOf(iv[1]),
+                        x: xOf(iv[0]), y: yOf(iv[1]), v: iv[1],
                         t: (opts.yFmt || fmtTok)(iv[1]), color: ser.color });
       });
     });
@@ -651,7 +651,18 @@ function lineChart(opts) {
   });
   Object.keys(byx).forEach((k) => {
     let prev = -1e9;
+    // near-coincident points read as one blob: keep ONE label per cluster,
+    // showing the larger value (and its series colour)
+    const kept = [];
     byx[k].sort((a2, b2) => a2.y - b2.y).forEach((mk) => {
+      const last = kept[kept.length - 1];
+      if (last && Math.abs(mk.y - last.y) < 12) {
+        if (mk.v > last.v) kept[kept.length - 1] = mk;
+      } else {
+        kept.push(mk);
+      }
+    });
+    kept.forEach((mk) => {
       let ly = mk.y - 8;
       if (ly < prev + 11) ly = prev + 11;
       prev = ly;
