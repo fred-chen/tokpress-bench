@@ -104,25 +104,13 @@ def _prefill_tps(sample: Dict[str, Any]) -> Any:
     return None
 
 
-def _total_tps(sample: Dict[str, Any]) -> Any:
-    """Whole-request rate: (prompt + completion) tokens / wall."""
-    prompt = sample.get("prompt_tokens_server")
+def _decode_ms(sample: Dict[str, Any]) -> Any:
+    """Decode phase wall time: end-to-end wall minus TTFT."""
     lat = sample.get("latency_ms")
-    comp = sample.get("completion_tokens")
-    if (sample.get("ok") and isinstance(prompt, (int, float))
-            and isinstance(lat, (int, float)) and lat > 0
-            and isinstance(comp, (int, float))):
-        return round((prompt + comp) * 1000.0 / lat, 1)
-    return None
-
-
-def _hit_rate(sample: Dict[str, Any]) -> Any:
-    """Per-request cache-hit rate in percent: cached / prompt (server)."""
-    prompt = sample.get("prompt_tokens_server")
-    cached = sample.get("cached_tokens")
-    if (sample.get("ok") and isinstance(prompt, (int, float)) and prompt > 0
-            and isinstance(cached, (int, float)) and cached >= 0):
-        return round(cached * 100.0 / prompt, 2)
+    ttft = sample.get("ttft_ms")
+    if (sample.get("ok") and isinstance(lat, (int, float))
+            and isinstance(ttft, (int, float))):
+        return round(lat - ttft, 1)
     return None
 
 
@@ -150,105 +138,65 @@ def render_markdown(analysis: Dict[str, Any],
     del model  # model lives in the result file; keep the header short
     lines.append("")
 
-    ok_samples = [s for s in samples if s.get("ok")]
-    attributions = analysis.get("attributions") or []
-
-    def _avg(key: str) -> Any:
-        vals = [s.get(key) for s in ok_samples
-                if isinstance(s.get(key), (int, float))]
-        return round(sum(vals) / len(vals), 3) if vals else None
-
-    def _avg_fn(fn) -> Any:
-        vals = [fn(s) for s in ok_samples]
-        vals = [v for v in vals if v is not None]
-        return round(sum(vals) / len(vals), 1) if vals else None
-
-    def _total(key: str) -> Any:
-        vals = [s.get(key) for s in ok_samples
-                if isinstance(s.get(key), (int, float))]
-        return round(sum(vals), 3) if vals else None
-
-    stat_headers = ["metric", "n", "mean", "p50", "p75", "p95", "p99",
+    stat_headers = ["metric", "n", "mean", "p50", "p90", "p95", "p99",
                     "min", "max"]
-
-    def _stat_row(label: str, key: str, scale: float = 1.0) -> List[Any]:
+    stat_rows: List[List[Any]] = []
+    for label, key in (("TTFT (ms)", "ttft_ms"), ("Latency (ms)", "latency_ms")):
         block = summary.get(key) or {}
-        vals = [block.get(k)
-                for k in ("mean", "p50", "p75", "p95", "p99", "min", "max")]
-        return ([label, block.get("n", 0)]
-                + [None if v is None else round(v * scale, 3) for v in vals])
-
-    # ---- 1. throughput ---------------------------------------------------
-    lines.append("#### 1. 吞吐分析")
-    lines.append("")
-    lines.append("总量按整波 wall 折算；per-request 平均 = 各成功请求自身速率"
-                 "的均值。decode 速率只统计解码超过 1 个 token 的请求"
-                 "（prefill 模式下为空）。")
-    lines.append("")
-    lines.append(_table(
-        ("指标", "总量", "per-request 平均"),
-        [["tokens/s", summary.get("total_tokens_per_s"),
-          _avg_fn(_total_tps)],
-         ["prefill tokens/s", summary.get("prefill_tokens_per_s"),
-          _avg_fn(_prefill_tps)],
-         ["decode tokens/s", summary.get("completion_tokens_per_s"),
-          _avg("output_tokens_per_s")]]))
-    lines.append("")
-    tps_rows = [[sample.get("index", "-"), _total_tps(sample),
-                 _prefill_tps(sample), sample.get("output_tokens_per_s")]
-                for sample in samples]
-    tps_rows.append(["total/avg", _avg_fn(_total_tps),
-                     _avg_fn(_prefill_tps), _avg("output_tokens_per_s")])
-    lines.append(_table(("#", "tokens/s", "prefill tok/s", "decode tok/s"),
-                        tps_rows))
-    lines.append("")
-
-    # ---- 2. TTFT -----------------------------------------------------------
-    lines.append("#### 2. TTFT 时延分析")
-    lines.append("")
-    lines.append(_table(
-        ("#", "TTFT (ms)", "basis"),
-        [[sample.get("index", "-"), sample.get("ttft_ms"),
-          sample.get("ttft_basis") or "-"]
-         for sample in samples] or [["-", "-", "-"]]))
-    lines.append("")
-    lines.append(_table(stat_headers, [_stat_row("TTFT (ms)", "ttft_ms")]))
+        stat_rows.append([
+            label, block.get("n", 0),
+            block.get("mean"), block.get("p50"), block.get("p90"),
+            block.get("p95"), block.get("p99"), block.get("min"),
+            block.get("max"),
+        ])
+    tpot_block = summary.get("tpot_ms") or {}
+    has_decode = bool(tpot_block.get("n"))
+    if has_decode:
+        stat_rows.append([
+            "TPOT (ms)", tpot_block.get("n", 0),
+            tpot_block.get("mean"), tpot_block.get("p50"),
+            tpot_block.get("p90"), tpot_block.get("p95"),
+            tpot_block.get("p99"), tpot_block.get("min"),
+            tpot_block.get("max"),
+        ])
+    if has_decode:
+        out_block = summary.get("output_tokens_per_s") or {}
+        stat_rows.append([
+            "TPS", out_block.get("n", 0),
+            out_block.get("mean"), out_block.get("p50"),
+            out_block.get("p90"), out_block.get("p95"),
+            out_block.get("p99"), out_block.get("min"),
+            out_block.get("max"),
+        ])
+    lines.append("#### TTFT / TPOT / Latency / TPS")
+    lines.append(_table(stat_headers, stat_rows))
     lines.append("")
 
-    # ---- 3. request completion time ------------------------------------------
-    lines.append("#### 3. 请求完成时间分析")
-    lines.append("")
-    lines.append("总完成时间（wall，首请求发出 → 末请求完成）：%s s"
-                 "（成功 %s / 失败 %s）"
-                 % (_fmt(summary.get("wall_s")), summary.get("ok", "-"),
-                    summary.get("failed", "-")))
-    lines.append("")
-    lines.append(_table(
-        ("#", "完成时间 ms", "状态", "error"),
-        [[sample.get("index", "-"), sample.get("latency_ms"),
-          "ok" if sample.get("ok") else "FAILED",
-          "-" if not sample.get("error") else str(sample["error"])[:60]]
-         for sample in samples] or [["-", "-", "-", "-"]]))
-    lines.append("")
-    lines.append(_table(stat_headers,
-                        [_stat_row("完成时间 (ms)", "latency_ms")]))
-    lines.append("")
-
-    # ---- 4. cache hit rate ------------------------------------------------------
-    lines.append("#### 4. 命中率分析")
-    lines.append("")
     rate = summary.get("cache_hit_token_rate")
-    if rate is None:
-        lines.append("引擎未上报 cached tokens，命中率不可用。")
-    else:
-        lines.append("总命中率（按 token 加权）：%s（cached %s / prompt %s tok）"
-                     % ("%.2f%%" % (rate * 100),
-                        summary.get("cached_tokens_total", "-"),
-                        summary.get("prompt_tokens_total", "-")))
+    wall_rows = [
+        ["wall time (s)", summary.get("wall_s")],
+        ["requests (ok / total)", "%s / %s" % (summary.get("ok", "-"),
+                                               summary.get("requests", "-"))],
+        ["prefill tokens (server)", summary.get("prompt_tokens_total")],
+        ["cache-hit tokens", summary.get("cached_tokens_total")],
+        ["prefill compute tokens", summary.get("prefill_compute_tokens")],
+        ["decode tokens", summary.get("decode_tokens_total")],
+        ["cache hit rate (tokens)",
+         None if rate is None else "%.2f%%" % (rate * 100)],
+        ["aggregate TPS (prefill, wall)",
+         summary.get("prefill_tokens_per_s")],
+        ["aggregate TPS (decode, wall)",
+         summary.get("completion_tokens_per_s")],
+        ["requests/s", summary.get("rps")],
+    ]
+    lines.append("#### Wall-clock totals")
+    lines.append(_table(("metric", "value"), wall_rows))
     lines.append("")
+
     tier_rows = [[tier, count,
                   (attribution.get("tier_tokens") or {}).get(tier, 0)]
                  for tier, count in (attribution.get("tier_counts") or {}).items()]
+    lines.append("#### Cache tiers")
     lines.append(_table(("cache", "requests", "cached tokens"),
                         tier_rows or [["-", 0, 0]]))
     if "unavailable" in (attribution.get("tier_counts") or {}):
@@ -257,38 +205,75 @@ def render_markdown(analysis: Dict[str, Any],
                      "see analysis.json")
     lines.append("")
 
-    hit_rows: List[List[Any]] = []
+    attributions = analysis.get("attributions") or []
+    sample_rows: List[List[Any]] = []
     for index, sample in enumerate(samples):
         attribution_row = (attributions[index]
                            if index < len(attributions) else {})
-
+        prompt = "%s / %s" % (sample.get("prompt_tokens_target", "-"),
+                              sample.get("prompt_tokens_server", "-"))
+        error = sample.get("error")
         def capacity(key: str) -> Any:
             value = attribution_row.get(key)
             return "-" if value is None else value
 
-        hit_rows.append([
+        tpot = sample.get("tpot_ms")
+        sample_rows.append([
             sample.get("index", "-"),
-            _hit_rate(sample),
+            sample.get("dataset_row", "-"),
+            "ok" if sample.get("ok") else "FAILED",
+            prompt,
+            sample.get("ttft_ms"),
+            _prefill_tps(sample),
+            tpot,
+            sample.get("output_tokens_per_s"),
+            _decode_ms(sample),
+            sample.get("latency_ms"),
+            sample.get("completion_tokens"),
             capacity("device"),
             capacity("host"),
             capacity("storage"),
             attribution_row.get("tier", "-"),
+            "-" if not error else str(error)[:60],
         ])
-    hit_rows.append(["total/avg", _avg_fn(_hit_rate), _total("device"),
-                     _total("host"), _total("storage"), "-"])
-    lines.append(_table(("#", "命中率", "device", "host", "storage", "tier"),
-                        hit_rows))
+    if sample_rows:
+        ok_samples = [s for s in samples if s.get("ok")]
+
+        def _avg(key: str) -> Any:
+            vals = [s.get(key) for s in ok_samples
+                    if isinstance(s.get(key), (int, float))]
+            return round(sum(vals) / len(vals), 3) if vals else None
+
+        def _avg_fn(fn) -> Any:
+            vals = [fn(s) for s in ok_samples]
+            vals = [v for v in vals if v is not None]
+            return round(sum(vals) / len(vals), 1) if vals else None
+
+        def _total(key: str) -> Any:
+            vals = [s.get(key) for s in ok_samples
+                    if isinstance(s.get(key), (int, float))]
+            return round(sum(vals), 3) if vals else None
+
+        sample_rows.append([
+            "total/avg", "-", "-", _total("prompt_tokens_server"),
+            _avg("ttft_ms"), _avg_fn(_prefill_tps),
+            _avg("tpot_ms"), _avg("output_tokens_per_s"),
+            _avg_fn(_decode_ms), _avg("latency_ms"),
+            _total("completion_tokens"),
+            _total("device"), _total("host"), _total("storage"),
+            "-", "-",
+        ])
+    lines.append("#### Per-request")
+    lines.append(_table(
+        ("#", "row", "status", "prompt (target/server)",
+         "prefill ms (TTFT)", "prefill tok/s", "TPOT ms", "decode tok/s",
+         "decode ms", "wall ms", "completion", "device", "host",
+         "storage", "tier", "error"),
+        sample_rows or [["-"] * 16]))
     lines.append("")
-    if (summary.get("cache_hit_rate") or {}).get("n"):
-        lines.append(_table(
-            stat_headers,
-            [_stat_row("命中率 (%)", "cache_hit_rate", scale=100.0)]))
-        lines.append("")
-    lines.append("tokens/s = (prompt + completion) ÷ wall；prefill tok/s = "
-                 "prompt (server) ÷ TTFT（命中时这是回载路径，数值合法地高）；"
-                 "decode tok/s = 1000 ÷ TPOT；")
-    lines.append("命中率 = cached ÷ prompt (server)；完成时间 wall = 请求发出"
-                 " → 流结束。")
+    lines.append("prefill tok/s = prompt (server) ÷ TTFT — phase rate; on hits "
+                 "this is the load-back path. decode tok/s = 1000 ÷ TPOT. "
+                 "decode ms = wall − TTFT. wall = request send → stream end.")
     lines.append("")
 
     lines.append("files:")

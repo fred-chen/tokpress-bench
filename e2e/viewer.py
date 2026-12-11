@@ -250,6 +250,21 @@ button:disabled { opacity: .45; cursor: default; }
 #out table { display: block; overflow-x: auto; white-space: nowrap; }
 #out h2 { margin-top: 32px; }
 #out h3 { margin-top: 22px; }
+/* capacity report blocks: one banner per big block, a ruled sub-heading per
+   chart.  The accent lives in --blk so the dark block below only restyles it
+   -- same one-line pattern the base sheet uses for its own colours. */
+:root { --blk: #2563eb; }
+.blk-h { display: flex; align-items: baseline; gap: 12px; margin: 34px 0 6px;
+         padding-bottom: 7px; border-bottom: 2px solid;
+         border-image: linear-gradient(90deg, var(--blk), transparent) 1; }
+.blk-no { font: 700 28px/1 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+          color: var(--blk); }
+.blk-t { font-size: 20px; font-weight: 600; }
+.blk-tag { font-size: 11px; letter-spacing: 2px; text-transform: uppercase;
+           color: #6a737d; }
+.blk-sub { font-size: 14px; font-weight: 600; margin: 18px 0 4px;
+           border-left: 3px solid var(--blk); padding-left: 9px; }
+h5.blk-sub { margin-top: 18px; }
 .empty { border: 1px dashed #c6cfda; border-radius: 10px; padding: 26px;
          text-align: center; color: #6a737d; background: #fbfcfe; }
 td.num { font-variant-numeric: tabular-nums; }
@@ -269,6 +284,8 @@ button.sbtn.on, button.fbtn.on { background: #2f6feb; border-color: #2f6feb;
    the page's LIGHT-INHERITED text (white on white).  Full dark counterpart:
    every surface, border and grey here has a dark twin. */
 @media (prefers-color-scheme: dark) {
+  :root { --blk: #4f8ff7; }
+  .blk-tag { color: #8b949e; }
   .pick { background: #0d1117; border-color: #30363d; }
   .plot { background: #0d1117; border-color: #30363d; }
   .plot svg text { fill: #9aa4b2; }
@@ -544,6 +561,223 @@ function chartBlock(xs, series, opts) {
   colorizeSeries(series);
   return legend(series) + '<div class="plot">' + lineChart(Object.assign({
     xs: xs, series: series }, opts)) + "</div>";
+}
+
+/* ---- bar family (capacity blocks) ----------------------------------------
+   barsBlock / stackBlock / pctlBlock draw the same visual grammar as
+   lineChart — identical frame, ticks, unit labels, grid colours, so the new
+   blocks sit in the same page styles in both themes. They share barFrame()
+   for the geometry; none of them is used by the benefit page. */
+function barFrame(opts) {
+  const W = opts.width || 1080, H = opts.height || 300;
+  const m = { l: 70, r: 18, t: 22, b: 46 };
+  const xs = opts.xs || [];
+  const all = opts.all || [];
+  const yFmt = opts.yFmt || fmtTok;
+  if (!all.length) return null;
+  const lo = opts.floor == null ? 0 : opts.floor;
+  let hi = Math.max.apply(null, all);
+  if (!(hi > lo)) hi = (lo || 1) * 2;
+  hi = hi * 1.08;
+  const ticks = niceTicks(lo, hi);
+  if (ticks.length) hi = Math.max(hi, ticks[ticks.length - 1]);
+  const yOf = (v) => H - m.b - ((v - lo) / (hi - lo)) * (H - m.t - m.b);
+  const group = (W - m.l - m.r) / xs.length;
+  let out = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
+            '" height="' + H + '">';
+  ticks.forEach((v) => {
+    const y = yOf(v).toFixed(1);
+    out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
+      '" y2="' + y + '" stroke="#e8edf3"/>';
+    out += '<text x="' + (m.l - 8) + '" y="' + (Number(y) + 4) +
+      '" text-anchor="end" font-size="11" fill="#6a737d">' +
+      esc(yFmt(v)) + "</text>";
+  });
+  xs.forEach((x, i) => {
+    out += '<text x="' + (m.l + (i + 0.5) * group).toFixed(1) + '" y="' +
+      (H - m.b + 18) + '" text-anchor="middle" font-size="11"' +
+      ' fill="#57606a">c' + esc(x) + "</text>";
+  });
+  if (opts.yUnit) {
+    const cy = (m.t + H - m.b) / 2;
+    out += '<text transform="rotate(-90 13 ' + cy.toFixed(1) + ')" x="13" y="' +
+      cy.toFixed(1) + '" text-anchor="middle" font-size="11">' +
+      esc(opts.yUnit) + "</text>";
+  }
+  if (opts.xUnit) out += '<text x="' + ((m.l + W - m.r) / 2).toFixed(1) +
+    '" y="' + (H - 6) + '" text-anchor="middle" font-size="11">' +
+    esc(opts.xUnit) + "</text>";
+  return { out: out, W: W, H: H, m: m, group: group, yOf: yOf, yFmt: yFmt,
+           yTop: m.t + 11 };
+}
+function barEnd(f) {
+  return f.out + '<line x1="' + f.m.l + '" x2="' + (f.W - f.m.r) + '" y1="' +
+    (f.H - f.m.b) + '" y2="' + (f.H - f.m.b) + '" stroke="#c6cfda"/></svg>';
+}
+function barLabel(x, y, txt, f) {
+  /* value label above the bar; clamped so the first/last column cannot hang
+     its text outside the plot frame */
+  const cx = Math.min(Math.max(x, f.m.l + 16), f.W - f.m.r - 16);
+  return '<text x="' + cx.toFixed(1) + '" y="' + Math.max(y, f.yTop).toFixed(1) +
+    '" text-anchor="middle" font-size="9.5" opacity=".85">' + esc(txt) +
+    "</text>";
+}
+/* grouped bars: one group per x, one bar per series; bar width is capped and
+   gapped (≥2px) so a busy ladder cannot merge into a wall */
+function barsBlock(xs, series, opts) {
+  opts = opts || {};
+  if (!series.length || !xs.length) return '<p class="empty">没有可画的数据点</p>';
+  colorizeSeries(series);
+  const all = [];
+  series.forEach((s) => s.points.forEach((p) => {
+    if (p && p.y != null && isFinite(p.y)) all.push(p.y);
+  }));
+  if (!all.length) return '<p class="empty">没有可画的数据点</p>';
+  const f = barFrame({ xs: xs, all: all, floor: opts.floor, yFmt: opts.yFmt,
+                       yUnit: opts.yUnit, xUnit: opts.xUnit,
+                       height: opts.height || 300 });
+  const n = series.length;
+  const slot = Math.min(28, (f.group - 10) / n);
+  const bw = Math.max(3, slot - 2);
+  series.forEach((s, si) => {
+    xs.forEach((x, xi) => {
+      const p = s.points[xi];
+      if (!p || p.y == null || !isFinite(p.y)) return;
+      const x0 = f.m.l + xi * f.group + (f.group - slot * n) / 2 + si * slot;
+      const y0 = f.yOf(p.y), yb = f.yOf(0);
+      f.out += '<rect x="' + x0.toFixed(1) + '" y="' + Math.min(y0, yb).toFixed(1) +
+        '" width="' + bw.toFixed(1) + '" height="' + Math.abs(yb - y0).toFixed(1) +
+        '" fill="' + s.color + '" rx="2"><title>' +
+        esc(s.name + " · c" + x + " · " + f.yFmt(p.y)) + "</title></rect>" +
+        barLabel(x0 + bw / 2, y0 - 4, f.yFmt(p.y), f);
+    });
+  });
+  return legend(series) + '<div class="plot">' + barEnd(f) + "</div>";
+}
+/* stacked bars: points[i].y of every layer stacks at index i (token counts);
+   fixed colours, no axis rescaling — the top label IS the stack total */
+function stackBlock(xs, series, opts) {
+  opts = opts || {};
+  if (!series.length || !xs.length) return '<p class="empty">没有可画的数据点</p>';
+  const sums = [];
+  xs.forEach((x, xi) => {
+    let v = 0, any = false;
+    series.forEach((s) => {
+      const p = s.points && s.points[xi];
+      if (p && p.y != null && isFinite(p.y)) { v += p.y; any = true; }
+    });
+    if (any) sums.push(v);
+  });
+  if (!sums.length) return '<p class="empty">没有可画的数据点</p>';
+  const f = barFrame({ xs: xs, all: sums, floor: opts.floor, yFmt: opts.yFmt,
+                       yUnit: opts.yUnit, xUnit: opts.xUnit,
+                       height: opts.height || 300 });
+  const bw = Math.min(44, f.group - 14);
+  xs.forEach((x, xi) => {
+    const x0 = f.m.l + xi * f.group + (f.group - bw) / 2;
+    let acc = 0, any = false;
+    series.forEach((s) => {
+      const p = s.points && s.points[xi];
+      if (!p || p.y == null || !isFinite(p.y)) return;
+      const y1 = f.yOf(acc), y2 = f.yOf(acc + p.y);
+      f.out += '<rect x="' + x0.toFixed(1) + '" y="' + y2.toFixed(1) +
+        '" width="' + bw.toFixed(1) + '" height="' + Math.max(0, y1 - y2).toFixed(1) +
+        '" fill="' + s.color + '"><title>' + esc(s.name + " · c" + x +
+        " · " + f.yFmt(p.y)) + "</title></rect>";
+      acc += p.y; any = true;
+    });
+    if (any) f.out += barLabel(x0 + bw / 2, f.yOf(acc) - 4, f.yFmt(acc), f);
+  });
+  return legend(series) + '<div class="plot">' + barEnd(f) + "</div>";
+}
+/* quantile band bars: per x and per named set one narrow column drawn from
+   p50 up to p99 (the spread), with p75/p95 as ticks inside, a dot at p50 and
+   a cap at p99.  y is log: p50..p99 spans can be an order of magnitude and a
+   linear axis would hide the whole body in the baseline.  A set missing ANY
+   of the four quantiles (old payloads!) is skipped for that x. */
+function pctlBlock(xs, psets, opts) {
+  opts = opts || {};
+  if (!psets.length || !xs.length) return '<p class="empty">没有可画的数据点</p>';
+  const yFmt = opts.yFmt || fmtSec;
+  const all = [];
+  const clean = psets.map((s) => ({ name: s.name, color: s.color,
+    points: (s.points || []).map((p) => {
+      if (!p) return null;
+      const q = [p.p50, p.p75, p.p95, p.p99];
+      if (q.some((v) => v == null || !isFinite(v))) return null;
+      q.forEach((v) => all.push(v));
+      return { p50: q[0], p75: q[1], p95: q[2], p99: q[3] };
+    }) }));
+  if (!all.length) return '<p class="empty">没有分位数数据（旧数据文件无此字段）</p>';
+  let lo = Math.min.apply(null, all), hi = Math.max.apply(null, all);
+  lo = logBound(Math.max(lo, 1e-3), -1);
+  hi = logBound(hi, +1);
+  if (hi === lo) hi = lo * 10;
+  const H = opts.height || 320, W = 1080;
+  const m = { l: 70, r: 18, t: 22, b: 46 };
+  const yOf = (v) => H - m.b - ((Math.log10(Math.max(v, lo)) - Math.log10(lo)) /
+    (Math.log10(hi) - Math.log10(lo))) * (H - m.t - m.b);
+  const ticks = logTicks(lo, hi);
+  const group = (W - m.l - m.r) / xs.length;
+  const slot = Math.min(26, (group - 10) / clean.length);
+  const bw = Math.max(5, slot - 3);
+  let svg = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
+            '" height="' + H + '">';
+  ticks.forEach((v) => {
+    const y = yOf(v).toFixed(1);
+    svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
+      '" y2="' + y + '" stroke="#e8edf3"/>';
+    svg += '<text x="' + (m.l - 8) + '" y="' + (Number(y) + 4) +
+      '" text-anchor="end" font-size="11" fill="#6a737d">' +
+      esc(yFmt(v)) + "</text>";
+  });
+  xs.forEach((x, i) => {
+    svg += '<text x="' + (m.l + (i + 0.5) * group).toFixed(1) + '" y="' +
+      (H - m.b + 18) + '" text-anchor="middle" font-size="11"' +
+      ' fill="#57606a">c' + esc(x) + "</text>";
+  });
+  if (opts.yUnit) {
+    const cy = (m.t + H - m.b) / 2;
+    svg += '<text transform="rotate(-90 13 ' + cy.toFixed(1) + ')" x="13" y="' +
+      cy.toFixed(1) + '" text-anchor="middle" font-size="11">' +
+      esc(opts.yUnit) + "</text>";
+  }
+  if (opts.xUnit) svg += '<text x="' + ((m.l + W - m.r) / 2).toFixed(1) +
+    '" y="' + (H - 6) + '" text-anchor="middle" font-size="11">' +
+    esc(opts.xUnit) + "</text>";
+  const line = (x1, y1, x2, y2, color, wd, dash) => '<line x1="' +
+    x1.toFixed(1) + '" y1="' + y1.toFixed(1) + '" x2="' + x2.toFixed(1) +
+    '" y2="' + y2.toFixed(1) + '" stroke="' + color + '" stroke-width="' + wd +
+    (dash ? '" stroke-dasharray="' + dash + '"' : "") + '"/>';
+  clean.forEach((s, si) => {
+    xs.forEach((x, xi) => {
+      const p = s.points[xi];
+      if (!p) return;
+      const cx = m.l + xi * group + (group - slot * clean.length) / 2 +
+        si * slot + slot / 2;
+      const y99 = yOf(p.p99), y50 = yOf(p.p50);
+      svg += '<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + y99.toFixed(1) +
+        '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, y50 - y99).toFixed(1) +
+        '" fill="' + s.color + '" opacity=".32" rx="1"><title>' + esc(
+          s.name + " · c" + x + " · P50 " + yFmt(p.p50) + " / P75 " +
+          yFmt(p.p75) + " / P95 " + yFmt(p.p95) + " / P99 " + yFmt(p.p99)) +
+        "</title></rect>";
+      // short cap at p99; p75 / p95 separators inside the band
+      svg += line(cx - bw / 2 - 1, y99, cx + bw / 2 + 1, y99, s.color, 2);
+      svg += line(cx - bw / 2, yOf(p.p75), cx + bw / 2, yOf(p.p75),
+                  s.color, 1.2, "3 2");
+      svg += line(cx - bw / 2, yOf(p.p95), cx + bw / 2, yOf(p.p95),
+                  s.color, 1.2, "3 2");
+      svg += line(cx, y99, cx, y50, s.color, 1) +
+        '<circle cx="' + cx.toFixed(1) + '" cy="' + y50.toFixed(1) +
+        '" r="3" fill="' + s.color + '"/>';
+    });
+  });
+  svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) +
+    '" y2="' + (H - m.b) + '" stroke="#c6cfda"/></svg>';
+  const shown = clean.filter((s) => s.points.some((p) => p));
+  return legend(shown.length ? shown : psets) +
+    '<div class="plot">' + svg + "</div>";
 }
 
 /* ---- picker -------------------------------------------------------------- */
@@ -902,20 +1136,8 @@ function capLeak(cell, prof) {
   return n;
 }
 const X_UNIT_CONC = "并发请求数";
-const CAP_METRICS = [
-  { key: "agg_tps", head: "1. 总 tokens/s（prefill + decode，wall 口径）",
-    fmt: fmtTps, log: false, height: 300, unit: "tokens/s" },
-  { key: "prefill_tps_wall", head: "2. prefill tokens/s（wall 口径）",
-    fmt: fmtTps, log: false, height: 300, unit: "tokens/s" },
-  { key: "decode_tps_wall", head: "3. decode tokens/s（wall 口径，整波合计）",
-    fmt: fmtTps, log: false, height: 300, unit: "tokens/s" },
-  { key: "ttft_mean_ms", head: "4. 每请求 TTFT（首 token 时延，对数轴）",
-    fmt: fmtSec, log: true, height: 320, unit: "s（秒）" },
-  { key: "tpot_mean_ms", head: "5. 每请求 TPOT（ms/token，对数轴）",
-    fmt: fmtMs, log: true, height: 300, unit: "ms/token" },
-  { key: "wall_s", head: "6. 完成所有请求的时间（该轮派发 → 全部结束，对数轴）",
-    fmt: (s) => fmtSecV(s), log: true, height: 300, unit: "s（秒）" },
-];
+/* the old CAP_METRICS flat-tile list is gone: the capacity page is now four
+   big blocks (吞吐 / TTFT / 完成时间 / 命中率) assembled inside capRender */
 
 const CLIENT_TIMEOUT_S = 3600;  // kvpress's default; payload may override
 function timeoutS(doc) {
@@ -982,6 +1204,117 @@ function capTable(runs, xs, wid, key, fmt, markLeak) {
   return h + "</tbody></table>";
 }
 
+/* ---- capacity block scaffolding ------------------------------------------
+   Each workload section is four big blocks (吞吐 / TTFT / 完成时间 / 命中率):
+   a banner (blk-h), numbered sub-reports (blk-sub), charts and tables in the
+   existing styles.  Per-cell quantiles (ttft_p50_ms … wall_p99_ms) are newer
+   than the payload schema: an old file simply has no keys and every missing
+   value prints —. */
+const PCTLS = [
+  { p: "p50", label: "P50" }, { p: "p75", label: "P75" },
+  { p: "p95", label: "P95" }, { p: "p99", label: "P99" }];
+/* stable distinct colour per (run, profile) series, shared by every chart of
+   a section so a deployment reads the same everywhere */
+function capPalette(runs, profs) {
+  const pal = {}, pairs = [];
+  runs.forEach((r) => profs.forEach((pf) => {
+    if (!pairs.some((x) => x.r === r && x.pf === pf)) pairs.push({ r: r, pf: pf });
+  }));
+  let clash = false;
+  const cols = {};
+  pairs.forEach((x) => {
+    const c = LAYER_COLORS[x.pf] || "#555";
+    if (cols[x.pf] && cols[x.pf] !== c) clash = true;
+    cols[x.pf] = c;
+  });
+  if (clash || pairs.some((x) => GRAYISH.has(cols[x.pf]))) {
+    pairs.forEach((x, i) => {
+      pal[x.r.file + "|" + x.pf] = SERIES_COLORS[i % SERIES_COLORS.length];
+    });
+  } else {
+    pairs.forEach((x) => { pal[x.r.file + "|" + x.pf] = cols[x.pf]; });
+  }
+  return (r, pf) => pal[r.file + "|" + pf] || LAYER_COLORS[pf] || "#555";
+}
+function blk(no, t, tag) {
+  return '<div class="blk-h"><span class="blk-no">' + no +
+    '</span><span class="blk-t">' + esc(t) +
+    '</span><span class="blk-tag">' + esc(tag) + "</span></div>";
+}
+function sub(t) { return '<h5 class="blk-sub">' + t + "</h5>"; }
+function capLineMet(runs, xs, profs, wid, key) {
+  const s = capSeries(runs, xs, profs, wid, key);
+  if (!s.length) return "";
+  return chartBlock(xs, s, { log: key === "ttft_mean_ms" || key === "tpot_mean_ms",
+    yFmt: key === "wall_s" ? (v) => fmtSecV(v)
+      : (key === "ttft_mean_ms" ? fmtSec
+      : (key === "tpot_mean_ms" ? fmtMs : fmtTps)),
+    yUnit: key === "wall_s" ? "s（秒）" : (key === "ttft_mean_ms" ? "s（秒）"
+      : (key === "tpot_mean_ms" ? "ms/token" : "tokens/s")),
+    xUnit: X_UNIT_CONC,
+    height: key === "ttft_mean_ms" ? 320 : 300 });
+}
+function capHitsSeries(runs, xs, profs, wid, colorOf) {
+  const out = [];
+  runs.forEach((r) => profs.forEach((pf) => {
+    const pts = xs.map((c) => {
+      const cell = capAt(r, wid, pf, c);
+      if (!cell) return null;
+      const req = Number(((cell.measure || {}).requests) || 0);
+      return { y: req ? 100 * Number(cell.hits || 0) / req : null };
+    });
+    if (pts.some((p) => p && p.y != null)) {
+      out.push({ name: seriesName(r, pf), color: colorOf(r, pf),
+                 points: pts });
+    }
+  }));
+  return out;
+}
+/* one P50/P75/P95/P99 table: rows = every (run, profile) series, groups of
+   four quantile columns per concurrency step; missing keys print — */
+function capPctlTable(runs, xs, wid, prefix, colorOf) {
+  let h = "<table><thead><tr><th>系列</th>" + xs.map((c) =>
+    PCTLS.map((q) => "<th>c" + c + " " + q.label + "</th>").join("")
+  ).join("") + "</tr></thead><tbody>";
+  let any = false;
+  runs.forEach((r) => (r.doc.profiles || []).forEach((pf) => {
+    const cells = xs.map((c) => capAt(r, wid, pf, c));
+    if (!cells.some((x) => x)) return;
+    any = true;
+    h += '<tr><td><i class="legend" style="display:inline-block;width:10px;' +
+      "height:10px;border-radius:2px;margin-right:6px;vertical-align:middle;" +
+      'background:' + colorOf(r, pf) + '"></i>' + esc(seriesName(r, pf)) +
+      "</td>" + xs.map((c) => {
+        const cell = capAt(r, wid, pf, c);
+        return PCTLS.map((q) => '<td class="num">' +
+          (cell ? fmtSec(capValue(cell, prefix + "_" + q.p + "_ms")) : "—") +
+          "</td>").join("");
+      }).join("") + "</tr>";
+  }));
+  return any ? h + "</tbody></table>" : "";
+}
+function capPctlBlock(runs, xs, profs, wid, prefix, colorOf) {
+  const sets = [];
+  runs.forEach((r) => profs.forEach((pf) => {
+    const pts = xs.map((c) => {
+      const cell = capAt(r, wid, pf, c);
+      if (!cell) return null;
+      return { p50: capValue(cell, prefix + "_p50_ms"),
+               p75: capValue(cell, prefix + "_p75_ms"),
+               p95: capValue(cell, prefix + "_p95_ms"),
+               p99: capValue(cell, prefix + "_p99_ms") };
+    });
+    if (pts.some((p) => p)) {
+      sets.push({ name: seriesName(r, pf), color: colorOf(r, pf),
+                  points: pts });
+    }
+  }));
+  return sets.length
+    ? pctlBlock(xs, sets, { yFmt: fmtSec, yUnit: "s（秒）",
+                            xUnit: X_UNIT_CONC, height: 320 })
+    : '<p class="empty">这份数据没有分位数字段（旧数据文件）</p>';
+}
+
 function capRender(runs) {
   const out = [engineBlock(runs)];
   const wids = [], titles = {};
@@ -999,53 +1332,132 @@ function capRender(runs) {
       if (profs.indexOf(c.profile) < 0) profs.push(c.profile);
     }));
     const xs = [...new Set(xset)].sort((a, b) => a - b);
-    // the six trends, in the order the report presents them
-    const charts = [];
-    CAP_METRICS.forEach((met) => {
-      const series = capSeries(runs, xs, profs, wid, met.key);
-      if (!series.length) return;
-      charts.push("<h4>" + esc(met.head) + "</h4>" +
-        chartBlock(xs, series, { log: met.log, yFmt: met.fmt,
-                                 yUnit: met.unit, xUnit: X_UNIT_CONC,
-                                 height: met.height }) +
-        capTable(runs, xs, wid, met.key, met.fmt,
-                 met.key === "ttft_mean_ms"));
+    const colorOf = capPalette(runs, profs);
+    const body = [];
+
+    // ██ 1 · throughput: the four trend charts, then a same-concurrency
+    // cross-comparison of the aggregate rate as grouped bars
+    body.push(blk(1, "吞吐分析", "THROUGHPUT"));
+    [["1.1", "总 tokens/s（prefill + decode，wall 口径）", "agg_tps"],
+     ["1.2", "prefill tokens/s（wall 口径）", "prefill_tps_wall"],
+     ["1.3", "decode tokens/s（wall 口径，整波合计）", "decode_tps_wall"],
+     ["1.4", "每请求 TPOT（ms/token，对数轴）", "tpot_mean_ms"]].forEach((row) => {
+      const ch = capLineMet(runs, xs, profs, wid, row[2]);
+      if (!ch) return;
+      body.push(sub(row[0] + " " + row[1]) + ch +
+        capTable(runs, xs, wid, row[2],
+                 row[2] === "ttft_mean_ms" ? fmtSec
+                 : (row[2] === "tpot_mean_ms" ? fmtMs : fmtTps), false));
     });
-    if (!charts.length) return;
-    // hits + how much of the ladder was fully served, then the hit table
-    const hs = [];
-    runs.forEach((r, ri) => profs.forEach((pf) => {
-      const pts = xs.map((c) => {
-        const cell = capAt(r, wid, pf, c);
-        if (!cell) return null;
-        const req = Number(((cell.measure || {}).requests) || 0);
-        return { y: req ? 100 * Number(cell.hits || 0) / req : null };
-      });
-      if (pts.some((p) => p && p.y != null)) {
-        hs.push({ name: seriesName(r, pf),
-          color: LAYER_COLORS[pf] || "#555",
-              points: pts });
+    // rebuild the bar series with palette colours (capSeries colours by
+    // profile only; the palette disambiguates same-profile multiple runs)
+    const bs = [];
+    runs.forEach((r) => profs.forEach((pf) => {
+      const pts = xs.map((c) => ({ y: capValue(capAt(r, wid, pf, c), "agg_tps") }));
+      if (pts.some((p) => p.y != null)) {
+        bs.push({ name: seriesName(r, pf), color: colorOf(r, pf), points: pts });
       }
     }));
-    let hits = "";
-    if (hs.length) {
-      hits = "<h4>7. 全命中请求占比</h4>" +
-        chartBlock(xs, hs, { floor: 0, yFmt: (v) => v.toFixed(0) + "%",
-                             yUnit: "占比（%）", xUnit: X_UNIT_CONC,
-                             height: 250 }) +
-        "<h4>全命中请求 / 请求</h4><table><thead><tr><th>系列</th>" +
-        xs.map((c) => "<th>c" + c + "</th>").join("") +
+    if (bs.length) {
+      body.push(sub("1.5 同并发横评 · 总 tokens/s（每并发档一组柱）") +
+        barsBlock(xs, bs, { yFmt: fmtTps, yUnit: "tokens/s",
+                            xUnit: X_UNIT_CONC, height: 300 }));
+    }
+
+    // ██ 2 · TTFT latency: mean trend + P50→P99 band + quantile table
+    body.push(blk(2, "TTFT 时延分析", "TTFT LATENCY"));
+    const ttftLine = capLineMet(runs, xs, profs, wid, "ttft_mean_ms");
+    if (ttftLine) {
+      body.push(sub("2.1 每请求 TTFT 随并发（均值，对数轴）") + ttftLine +
+        capTable(runs, xs, wid, "ttft_mean_ms", fmtSec, true));
+    }
+    body.push(sub("2.2 TTFT 分位数区间（P50→P99，对数轴）") +
+      capPctlBlock(runs, xs, profs, wid, "ttft", colorOf));
+    body.push(sub("2.3 TTFT 分位数表") +
+      capPctlTable(runs, xs, wid, "ttft", colorOf));
+
+    // ██ 3 · completion time: whole-wave wall + per-request wall quantiles
+    body.push(blk(3, "请求完成时间分析", "COMPLETION TIME"));
+    const wallLine = capLineMet(runs, xs, profs, wid, "wall_s");
+    if (wallLine) {
+      body.push(sub("3.1 整波完成时间随并发（对数轴）") + wallLine +
+        capTable(runs, xs, wid, "wall_s", (v) => fmtSecV(v), false));
+    }
+    body.push(sub("3.2 完成时间分位数区间（P50→P99，对数轴）") +
+      capPctlBlock(runs, xs, profs, wid, "wall", colorOf));
+    body.push(sub("3.3 完成时间分位数表") +
+      capPctlTable(runs, xs, wid, "wall", colorOf));
+
+    // ██ 4 · cache hit: full-hit share as bars, the hits table, and the
+    // hit-token make-up per tier (stacked) with its breakdown table
+    body.push(blk(4, "命中率分析", "CACHE HIT"));
+    {
+      const hs = capHitsSeries(runs, xs, profs, wid, colorOf);
+      if (hs.length) {
+        body.push(sub("4.1 全命中请求占比") +
+          barsBlock(xs, hs, { floor: 0, yFmt: (v) => v.toFixed(0) + "%",
+                              yUnit: "占比（%）", xUnit: X_UNIT_CONC,
+                              height: 260 }));
+        body.push(sub("4.2 全命中请求 / 请求") +
+          "<table><thead><tr><th>系列</th>" +
+          xs.map((c) => "<th>c" + c + "</th>").join("") +
+          "</tr></thead><tbody>" +
+          runs.map((r) => (r.doc.profiles || []).map((pf) => {
+            if (!xs.some((c) => capAt(r, wid, pf, c))) return "";
+            return "<tr><td>" + esc(seriesName(r, pf)) +
+              "</td>" + xs.map((c) => {
+                const cell = capAt(r, wid, pf, c);
+                if (!cell) return '<td class="num">—</td>';
+                return '<td class="num">' + (cell.hits || 0) + "/" +
+                  (((cell.measure || {}).requests) || 0) + "</td>";
+              }).join("") + "</tr>";
+          }).join("")).join("") + "</tbody></table>");
+      }
+    }
+    // 4.3 stacked hit tokens (device/host/storage), 4.4 the per-tier table
+    const TIERS = ["device", "host", "storage"];
+    const TIER_COLORS = { device: "#d1495b", host: "#2f6feb",
+                          storage: "#2ea043" };
+    // per (series, conc): tier_tokens gives the wave's proven hit tokens by
+    // tier -- one number per series per step, NOT a sum across runs
+    const tierAt = (r, pf, c, t) => {
+      const cell = capAt(r, wid, pf, c);
+      const tk = cell && (cell.measure || {}).tier_tokens;
+      const v = tk ? Number(tk[t] || 0) : 0;
+      return v > 0 ? v : null;
+    };
+    const stacks = TIERS.map((t) => ({
+      name: t + " 命中 tok", color: TIER_COLORS[t],
+      points: xs.map((c) => {
+        let n = null;
+        runs.forEach((r) => profs.forEach((pf) => {
+          const v = tierAt(r, pf, c, t);
+          if (v != null) n = (n || 0) + v;
+        }));
+        return { y: n };
+      }) }));
+    const tierShown = TIERS.map((t) =>
+      stacks[TIERS.indexOf(t)].points.some((p) => p.y != null));
+    if (tierShown.some(Boolean)) {
+      body.push(sub("4.3 命中 token 数按层堆叠（device / host / storage）") +
+        stackBlock(xs, stacks.filter((s, i) => tierShown[i]),
+                   { yFmt: fmtTok, yUnit: "tokens", xUnit: X_UNIT_CONC,
+                     height: 300 }));
+      let t4 = sub("4.4 tier 明细（tokens）") +
+        "<table><thead><tr><th>系列</th>" +
+        xs.map((c) => TIERS.map((t) => "<th>c" + c + " " + t +
+          "</th>").join("")).join("") +
         "</tr></thead><tbody>" +
         runs.map((r) => (r.doc.profiles || []).map((pf) => {
           if (!xs.some((c) => capAt(r, wid, pf, c))) return "";
           return "<tr><td>" + esc(seriesName(r, pf)) +
-            "</td>" + xs.map((c) => {
-              const cell = capAt(r, wid, pf, c);
-              if (!cell) return '<td class="num">—</td>';
-              return '<td class="num">' + (cell.hits || 0) + "/" +
-                (((cell.measure || {}).requests) || 0) + "</td>";
-            }).join("") + "</tr>";
+            "</td>" + xs.map((c) => TIERS.map((t) => {
+              const v = tierAt(r, pf, c, t);
+              return '<td class="num">' + (v == null ? "—" : fmtTok(v)) +
+                "</td>";
+            }).join("")).join("") + "</tr>";
         }).join("")).join("") + "</tbody></table>";
+      body.push(t4);
     }
     // one shape, many labels: the shortest wins the title, every variant
     // is still named (1 轮的 recalc 基线与 ×2 轮的命中曲线同图共存)
@@ -1057,8 +1469,7 @@ function capRender(runs) {
         ls.map((s) => "<b>" + esc(s) + "</b>").join("；") +
         " —— 各序列名自带其运行的轮次。</p>"
       : "";
-    out.push("<h3>" + esc(title) + "</h3>" + note +
-      charts.join("") + hits);
+    out.push("<h3>" + esc(title) + "</h3>" + note + body.join(""));
   });
 
   runs.forEach((r) => {
@@ -1278,7 +1689,8 @@ function render() {
       '<span class="chip"><b>' + esc(labelOf(r)) + "</b> · " +
       esc(r.file) + "</span>").join("") + "</div>" + summaryTable(STATE.runs);
   if (cap.length) {
-    h += "<h2>2. 缓存扩容性能（吞吐 / 时延 / 完成时间随并发）</h2>" + capRender(cap).join("");
+    h += "<h2>2. 缓存扩容性能（4 大块：吞吐 / TTFT / 完成时间 / 命中率）</h2>" +
+      capRender(cap).join("");
   }
   if (ben.length) {
     h += "<h2>" + (cap.length ? 3 : 2) +

@@ -60,7 +60,7 @@ function check(name, set, fn) {
   RESULT[name] = { runs: set.length, blocks: out.length, svg: svg, tr: rows,
                    notes: notes, warn: warn, chars: joined.length,
                    facets: out.filter((x) => x.indexOf("<h3") === 0).length,
-                   span: joined.indexOf("完成所有请求的时间") >= 0,
+                   span: joined.indexOf("请求完成时间分析") >= 0,
                    mixed: joined.indexOf("本图包含形态") >= 0,
                    daggers: (joined.match(/†/g) || []).length,
                    colors: uniq.size,

@@ -227,8 +227,8 @@ def test_the_renderers_actually_draw_payloads(runs):
     assert line, got.stdout[-500:]
     smoke = json.loads(line[0][len("SMOKE_JSON "):])
     cap, ben = smoke["series"]["capacity"], smoke["series"]["benefit"]
-    assert cap["svg"] >= 3 and cap["tr"] >= 2   # TTFT + hits + span chart, tables
-    assert cap["span"] is True                  # 完成所有请求的时间
+    assert cap["svg"] >= 3 and cap["tr"] >= 2   # trend + bars + span charts, tables
+    assert cap["span"] is True                  # 块 3：请求完成时间分析
     assert cap["eng"] >= 1                      # 引擎与缓存（detect）卡片
     assert ben["svg"] >= 2 and ben["tr"] >= 2        # TTFT + decode speed
     assert smoke["summaryRows"] == 2                 # both loaded runs listed
