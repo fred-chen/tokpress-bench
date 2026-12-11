@@ -264,10 +264,18 @@ def run_experiment(experiment: Dict[str, Any], dry_run: bool = False,
         raise SystemExit("tokpress failed with exit code %d\n%s\n%s"
                          % (proc.returncode, proc.stdout, proc.stderr))
 
+    def _tail(lines: int = 30) -> str:
+        text = (proc.stderr or proc.stdout or "").strip()
+        return "\n".join(text.splitlines()[-lines:])
+
+    if proc.returncode:
+        log("tokpress exited %d:\n%s" % (proc.returncode, _tail()))
+
     new_files = sorted(_existing(label) - before_files)
     if not new_files:
-        raise SystemExit("tokpress finished but produced no result file "
-                         "matching runs/tokpress-%s-*.json" % label)
+        raise SystemExit("tokpress produced no result file matching "
+                         "runs/tokpress-%s-*.json (exit %d)\n%s"
+                         % (label, proc.returncode, _tail()))
     result_path = Path(new_files[-1])
     result = load_result(result_path)
 
