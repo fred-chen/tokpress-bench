@@ -862,10 +862,14 @@ function pctlBlock(xs, psets, opts) {
   const clean = psets.map((s) => ({ name: s.name, color: s.color,
     points: (s.points || []).map((p) => {
       if (!p) return null;
-      const q = [p.p50, p.p75, p.p95, p.p99];
-      if (q.some((v) => v == null || !isFinite(v))) return null;
-      q.forEach((v) => all.push(v));
-      return { p50: q[0], p75: q[1], p95: q[2], p99: q[3] };
+      const q = {};
+      PCTLS.forEach((c) => {
+        const v = p[c.p];
+        if (v != null && isFinite(v)) q[c.p] = v;
+      });
+      if (!Object.keys(q).length) return null;
+      Object.keys(q).forEach((k) => all.push(q[k]));
+      return q;
     }) }));
   if (!all.length) return '<p class="empty">没有分位数数据（旧数据文件无此字段）</p>';
   let lo = Math.min.apply(null, all), hi = Math.max.apply(null, all);
@@ -915,22 +919,31 @@ function pctlBlock(xs, psets, opts) {
       if (!p) return;
       const cx = m.l + xi * group + (group - slot * clean.length) / 2 +
         si * slot + slot / 2;
-      const y99 = yOf(p.p99), y50 = yOf(p.p50);
-      svg += '<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + y99.toFixed(1) +
-        '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, y50 - y99).toFixed(1) +
+      const vs = PCTLS.map((c) => p[c.p]).filter((v) => v != null);
+      if (!vs.length) return;
+      const yLo = yOf(Math.min.apply(null, vs));
+      const yHi = yOf(Math.max.apply(null, vs));
+      const tip = PCTLS.filter((c) => p[c.p] != null).map(
+        (c) => c.label + " " + yFmt(p[c.p])).join(" / ");
+      svg += '<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + yHi.toFixed(1) +
+        '" width="' + bw.toFixed(1) + '" height="' +
+        Math.max(1, yLo - yHi).toFixed(1) +
         '" fill="' + s.color + '" opacity=".32" rx="1"><title>' + esc(
-          s.name + " · c" + x + " · P50 " + yFmt(p.p50) + " / P75 " +
-          yFmt(p.p75) + " / P95 " + yFmt(p.p95) + " / P99 " + yFmt(p.p99)) +
-        "</title></rect>";
-      // short cap at p99; p75 / p95 separators inside the band
-      svg += line(cx - bw / 2 - 1, y99, cx + bw / 2 + 1, y99, s.color, 2);
-      svg += line(cx - bw / 2, yOf(p.p75), cx + bw / 2, yOf(p.p75),
-                  s.color, 1.2, "3 2");
-      svg += line(cx - bw / 2, yOf(p.p95), cx + bw / 2, yOf(p.p95),
-                  s.color, 1.2, "3 2");
-      svg += line(cx, y99, cx, y50, s.color, 1) +
-        '<circle cx="' + cx.toFixed(1) + '" cy="' + y50.toFixed(1) +
-        '" r="3" fill="' + s.color + '"/>';
+          s.name + " · c" + x + " · " + tip) + "</title></rect>";
+      // cap at the band top; every AVAILABLE quantile gets its own tick
+      svg += line(cx - bw / 2 - 1, yHi, cx + bw / 2 + 1, yHi, s.color, 2);
+      PCTLS.forEach((c) => {
+        if (p[c.p] == null) return;
+        const yq = yOf(p[c.p]);
+        if (c.p === "p50") {
+          svg += line(cx, yHi, cx, yLo, s.color, 1) +
+            '<circle cx="' + cx.toFixed(1) + '" cy="' + yq.toFixed(1) +
+            '" r="3" fill="' + s.color + '"/>';
+        } else {
+          svg += line(cx - bw / 2, yq, cx + bw / 2, yq,
+                      s.color, 1.2, "3 2");
+        }
+      });
     });
   });
   svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) +
@@ -1462,8 +1475,13 @@ function capHitsSeries(runs, xs, profs, wid, colorOf) {
 /* one P50/P75/P95/P99 table: rows = every (run, profile) series, groups of
    four quantile columns per concurrency step; missing keys print — */
 function capPctlTable(runs, xs, wid, prefix, colorOf) {
+  /* only the quantiles this data actually carries get columns */
+  const qs = PCTLS.filter((c) => runs.some((r) => capCells(r).some(
+    (cell) => capWlKey(r, cell) === wid &&
+              capValue(cell, prefix + "_" + c.p + "_ms") != null)));
+  if (!qs.length) return "";
   let h = "<table><thead><tr><th>系列</th>" + xs.map((c) =>
-    PCTLS.map((q) => "<th>c" + c + " " + q.label + "</th>").join("")
+    qs.map((q) => "<th>c" + c + " " + q.label + "</th>").join("")
   ).join("") + "</tr></thead><tbody>";
   let any = false;
   runs.forEach((r) => (r.doc.profiles || []).forEach((pf) => {
@@ -1475,7 +1493,7 @@ function capPctlTable(runs, xs, wid, prefix, colorOf) {
       'background:' + colorOf(r, pf) + '"></i>' + esc(seriesName(r, pf)) +
       "</td>" + xs.map((c) => {
         const cell = capAt(r, wid, pf, c);
-        return PCTLS.map((q) => '<td class="num">' +
+        return qs.map((q) => '<td class="num">' +
           (cell ? fmtSec(capValue(cell, prefix + "_" + q.p + "_ms")) : "—") +
           "</td>").join("");
       }).join("") + "</tr>";
