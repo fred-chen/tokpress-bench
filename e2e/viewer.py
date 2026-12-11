@@ -641,19 +641,16 @@ function lineChart(opts) {
           ? py - yOf(nb.y) : null;      // + : neighbour below the point
         const dNext = na && na.y != null && isFinite(na.y)
           ? py - yOf(na.y) : null;
-        const aboveClear = Math.min(dPrev == null ? 1e9 : dPrev,
-                                    dNext == null ? 1e9 : dNext);
-        const belowClear = Math.min(dPrev == null ? -1e9 : -dPrev,
-                                    dNext == null ? -1e9 : -dNext);
-        const below = aboveClear < belowClear;   // label the freer side
-        const leftHigh = dPrev != null && dPrev < 0;
-        const rightHigh = dNext != null && dNext < 0;
-        // horizontal drift: float AWAY from the segment that owns this band
-        const dx = below
-          ? (leftHigh ? -18 : rightHigh ? 18 : -18)
-          : (leftHigh ? 18 : rightHigh ? -18 : 18);
+        const prevHigh = dPrev != null && dPrev < 0;
+        const nextHigh = dNext != null && dNext < 0;
+        // always ABOVE the point, horizontally floated away from the
+        // segment that owns the space above it (left-high line -> drift
+        // right; right-high line -> drift left; peak/plateau -> centered)
+        const dx = prevHigh && !nextHigh ? 14
+          : nextHigh && !prevHigh ? -14 : 0;
         allMarks.push({ dk: sidx + ":" + ix,
-                        x: xOf(ix) + dx, y: py, v: iv[1], below: below,
+                        x: xOf(ix) + dx, y: py, v: iv[1],
+                        high: prevHigh && nextHigh,
                         t: (opts.yFmt || fmtTok)(iv[1]), color: ser.color });
       });
     });
@@ -664,8 +661,7 @@ function lineChart(opts) {
   allMarks.forEach((mk) => {
     if (seenPt[mk.dk]) return;
     seenPt[mk.dk] = true;
-    (byx[mk.x.toFixed(1) + "|" + (mk.below ? "b" : "a")] =
-     byx[mk.x.toFixed(1) + "|" + (mk.below ? "b" : "a")] || []).push(mk);
+    (byx[mk.x.toFixed(1)] = byx[mk.x.toFixed(1)] || []).push(mk);
   });
   Object.keys(byx).forEach((k) => {
     let prev = -1e9;
@@ -681,7 +677,7 @@ function lineChart(opts) {
       }
     });
     kept.forEach((mk) => {
-      const ly0 = mk.below ? mk.y + 17 : mk.y - 9;
+      const ly0 = mk.high ? mk.y - 13 : mk.y - 9;
       let ly = ly0;
       if (ly < prev + 11) ly = prev + 11;
       prev = ly;
