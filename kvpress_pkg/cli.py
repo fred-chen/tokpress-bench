@@ -427,7 +427,7 @@ def detect_main(args: argparse.Namespace) -> int:
               % str(bool(cache.get("hierarchical_cache"))).lower())
     backend = cache.get("storage_backend")
     if backend:
-        print("  l3      %s  attached  %s" % (
+        print("  storage %s  attached  %s" % (
             backend,
             _tok(cache["storage_total_tokens"]) + " tok reported"
             if cache.get("storage_total_tokens") is not None else
@@ -435,7 +435,7 @@ def detect_main(args: argparse.Namespace) -> int:
         for key, value in (cache.get("storage_config") or {}).items():
             print("          %-24s %s" % (key, value))
     else:
-        print("  l3      --  no storage backend attached")
+        print("  storage --  no storage backend attached")
     if cache.get("page_size") or cache.get("chunked_prefill_size"):
         print("  match   page_size %s, chunked_prefill_size %s (a prefix hit "
               "covers chunk*(ceil(aligned/chunk)-1) tok)"

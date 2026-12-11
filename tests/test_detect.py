@@ -159,7 +159,7 @@ def test_detect_reports_tier_sizes_and_the_l3_backend(sglang_server, capsys):
     assert main(["detect", "--endpoint", sglang_server.endpoint]) == 0
     out = capsys.readouterr().out
     assert "cache tiers:" in out
-    assert "l3      MockMooncake  attached" in out
+    assert "storage MockMooncake  attached" in out
     assert "global_segment_size" in out and "16gb" in out
     assert "no total reported" in out
     assert "AKIA-MUST-NOT-LEAK" not in out
@@ -175,5 +175,5 @@ def test_detect_on_a_plain_engine_says_so(sglang_plain, capsys):
     from kvpress_pkg.cli import main
     main(["detect", "--endpoint", sglang_plain.endpoint])
     out = capsys.readouterr().out
-    assert "l3      --  no storage backend attached" in out
+    assert "storage --  no storage backend attached" in out
     assert "host" in out                          # L2 line still printed

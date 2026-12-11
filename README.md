@@ -31,7 +31,7 @@ bounded by the disk):
 cache tiers:
   device  656,768 tok  [used 0, free 2,176]
   host    1,313,600 tok  [used 1,306,496, hicache_ratio 2.0, write_back]
-  l3      mooncake  attached  no total reported (bounded by the backend's own config)
+  storage mooncake  attached  no total reported (bounded by the backend's own config)
           enable_ssd_offload       True
           global_segment_size      16gb
           master_server_address    127.0.0.1:50051
@@ -45,7 +45,7 @@ On an engine started without L2/L3 the same section says so instead of guessing:
 ```
   device  798,848 tok  [used 0, free 2,656]
   host    --  no L2 pool reported (enable_hierarchical_cache=false)
-  l3      --  no storage backend attached
+  storage --  no storage backend attached
 ```
 
 Notes: `--` means the engine publishes nothing, never zero.  HiCache storage
