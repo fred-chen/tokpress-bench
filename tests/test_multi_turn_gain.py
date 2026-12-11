@@ -2860,15 +2860,21 @@ def test_scenario_hit_rates_derive_l():
     a.scenario, a.prompt_tokens, a.decode_tokens = "coding", None, None
     cs.resolve_coverage(a)
     wl = next(iter(a.workloads.values()))
-    assert wl["new_prompt"] == 9182          # 56000/0.85 - 56000 - 700
-    assert "+n9182" in wl["id"]
+    # L = (1-hit)*I = 0.15*56000 = 8400; the warm slice shrinks so the
+    # RECORDED round's input stays the scenario's 56000 and its cached
+    # prefix is I-L = 47600 (slice 46900 + the replayed 700-token answer)
+    assert wl["new_prompt"] == 8400
+    assert wl["prompt"] == 46900             # 56000 - (700+8400)
+    assert "+n8400" in wl["id"]
+    assert cs.measured_prompt(wl) == 56000   # input pinned to the slide
+    assert cs.hit_prefix(wl, replay=True) == 47600
 
     a2 = _plan_args(scenario="coding", turns=2, concurrency="1,2",
-                    new_prompt_tokens=9182)
+                    new_prompt_tokens=8400)
     a2.workloads = None
     a2.scenario, a2.prompt_tokens, a2.decode_tokens = "coding", None, None
     cs.resolve_coverage(a2)                  # explicit == derived: fine
-    assert next(iter(a2.workloads.values()))["new_prompt"] == 9182
+    assert next(iter(a2.workloads.values()))["new_prompt"] == 8400
 
     a3 = _plan_args(scenario="coding", turns=2, concurrency="1,2",
                     new_prompt_tokens=100)
@@ -2960,8 +2966,8 @@ def test_plan_recommends_a_ladder_and_grades_yours(tmp_path, monkeypatch,
                     "coding", "--concurrency", "1,64"]) == 0
     out = capsys.readouterr().out
     assert "推荐采样点" in out
-    assert "K device=10" in out            # floor(0.9*798848 / 66582):
-                                           # hit 85% -> L=9182 -> 65882+700
+    assert "K device=12" in out            # floor(0.9*798848 / 56700):
+                                           # input pinned to 56000: 56000+700
     assert "storage=未挂载" in out          # fixture has no L3 backend
     assert "推荐 1," in out                 # a copyable ladder is printed
     assert "只有 1 点" in out              # 1,64: one point in device band

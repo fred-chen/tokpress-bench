@@ -367,20 +367,23 @@ def measured_prompt(wl: Dict[str, Any]) -> int:
 def hit_prefix(wl: Dict[str, Any], replay: bool = False) -> int:
     """Longest prefix the recorded turn can find already cached.
 
-    dataset continuation: the previous turn's whole prompt, M+(K-2)N --
+    dataset continuation: the previous turn's whole prompt, M+(K-2)(N+L) --
     its decoded tail is the model's own tokens and diverges from the
     dataset's, so the request cannot match past the slice.
 
-    replay continuation: the warm rounds replay the engine's OWN
-    answers, so the previous round leaves EXACTLY the recorded round's full
-    prompt in the tree: M+(K-1)N.  One full generation deeper, which is what
-    makes no-purge chaining sound -- every cell measures a first pass through
-    content its own warm wave just wrote.
+    replay continuation: the warm rounds replay the engine's OWN answers,
+    whose KV the engine wrote while decoding -- so the tree holds every
+    round's prompt AND answer, i.e. everything but the recorded round's own
+    fresh L: M+(K-1)N+(K-2)L = measured - L.  One full generation deeper,
+    which is what makes no-purge chaining sound -- every cell measures a
+    first pass through content its own warm wave just wrote.
     """
     k = turns_of(wl)
     if k == 1:
         return int(wl["prompt"])
-    return measured_prompt(wl) if replay else turn_prompt(wl, k - 1)
+    if replay:
+        return measured_prompt(wl) - int(wl.get("new_prompt") or 0)
+    return turn_prompt(wl, k - 1)
 
 
 def replay_regime(args) -> bool:
@@ -2890,14 +2893,17 @@ def resolve_coverage(args) -> None:
     specs: List[Tuple[Optional[str], int, int]] = []
     explicit_npt = getattr(args, "new_prompt_tokens", None)
     args.new_prompt_tokens = explicit_npt or 0
+    args.scenario_slice: Dict[str, int] = {}
     args.scenario_new_prompt: Dict[str, int] = {}
     if scen_given or not manual_given:
         args.mode = "scenario"
         specs.extend(_parse_unit_tokens(args.scenario))
         # named scenarios carry an input hit rate (slide 03/22): the
-        # recorded round's prompt is M+(rounds-1)*(N+L) and its cached
-        # prefix is M, so hit = M/measured derives
-        # L = (M/hit - M)/(rounds-1) - N  (>= 0, else unreachable)
+        # SCENARIO's token count is the RECORDED round's input I, and the
+        # replayed answers' KV is cache-hit just like the earlier slices,
+        # so the recorded round finds everything but its own fresh L:
+        # hit = (I - L)/I  ->  L = (1-hit)*I, and the warm chain's dataset
+        # slice shrinks to M = I - (rounds-1)*(N+L)
         rounds0 = int(getattr(args, "turns", None) or DEFAULT_TURNS)
         for sid, pr, dec in specs:
             if not sid or sid not in cb.SCENARIO_HIT:
@@ -2907,13 +2913,15 @@ def resolve_coverage(args) -> None:
                 log("NOTE: --turns 1 无新增轮：场景 %s 的命中率 %d%% 无法"
                     "模拟，按纯答案链执行" % (sid, hit))
                 continue
-            budget = pr * (100 - hit) / hit
-            if budget < (rounds0 - 1) * dec:
-                _die("场景 %s 命中率 %d%% 在 turns=%d 下几何不可达：新增预算 "
-                     "%.0f tok/轮 < 回答占用 %d tok/轮（短输入长输出的命中率"
-                     "无法用回放模拟，请提高 --turns 或改用手动长度）"
-                     % (sid, hit, rounds0, budget, dec))
-            L = int(round((pr * 100.0 / hit - pr) / (rounds0 - 1) - dec))
+            L = int(round(pr * (100 - hit) / 100.0))
+            slice_len = pr - (rounds0 - 1) * (dec + L)
+            if slice_len < 1:
+                _die("场景 %s 命中率 %d%% 在 turns=%d 下几何不可达：数据切片 "
+                     "M = %d - %d×(%d+%d) = %d < 1（回答+新增已超过场景输入，"
+                     "命中率与轮数不兼容，请提高 --turns 或降低命中率预期）"
+                     % (sid, hit, rounds0, pr, rounds0 - 1, dec, L,
+                        slice_len))
+            args.scenario_slice[sid] = slice_len
             if explicit_npt is not None and explicit_npt != L:
                 _die("--new-prompt-tokens %d 与场景 %s 内置命中率 %d%% 推导的 "
                      "L=%d 冲突：显式值必须等于推导值，或省略该参数"
@@ -2937,6 +2945,7 @@ def resolve_coverage(args) -> None:
         npl = int(getattr(args, "new_prompt_tokens", 0) or 0)
         if scen and scen in (getattr(args, "scenario_new_prompt", None) or {}):
             npl = int(args.scenario_new_prompt[scen])
+            pr = int((getattr(args, "scenario_slice", None) or {})[scen])
         wid = workload_id(scen, pr, dec, rounds, npl)
         workloads[wid] = {"id": wid, "scenario": scen, "label":
                           workload_label(scen, pr, dec, rounds, npl),
