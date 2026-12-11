@@ -96,6 +96,10 @@ SCENARIO_TABLE = {
     "doc": ("文档理解", 45000, 900),
     "sci": ("科学研究", 60000, 5000),
 }
+# input hit rate per scenario (slide 03/22): the warm round caches
+# (1 - hit) less, so the measured round simulates exactly this share
+SCENARIO_HIT = {"coding": 85, "agent": 70, "chat": 50,
+                "math": 10, "doc": 25, "sci": 30}
 SCENARIO_ALIASES = {
     "编程": "coding", "智能体": "agent", "多轮对话": "chat",
     "数学推理": "math", "文档理解": "doc", "科学研究": "sci",
@@ -364,6 +368,14 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
     steps: List[Dict[str, Any]] = []
     for scen, length, conc, decode in args.cell_specs:
         cell = cell_name(scen, length, conc, decode)
+        # input hit-rate simulation: the WARM round caches length - N
+        # tokens (a strict token-exact prefix of the measured round's
+        # prompt), so the measured round recovers exactly that share
+        hit = SCENARIO_HIT.get(scen, 0) if scen else 0
+        n_new = (round(length * (100 - hit) / 100.0) if hit
+                 else int(getattr(args, "new_prompt_tokens", 0) or 0))
+        n_new = min(n_new, max(0, length - 1))
+        warm_len = length - n_new
         structural = structural_tiers(length, args.layers,
                                       args.tier_threshold, args.tier_page)
         for rep in range(1, args.repeats + 1):
@@ -371,14 +383,17 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
                         return "e2e-cb-%s-%s-r%d-%s" % (stamp, cell, rep,
                                                         scenario)
 
-                    def run(scenario: str, extra: Optional[List[str]] = None
-                            ) -> Dict[str, Any]:
+                    def run(scenario: str, extra: Optional[List[str]] = None,
+                            prompt_len: Optional[int] = None
+                    ) -> Dict[str, Any]:
                         return {"kind": "run", "scenario": scenario,
                                 "repeat": rep, "cell": cell,
                                 "label": lab(scenario),
                                 "args": ["run", "--config", str(args.config),
                                          "--label", lab(scenario),
-                                         "--prompt-tokens", str(length),
+                                         "--prompt-tokens",
+                                         str(prompt_len if prompt_len is not None
+                                             else length),
                                          "--num-requests", str(conc),
                                          "--decode-tokens", str(decode)]
                                         + (extra or [])}
@@ -396,7 +411,8 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
                                   "reason": "L3 remove_all propagation"})
                     steps.append(run("miss"))
                     if "device" in args.layers:
-                        steps.append(run("warm-device"))
+                        steps.append(run("warm-device",
+                                         prompt_len=warm_len))
                         steps.append(run("device"))
                     for layer in LAYERS:
                         if layer == "device" or layer not in args.layers:
@@ -404,7 +420,8 @@ def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
                         if layer in structural:
                             continue   # cannot match on this engine
                         steps.append(run("place-" + layer,
-                                         ["--cache-layer", layer]))
+                                         ["--cache-layer", layer],
+                                         prompt_len=warm_len))
                         steps.append(run(layer))
     for step in steps:
         if step["kind"] == "run":
@@ -2173,6 +2190,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--config", required=False, type=Path,
                     help="experiment TOML (same file `kvpress run` takes; "
                          "dataset/endpoint base; swept points override it)")
+    ap.add_argument("--new-prompt-tokens", default=None, type=int,
+                    metavar="N",
+                    help="manual mode only: the measured round sends "
+                         "prompt+N tokens while the warm round sends "
+                         "prompt, simulating prompt/(prompt+N) hit rate")
     ap.add_argument("--scenario", default=None, metavar="LIST",
                     help="scenario simulation: comma list of coding,agent,"
                          "chat,math,doc,sci (Chinese labels/aliases ok, "
@@ -2255,6 +2277,11 @@ def main(argv: Optional[List[str]] = None) -> int:
              "上下文长度与 decode 长度（%s）。--concurrency 可与场景组合。"
              % "，".join("%s=%s/%s" % (k, v[1], v[2])
                          for k, v in SCENARIO_TABLE.items()))
+    if scen_given and args.new_prompt_tokens is not None:
+        _die("--scenario 与 --new-prompt-tokens 互斥：场景的输入命中率已由"
+             "场景表内置（%s），预热轮 prompt = 输入 × (1 - 命中率) 自动推导。"
+             % "，".join("%s %d%%" % (k, SCENARIO_HIT[k])
+                         for k in SCENARIO_TABLE if k in SCENARIO_HIT))
     if scen_given or not manual_given:
         args.mode = "scenario"
         units = parse_unit_tokens(args.scenario, DEFAULT_SCENARIO)
