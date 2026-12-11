@@ -261,6 +261,7 @@ button:disabled { opacity: .45; cursor: default; }
         border: 1px solid #d0d7de; background: transparent; color: inherit;
         cursor: pointer; }
 .ax-b.on { border-color: var(--blk); color: var(--blk); font-weight: 600; }
+svg.measurable { cursor: crosshair; user-select: none; -webkit-user-select: none; }
 .blk-h { display: flex; align-items: baseline; gap: 12px; margin: 34px 0 6px;
          padding-bottom: 7px; border-bottom: 2px solid;
          border-image: linear-gradient(90deg, var(--blk), transparent) 1; }
@@ -469,6 +470,93 @@ function logMinor(lo, hi) {
   }
   return t;
 }
+function measAttrs(lo, hi, log, top, bot, l, r, fmt) {
+  /* measurement-line hook: the pixel<->value round trip lives in a data-y
+     JSON attr so ONE delegated handler serves every chart frame */
+  if (fmt == null || !isFinite(lo) || !isFinite(hi) || hi <= lo) return "";
+  return " class='measurable' data-y='" + JSON.stringify({
+    lo: lo, hi: hi, log: !!log, top: top, bot: bot, l: l, r: r, fmt: fmt,
+    unit: { tps: "tok/s" }[fmt] || "" }) + "'";
+}
+(function () {
+  const NS = "http://www.w3.org/2000/svg";
+  const MFMT = { sec: fmtSec, secv: fmtSecV, ms: fmtMs, tps: fmtTps,
+                 pct: (v) => v.toFixed(0) + "%" };
+  let drag = null;
+  function pt(svg, ev) {
+    const r = svg.getBoundingClientRect(), vb = svg.viewBox.baseVal;
+    return { x: (ev.clientX - r.left) * vb.width / r.width,
+             y: (ev.clientY - r.top) * vb.height / r.height };
+  }
+  function val(d, y) {
+    const t = Math.min(1, Math.max(0, (d.bot - y) / (d.bot - d.top)));
+    return d.log ? Math.pow(10, Math.log10(d.lo) +
+             t * (Math.log10(d.hi) - Math.log10(d.lo)))
+        : d.lo + t * (d.hi - d.lo);
+  }
+  function draw(d) {
+    d.line.setAttribute("y1", d.y);
+    d.line.setAttribute("y2", d.y);
+    d.label.setAttribute("y", d.y < d.top + 14 ? d.y + 16 : d.y - 6);
+    d.label.textContent = MFMT[d.fmt](val(d, d.y)) +
+      (d.unit ? " " + d.unit : "");
+  }
+  function hook(svg) {
+    let d = svg.__meas;
+    if (d) return d;
+    d = JSON.parse(svg.getAttribute("data-y"));
+    d.svg = svg;
+    d.line = document.createElementNS(NS, "line");
+    d.line.setAttribute("x1", d.l);
+    d.line.setAttribute("x2", d.r);
+    d.line.setAttribute("stroke", "currentColor");
+    d.line.setAttribute("stroke-dasharray", "7 5");
+    d.line.setAttribute("stroke-opacity", ".55");
+    d.line.setAttribute("stroke-width", "1.2");
+    d.label = document.createElementNS(NS, "text");
+    d.label.setAttribute("x", d.r - 2);
+    d.label.setAttribute("text-anchor", "end");
+    d.label.setAttribute("font-size", "11.5");
+    d.label.setAttribute("font-weight", "600");
+    d.label.setAttribute("fill", "currentColor");
+    d.label.setAttribute("style",
+      "paint-order:stroke;stroke:rgba(0,0,0,.4);stroke-width:3px");
+    svg.appendChild(d.line);
+    svg.appendChild(d.label);
+    svg.__meas = d;
+    return d;
+  }
+  document.addEventListener("mousedown", (ev) => {
+    const t = ev.target;
+    const svg = t.closest ? t.closest("svg.measurable") : null;
+    if (!svg || !svg.getAttribute("data-y")) return;
+    const p = pt(svg, ev), base = JSON.parse(svg.getAttribute("data-y"));
+    if (p.x < base.l - 2 || p.x > base.r + 2 ||
+        p.y < base.top - 2 || p.y > base.bot + 2) return;
+    ev.preventDefault();
+    const d = hook(svg);
+    Object.assign(d, base);
+    d.y = Math.min(d.bot, Math.max(d.top, p.y));
+    draw(d);
+    drag = d;
+  });
+  document.addEventListener("mousemove", (ev) => {
+    if (!drag) return;
+    const p = pt(drag.svg, ev);
+    drag.y = Math.min(drag.bot, Math.max(drag.top, p.y));
+    draw(drag);
+    ev.preventDefault();
+  });
+  document.addEventListener("mouseup", () => { drag = null; });
+  document.addEventListener("dblclick", (ev) => {
+    const t = ev.target;
+    const svg = t.closest ? t.closest("svg.measurable") : null;
+    if (!svg || !svg.__meas) return;
+    svg.__meas.line.remove();
+    svg.__meas.label.remove();
+    svg.__meas = null;
+  });
+})();
 function lineChart(opts) {
   const W = opts.width || 880, H = opts.height || 340;
   const m = { l: 70, r: 18, t: 14, b: 46 };
@@ -499,7 +587,8 @@ function lineChart(opts) {
     : m.l + i * (W - m.l - m.r) / (xs.length - 1);
   const ticks = opts.log ? logTicks(lo, hi) : niceTicks(lo, hi);
   let out = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
-            '" height="' + H + '">';
+            '" height="' + H + '"' + measAttrs(lo, hi, opts.log, m.t,
+            H - m.b, m.l, W - m.r, opts.yTag) + '>';
   if (opts.log) {
     logMinor(lo, hi).forEach((v) => {
       const y = yOf(v).toFixed(1);
@@ -557,6 +646,38 @@ function lineChart(opts) {
                      "s，不是真实完成时间）" : "")) +
         "</title></circle>";
     });
+    // label the values where the line makes a large transition: both the
+    // take-off and the landing point of every >=1.5x step (c15->c41 style
+    // jumps are exactly what the eye wants numbers for)
+    const marks = [];
+    ser.points.forEach((p, i) => {
+      if (i === 0 || !p || p.y == null || !isFinite(p.y)) return;
+      const q = ser.points[i - 1];
+      if (!q || q.y == null || !isFinite(q.y)) return;
+      const a = Math.min(q.y, p.y), b = Math.max(q.y, p.y);
+      if (b < a * 1.5) return;
+      [[i - 1, q.y], [i, p.y]].forEach((iv) => {
+        marks.push({ x: xOf(iv[0]).toFixed(1), y: yOf(iv[1]),
+                     t: (opts.yFmt || fmtTok)(iv[1]), color: ser.color });
+      });
+    });
+    const byx = {};
+    marks.forEach((mk) => {
+      (byx[mk.x] = byx[mk.x] || []).push(mk);
+    });
+    Object.keys(byx).forEach((k) => {
+      let prev = -1e9;
+      byx[k].sort((a2, b2) => a2.y - b2.y).forEach((mk) => {
+        let ly = mk.y - 8;
+        if (ly < prev + 11) ly = prev + 11;
+        prev = ly;
+        out += '<text x="' + mk.x + '" y="' + ly.toFixed(1) +
+          '" text-anchor="middle" font-size="10.5" font-weight="600" ' +
+          'fill="' + mk.color + '" style="paint-order:stroke;' +
+          'stroke:rgba(0,0,0,.4);stroke-width:3px">' +
+          esc(mk.t) + "</text>";
+      });
+    });
   });
   out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) +
     '" y2="' + (H - m.b) + '" stroke="#c6cfda"/></svg>';
@@ -612,7 +733,8 @@ function barFrame(opts) {
   const yOf = (v) => H - m.b - ((v - lo) / (hi - lo)) * (H - m.t - m.b);
   const group = (W - m.l - m.r) / xs.length;
   let out = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
-            '" height="' + H + '">';
+            '" height="' + H + '"' + measAttrs(lo, hi, opts.log, m.t,
+            H - m.b, m.l, W - m.r, opts.yTag) + '>';
   if (opts.log) {
     logMinor(lo, hi).forEach((v) => {
       const y = yOf(v).toFixed(1);
@@ -757,7 +879,8 @@ function pctlBlock(xs, psets, opts) {
   const slot = Math.min(26, (group - 10) / clean.length);
   const bw = Math.max(5, slot - 3);
   let svg = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
-            '" height="' + H + '">';
+            '" height="' + H + '"' + measAttrs(lo, hi, true, m.t,
+            H - m.b, m.l, W - m.r, "sec") + '>';
   ticks.forEach((v) => {
     const y = yOf(v).toFixed(1);
     svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
@@ -1306,6 +1429,9 @@ function capLineMet(runs, xs, profs, wid, key, mode) {
   const logy = (key === "ttft_mean_ms" || key === "tpot_mean_ms" ||
                 key === "wall_s") && mode !== "lin";
   return chartBlock(xs, s, { log: logy,
+    yTag: key === "wall_s" ? "secv"
+        : (key === "ttft_mean_ms" ? "sec"
+        : (key === "tpot_mean_ms" ? "ms" : "tps")),
     yFmt: key === "wall_s" ? (v) => fmtSecV(v)
       : (key === "ttft_mean_ms" ? fmtSec
       : (key === "tpot_mean_ms" ? fmtMs : fmtTps)),
@@ -1424,6 +1550,7 @@ function capRender(runs) {
     if (bs.length) {
       body.push(sub("1.5 同并发横评 · 总 tokens/s（每并发档一组柱）") +
         barsBlock(xs, bs, { yFmt: fmtTps, yUnit: "tokens/s",
+                            yTag: "tps",
                             xUnit: X_UNIT_CONC, height: 300 }));
     }
 
@@ -1459,6 +1586,7 @@ function capRender(runs) {
       if (hs.length) {
         body.push(sub("4.1 全命中请求占比") +
           barsBlock(xs, hs, { floor: 0, yFmt: (v) => v.toFixed(0) + "%",
+                              yTag: "pct",
                               yUnit: "占比（%）", xUnit: X_UNIT_CONC,
                               height: 260 }));
         body.push(sub("4.2 全命中请求 / 请求") +
