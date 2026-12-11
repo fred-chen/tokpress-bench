@@ -656,9 +656,9 @@ function lineChart(opts) {
       if (ly < prev + 11) ly = prev + 11;
       prev = ly;
       out += '<text x="' + mk.x.toFixed(1) + '" y="' + ly.toFixed(1) +
-        '" text-anchor="middle" font-size="10.5" font-weight="600" ' +
-        'fill="' + mk.color + '" style="paint-order:stroke;' +
-        'stroke:rgba(0,0,0,.45);stroke-width:2.5px">' +
+        '" text-anchor="middle" font-size="11" font-weight="600" ' +
+        'style="paint-order:stroke;stroke:rgba(0,0,0,.45);' +
+        'stroke-width:2.5px;fill:' + mk.color + '">' +
         esc(mk.t) + "</text>";
     });
   });
