@@ -958,6 +958,13 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
             except Exception:                        # noqa: BLE001
                 samples = []
     ok_samples = [s for s in samples if s.get("ok")]
+    # per-request token hit rates (server-reported cached tokens over the
+    # request's own prompt length): the MEAN of the per-request ratios and
+    # the BATCH ratio -- two different aggregations of the same wave
+    row_hit = [int(a.get("cached_tokens") or 0) for a in attribs]
+    row_prompt = [int((s or {}).get("prompt_tokens_server") or 0)
+                  for s in samples]
+    ratios = [h / p for h, p in zip(row_hit, row_prompt) if p > 0]
     tiers = [a.get("tier") for a in attribs]
     floor = int(warm or 0)
     # device/host/storage are PROVEN copies; miss/unavailable are not hits.
@@ -1006,6 +1013,9 @@ def parse_measurement(path: Path, warm: Optional[int]) -> Dict[str, Any]:
         "requests": len(tiers) or summary.get("requests"),
         "ok": summary.get("ok"),
         "warmed": warm,
+        "hit_rate_request_pct": (100.0 * _mean(ratios)) if ratios else None,
+        "hit_rate_tokens_pct": (100.0 * sum(row_hit) / sum(row_prompt)
+                                if sum(row_prompt) else None),
         "ttft_mean_ms": ttft.get("mean"),
         "ttft_p50_ms": ttft.get("p50"),
         "ttft_p75_ms": ttft.get("p75"),

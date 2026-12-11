@@ -1602,67 +1602,31 @@ function capRender(runs) {
     // hit-token make-up per tier (stacked) with its breakdown table
     body.push(blk(4, "命中率分析", "CACHE HIT"));
     {
-      const hs = capHitsSeries(runs, xs, profs, wid, colorOf);
-      if (hs.length) {
-        body.push(sub("4.1 全命中请求占比") +
-          barsBlock(xs, hs, { floor: 0, yFmt: (v) => v.toFixed(0) + "%",
-                              yTag: "pct",
-                              yUnit: "占比（%）", xUnit: X_UNIT_CONC,
-                              height: 260 }));
-        body.push(sub("4.2 全命中请求 / 请求") +
-          "<table><thead><tr><th>系列</th>" +
-          xs.map((c) => "<th>c" + c + "</th>").join("") +
-          "</tr></thead><tbody>" +
-          runs.map((r) => (r.doc.profiles || []).map((pf) => {
-            if (!xs.some((c) => capAt(r, wid, pf, c))) return "";
-            return "<tr><td>" + esc(seriesName(r, pf)) +
-              "</td>" + xs.map((c) => {
-                const cell = capAt(r, wid, pf, c);
-                if (!cell) return '<td class="num">—</td>';
-                return '<td class="num">' + (cell.hits || 0) + "/" +
-                  (((cell.measure || {}).requests) || 0) + "</td>";
-              }).join("") + "</tr>";
-          }).join("")).join("") + "</tbody></table>");
-      }
-    }
-    // 4.3 stacked hit tokens (device/host/storage), 4.4 the per-tier table
-    const TIERS = ["device", "host", "storage"];
-    // per (series, conc): tier_tokens gives the wave's proven hit tokens by
-    // tier -- one number per series per step, NOT a sum across runs
-    const tierAt = (r, pf, c, t) => {
-      const cell = capAt(r, wid, pf, c);
-      const tk = cell && (cell.measure || {}).tier_tokens;
-      const v = tk ? Number(tk[t] || 0) : 0;
-      return v > 0 ? v : null;
-    };
-    // 4.3 hit-token share per series: proven hit tokens / the wave's total
-    // prompt tokens, plain grouped bars (no tiers, no stacking)
-    const hitShare = (r, pf, c) => {
-      const cell = capAt(r, wid, pf, c);
-      if (!cell) return null;
-      const tk = (cell.measure || {}).tier_tokens;
-      const m = cell.measure || {};
-      const hit = tk ? TIERS.reduce((n, t) => n + Number(tk[t] || 0), 0)
-                     : 0;
-      const total = Number(m.requests || 0) *
-        Number(m.prompt_tokens || 0);
-      return total > 0 ? 100 * hit / total : null;
-    };
-    const shares = [];
-    runs.forEach((r) => profs.forEach((pf) => {
-      const pts = xs.map((c) => ({ y: hitShare(r, pf, c) }));
-      if (pts.some((p2) => p2.y != null)) {
-        shares.push({ name: seriesName(r, pf), color: colorOf(r, pf),
-                      points: pts });
-      }
-    }));
-    if (shares.length) {
-      body.push(sub("4.3 命中 token 占比（hit / 总 prompt tok，每运行一根柱）") +
-        barsBlock(xs, shares, { floor: 0,
+      const TIERS = ["device", "host", "storage"];
+      const tierAt = (r, pf, c, t) => {
+        const cell = capAt(r, wid, pf, c);
+        const tk = cell && (cell.measure || {}).tier_tokens;
+        const v = tk ? Number(tk[t] || 0) : 0;
+        return v > 0 ? v : null;
+      };
+      // 4.1 / 4.2: two aggregations of the SAME per-request cached-token
+      // evidence -- the mean of each request's own hit ratio, and the
+      // batch ratio (sum hit / sum prompt).  They diverge exactly when
+      // requests are partially served, which is the interesting case.
+      [["4.1", "每请求平均 token 命中率", "hit_rate_request_pct"],
+       ["4.2", "整批 token 命中率（Σ命中 / Σprompt）",
+        "hit_rate_tokens_pct"]].forEach((row) => {
+        const ser = capSeries(runs, xs, profs, wid, row[2]);
+        if (!ser.length) return;
+        body.push(sub(row[0] + " " + row[1]) +
+          chartBlock(xs, ser, { log: false, floor: 0,
                                 yFmt: (v) => v.toFixed(1) + "%",
-                                yUnit: "占比（%）", xUnit: X_UNIT_CONC,
-                                yTag: "pct", height: 300 }));
-      let t4 = sub("4.4 tier 明细（tokens）") +
+                                yTag: "pct", yUnit: "占比（%）",
+                                xUnit: X_UNIT_CONC, height: 320 }) +
+          capTable(runs, xs, wid, row[2], (v) => v.toFixed(1) + "%",
+                   false));
+      });
+      let t4 = sub("4.3 tier 明细（tokens）") +
         "<table><thead><tr><th>系列</th>" +
         xs.map((c) => TIERS.map((t) => "<th>c" + c + " " + t +
           "</th>").join("")).join("") +
