@@ -36,7 +36,7 @@ with its own centre page runs/capacity-index.html.
 
 Usage:
   ./e2e/capacity_sweep.py --config experiments/ttft-benefit-ai4090.toml
-  ./e2e/capacity_sweep.py --config ... --dry-plan          # 离线看计划
+  ./e2e/capacity_sweep.py --config ... --plan          # 离线看计划
   ./e2e/capacity_sweep.py --render-only runs/e2e-capacity-<stamp>.json
 """
 import argparse
@@ -366,6 +366,32 @@ def probe_capacities(endpoint: str, *, offline: bool = False,
             "engine": doc.get("engine"),
             "version": doc.get("version")}
     return caps, source
+
+
+def _storage_state(caps: Dict[str, Any]):
+    """(attached, backend, reported_total) for the L3 tier.
+
+    A bare "未上报" hides whether the engine has L3 at all: "no storage
+    backend attached" and "mooncake attached, backend reports no total"
+    used to print identically.  kvpress detect separates the two (backend
+    name + "no total reported (bounded by the backend's own config)" vs
+    "no storage backend attached"); the plan and the report say the same
+    thing.  Reads the detect document when the run carries one (live probe
+    or saved payload), else falls back to the tier list caps resolved.
+    """
+    det = caps.get("detection") or {}
+    cache = det.get("cache") or {}
+    si = det.get("server_info") or {}
+    backend = (cache.get("storage_backend")
+               or si.get("hicache_storage_backend") or "")
+    layers = ((det.get("capabilities") or {}).get("cache_layers")
+              or caps.get("cache_layers") or [])
+    tok = _num(cache.get("storage_total_tokens"))
+    if tok is None:
+        tok = _num(caps.get("storage_tokens"))
+    attached = (bool(backend) or cache.get("storage_attached") is True
+                or "storage" in layers)
+    return attached, backend, tok
 
 
 def degenerate_workloads(caps: Dict[str, Any],
@@ -835,7 +861,7 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
 
 
 def _flatten(chains: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Flat step ledger in execution order (dry-plan, progress totals)."""
+    """Flat step ledger in execution order (plan, progress totals)."""
     steps: List[Dict[str, Any]] = []
     for ch in chains:
         steps.append(ch["purge"])
@@ -857,7 +883,7 @@ def _flatten(chains: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def build_steps(args, stamp: str) -> List[Dict[str, Any]]:
-    """Back-compatible flat view of the plan (kept for --dry-plan callers and
+    """Back-compatible flat view of the plan (kept for --plan callers and
     the progress ledger); the executor walks plan_chains directly."""
     return _flatten(plan_chains(args, stamp))
 
@@ -1461,6 +1487,17 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                                    "tokens`"),
                           ("storage", "后端不上报总量")):
             tok = args.caps.get("%s_tokens" % tier)
+            if tier == "storage":
+                att, bk, stok = _storage_state(args.caps)
+                if not att:
+                    A(lines, "| %s | %s | %s |"
+                      % (tier, "未接（引擎没有这一层）", "—"))
+                    continue
+                if stok is None:
+                    A(lines, "| %s | %s | %s |"
+                      % (tier, "已接 %s（后端不报总容量）" % (bk or "？"),
+                         src))
+                    continue
             A(lines, "| %s | %s | %s |"
                 % (tier, "未上报（无此层或开放段）" if tok is None
                    else _thousands(tok), src))
@@ -1476,12 +1513,15 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         host = args.caps.get("host_tokens")
         sto = args.caps.get("storage_tokens")
         cum = 0.0
+        att, bk, _stok = _storage_state(args.caps)
+        sto_src = ("未接（引擎没有这一层）" if not att else
+                   ("%s · 后端不上报总量（视作足够大）" % bk if bk
+                    else "后端不上报总量（视作足够大）"))
         rows = [("device (HBM)", dev,
                  "`/server_info.max_total_num_tokens`"),
                 ("+ host (L2)", host,
                  "`/metrics sglang:hicache_host_total_tokens`"),
-                ("+ storage (L3)", sto,
-                 "后端不上报总量（Mooncake 视作足够大）")]
+                ("+ storage (L3)", sto, sto_src)]
         for label, tok, src in rows:
             if tok is not None:
                 cum += float(tok)
@@ -1496,9 +1536,12 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
                     ks.append("—" if pr <= 0 else str(max(
                         0, int(math.floor(args.safety * cum / pr)))))
             else:
-                ttxt = ("%s（累计）" % _thousands(cum)) \
-                    if label.startswith("+") else "—"
-                ks = ["不限"] * len(wlist2)
+                if label.startswith("+ storage") and not att:
+                    ttxt, ks = "—", ["—"] * len(wlist2)
+                else:
+                    ttxt = ("%s（累计）" % _thousands(cum)) \
+                        if label.startswith("+") else "—"
+                    ks = ["不限"] * len(wlist2)
             A(lines, "| %s | %s | %s | %s |"
               % (label, ttxt, " | ".join(ks), src))
         A(lines, "")
@@ -3319,7 +3362,7 @@ def resolve_coverage(args) -> None:
                           "prompt": pr, "decode": dec, "turns": rounds,
                           "new_prompt": npl}
     args.workloads = workloads
-    # the longest workload drives the dry-plan cost and the default K line
+    # the longest workload drives the plan cost and the default K line
     args.per_request_tokens = max(row_footprint(w)
                                   for w in workloads.values())
     first = next(iter(workloads.values()))
@@ -3330,7 +3373,7 @@ def resolve_coverage(args) -> None:
 def plan_cost(args, cells: Sequence[Dict[str, Any]],
               chains: Sequence[Dict[str, Any]]) -> Dict[str, int]:
     """Plan totals under the chain strategy and under the naive one (reset +
-    re-warm per cell), so --dry-plan can show what chaining buys.
+    re-warm per cell), so --plan can show what chaining buys.
 
     Cold rows are re-prefilled at the engine's measured serial prefill rate
     (5.17k tok/s on ai4090, 2026-12-08: concurrency does NOT speed prefill up
@@ -3488,7 +3531,7 @@ def _guarantees_zh(rows):
 def _log_recommended_ladders(args) -> None:
     """Recommended sampling points per workload, obtained by INVOKING
     `kvpress detect --json`.  Works for --dry-run (caps fresh from the live
-    probe) and --dry-plan (caps from the cached detect): both stash the
+    probe) and --plan (caps from the cached detect): both stash the
     detection document, and the call replays it via --from-analysis --
     the plan never touches the engine for a ladder it can be handed."""
     if args.caps.get("device_tokens") is None or not _DETECT_DOC:
@@ -3535,20 +3578,28 @@ def _log_recommended_ladders(args) -> None:
                 pass
 
 
-def _print_dry_plan(args, cells: Sequence[Dict[str, Any]],
+def _print_plan(args, cells: Sequence[Dict[str, Any]],
                     steps: Sequence[Dict[str, Any]],
                     chains: Sequence[Dict[str, Any]]) -> None:
-    log("# dry-plan: %d cells · %d steps · %d measured waves"
+    log("# plan: %d cells · %d steps · %d measured waves"
         % (len(cells), len(steps), sum(1 for s in steps
                                        if s["kind"] == "measure")))
     log("# endpoint : %s" % (args.endpoint or "-"))
     log("# engine   : %s %s" % (args.caps.get("engine") or "-",
                                 args.caps.get("version") or ""))
     log("# capacity : %s" % args.capacity_source)
-    for tier in ("device", "host", "storage"):
+    for tier in ("device", "host"):
         tok = args.caps.get("%s_tokens" % tier)
         log("#   %-8s %s tokens" % (tier, "未上报（无此层或开放段）"
                                     if tok is None else _thousands(tok)))
+    att, bk, stok = _storage_state(args.caps)
+    if not att:
+        log("#   storage  未接（引擎没有这一层）")
+    elif stok is not None:
+        log("#   storage  已接 %s · %s tokens"
+            % (bk or "？", _thousands(int(stok))))
+    else:
+        log("#   storage  已接 %s（后端不报总容量）" % (bk or "？"))
     custom = [w for w in args.workloads.values() if not w["scenario"]]
     log("# coverage   : %s" % (
         ("scenario（场景表长度 + %d 条自定义 <prompt>+<decode> 规格）"
@@ -3778,10 +3829,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="http.server port over runs/ (default %d, shared "
                          "with the cache-benefit series)"
                          % cb.REPORT_SERVER_PORT)
-    ap.add_argument("--dry-plan", action="store_true",
+    ap.add_argument("--plan", "--dry-plan", action="store_true",
                     help=argparse.SUPPRESS)
     ap.add_argument("--refresh-detect", action="store_true",
-                    help="with --dry-plan: ask the engine what it has RIGHT "
+                    help="with --plan: ask the engine what it has RIGHT "
                          "NOW (GET /server_info and /metrics only, still no "
                          "requests) instead of trusting the newest cached "
                          "detect.  Use it after restarting the server: a "
@@ -3863,7 +3914,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     resolve_coverage(args)          # scenarios vs manual lengths (see above)
 
     caps, source = probe_capacities(
-        args.endpoint, offline=args.dry_plan and not args.refresh_detect)
+        args.endpoint, offline=args.plan and not args.refresh_detect)
 
     args.caps = caps
     args.capacity_source = source
@@ -3978,7 +4029,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "shared_by": len(w["cells"])})
     cells = list(_seen.values())
 
-    if args.dry_plan:
+    if args.plan:
         if args.caps.get("device_tokens") is None and args.capacity is None:
             log("# WARNING: no cached detect found -- capacities unknown; "
                 "warm counts below assume every profile can hold all "
@@ -3990,10 +4041,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 % (args.resume_stamp, len(args.resume_rows), len(cells)))
             if not cells:
                 log("# 网格已全部有数据，无需补跑")
-        _print_dry_plan(args, cells, steps, chains)
+        _print_plan(args, cells, steps, chains)
         return 0
 
-    # ONE line of bookkeeping (same plan_cost as the dry-plan footer):
+    # ONE line of bookkeeping (same plan_cost as the plan footer):
     # exactly what will run.  No comparison against other protocols --
     # the tool states its own plan, it does not advertise history.
     cost = plan_cost(args, cells, chains)

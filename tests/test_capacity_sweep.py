@@ -1593,12 +1593,12 @@ def test_short_prefix_warns_but_still_plans(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cs, "probe_capacities",
                         lambda ep, **kw: (dict(GEO), "fake"))
     monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                   "--prompt-tokens", "8192", "--decode-tokens", "80",
                   "--concurrency", "1,4"])
     assert rc == 0                            # planned, not aborted
     out = capsys.readouterr().out
-    assert "dry-plan: 2 cells" in out        # 2 conc, one curve each
+    assert "plan: 2 cells" in out        # 2 conc, one curve each
 
 
 def test_report_annotates_unmatchable_without_hiding_data(tmp_path,
@@ -1908,8 +1908,8 @@ def test_cache_benefit_centre_and_home(tmp_path):
     assert "进入容量阶梯中心" not in home
 
 
-def test_dry_plan_runs_offline(monkeypatch, capsys, tmp_path):
-    """--dry-plan must not touch the engine: probe is forced offline."""
+def test_plan_runs_offline(monkeypatch, capsys, tmp_path):
+    """--plan must not touch the engine: probe is forced offline."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     (tmp_path / "kvpress-run-x.analysis.json").write_text(json.dumps({
@@ -1923,24 +1923,24 @@ def test_dry_plan_runs_offline(monkeypatch, capsys, tmp_path):
     }), encoding="utf-8")
 
     def _boom(cmd, *a, **k):
-        # dry-plan may still ASK kvpress for a ladder, but only through a
+        # plan may still ASK kvpress for a ladder, but only through a
         # replayed detection (--from-analysis: argv in, JSON out, zero
         # network).  Anything else -- live detect, control, load -- booms.
         if "--from-analysis" not in [str(x) for x in cmd]:
-            raise AssertionError("dry-plan must not run kvpress live")
+            raise AssertionError("plan must not run kvpress live")
         return cs.subprocess.CompletedProcess([str(x) for x in cmd], 1,
                                               "", "")
 
     monkeypatch.setattr(cs.subprocess, "run", _boom)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan", "--concurrency", "1,8"])
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--plan", "--concurrency", "1,8"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "dry-plan:" in out and "warm=" in out
+    assert "plan:" in out and "warm=" in out
     assert "形态：直跑（默认）" in out
     assert "仅 HBM" not in out               # tier labels are gone
     # and the default (no --tiers) plans a single flat curve, offline too
     capsys.readouterr()
-    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                     "--concurrency", "1,8"]) == 0
     out2 = capsys.readouterr().out
     assert "形态：直跑（默认）" in out2
@@ -2006,7 +2006,7 @@ def test_flat_mode_collapses_the_axis(tmp_path, monkeypatch, capsys):
                         lambda ep, **kw: (dict(CAPS), "fake"))
     monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
     capsys.readouterr()
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                   "--scenario", "coding", "--concurrency", "1,4",
                   "--turns", "1"])
     assert rc == 0
@@ -2156,7 +2156,7 @@ def test_resume_plans_only_the_missing_cells(tmp_path, monkeypatch, capsys):
     _resume_args(monkeypatch, tmp_path)
     old = _write_run(tmp_path, "OLDGRID", [1, 2, 4], 16385, 100.0, flat=True)
     capsys.readouterr()
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                   "--resume", str(old), "--prompt-tokens", "16385", "--decode-tokens", "1",
                   "--concurrency", "1,2,4,8,16"])
     assert rc == 0
@@ -2263,11 +2263,11 @@ def test_no_warmup_plans_cold_waves_only(tmp_path, monkeypatch, capsys):
         "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
         "hicache_ratio": 2.0, "chunked_prefill_size": 4096, "page_size": 32,
         "hicache_storage_backend": "mooncake"})
-    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                     "--no-warmup", "--prompt-tokens", "8193",
                     "--decode-tokens", "128", "--concurrency", "1,8"]) == 0
     out = capsys.readouterr().out
-    assert "dry-plan: 2 cells" in out
+    assert "plan: 2 cells" in out
     assert "冷重置 2 次" in out
     assert "波前清空 L3 2 次" in out
     assert "×1 轮" not in out              # no conversation warm rounds at all
@@ -2299,7 +2299,7 @@ def test_resume_accepts_a_bare_stamp(tmp_path, monkeypatch, capsys):
     _resume_args(monkeypatch, tmp_path)
     _write_run(tmp_path, "BARE1", [1, 2], 16385, 100.0, flat=True)
     capsys.readouterr()
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                   "--resume", "BARE1", "--prompt-tokens", "16385", "--decode-tokens", "1",
                   "--concurrency", "1,2,4"])
     assert rc == 0
@@ -2363,7 +2363,7 @@ def test_resume_rejects_a_compare_report_and_unknown_file(tmp_path,
     _resume_args(monkeypatch, tmp_path)
     capsys.readouterr()
     with pytest.raises(SystemExit):
-        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+        cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                  "--resume", "NO-SUCH-RUN"])
     assert "找不到运行文件" in capsys.readouterr().err
     cmp_json = tmp_path / "e2e-capacity-cmp-X.json"
@@ -2372,7 +2372,7 @@ def test_resume_rejects_a_compare_report_and_unknown_file(tmp_path,
                         encoding="utf-8")
     capsys.readouterr()
     with pytest.raises(SystemExit):
-        cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+        cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                  "--resume", str(cmp_json)])
     assert "不能被补跑" in capsys.readouterr().err
 
@@ -2385,7 +2385,7 @@ def test_resume_in_flat_mode_fills_a_single_hole(tmp_path, monkeypatch,
     _resume_args(monkeypatch, tmp_path)
     old = _write_run(tmp_path, "FLATH", [1, 2, 4], 16385, 100.0, flat=True)
     capsys.readouterr()
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+    rc = cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                   "--resume", str(old), "--prompt-tokens", "16385",
                   "--decode-tokens", "1", "--concurrency", "1,2,4,8"])
     assert rc == 0
@@ -2667,7 +2667,7 @@ def test_probe_reports_which_tiers_the_engine_has(monkeypatch):
 
 
 def _cached_detect(tmp_path, endpoint, server_info, metrics=None):
-    """--dry-plan never touches the engine: it reads the newest cached detect,
+    """--plan never touches the engine: it reads the newest cached detect,
     so that is what a plan test has to plant."""
     (tmp_path / "kvpress-fake.analysis.json").write_text(json.dumps(
         {"detection": {"endpoint": endpoint, "engine": "sglang",
@@ -2685,7 +2685,7 @@ def test_no_clear_of_an_absent_l3_in_the_plan(tmp_path, monkeypatch, capsys):
              "hicache_ratio": 1.2, "chunked_prefill_size": 4096,
              "page_size": 32, "hicache_storage_backend": None}
     _cached_detect(tmp_path, "http://e:1", plain)          # no L3 attached
-    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--no-warmup",
+    assert cs.main(["--endpoint", "http://e:1", "--plan", "--no-warmup",
                     "--prompt-tokens", "16385",
                     "--concurrency", "64"]) == 0
     out = capsys.readouterr().out
@@ -2693,7 +2693,7 @@ def test_no_clear_of_an_absent_l3_in_the_plan(tmp_path, monkeypatch, capsys):
     # same engine, now reporting a mooncake backend: the clear comes back
     _cached_detect(tmp_path, "http://e:1",
                    dict(plain, hicache_storage_backend="mooncake"))
-    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--no-warmup",
+    assert cs.main(["--endpoint", "http://e:1", "--plan", "--no-warmup",
                     "--prompt-tokens", "16385",
                     "--concurrency", "64"]) == 0
     out = capsys.readouterr().out
@@ -2746,9 +2746,9 @@ def test_probe_prefers_the_cache_block_the_engine_resolved(tmp_path,
     assert caps["chunked_prefill_size"] == 256.0
 
 
-def test_dry_plan_can_ask_the_engine_instead_of_the_stale_cache(
+def test_plan_can_ask_the_engine_instead_of_the_stale_cache(
         tmp_path, monkeypatch, capsys):
-    """--dry-plan is offline by design, which silently plans against yesterday's
+    """--plan is offline by design, which silently plans against yesterday's
     hardware after a server restart (hit on 2026-12-09: the endpoint had just
     come back with L2, the cached detect still said device-only, and the L2
     line was refused).  --refresh-detect does a read-only probe instead."""
@@ -2758,7 +2758,7 @@ def test_dry_plan_can_ask_the_engine_instead_of_the_stale_cache(
         "max_total_num_tokens": 798848, "enable_hierarchical_cache": False,
         "hicache_size": 0, "hicache_ratio": 0, "chunked_prefill_size": 4096,
         "page_size": 32})
-    argv = ["--endpoint", "http://e:1", "--dry-plan", "--prompt-tokens", "8193",
+    argv = ["--endpoint", "http://e:1", "--plan", "--prompt-tokens", "8193",
             "--decode-tokens", "128", "--concurrency", "96"]
     assert cs.main(list(argv)) == 0
     stale = capsys.readouterr()
@@ -2912,7 +2912,7 @@ def test_run_too_many_rounds_for_the_dataset_rows_is_refused_up_front(
         "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
         "hicache_ratio": 1.2, "chunked_prefill_size": 4096, "page_size": 32})
     with pytest.raises(SystemExit) as exc:
-        cs.main(["--endpoint", "http://e:1", "--dry-plan",
+        cs.main(["--endpoint", "http://e:1", "--plan",
                  "--dataset", "datasets/dataset-x-rows512-len9000.ids",
                  "--scenario", "8193+128", "--concurrency", "4",
                  "--turns", "8"])
@@ -2922,7 +2922,7 @@ def test_run_too_many_rounds_for_the_dataset_rows_is_refused_up_front(
     assert "数据集每行只有 9000 tok" in msg
     assert "9089" in msg and "--turns 降到 ≤7" in msg
     # 7 rounds (8193+6*128 = 8961) fits and plans
-    assert cs.main(["--endpoint", "http://e:1", "--dry-plan",
+    assert cs.main(["--endpoint", "http://e:1", "--plan",
                     "--dataset", "datasets/dataset-x-rows512-len9000.ids",
                     "--scenario", "8193+128", "--concurrency", "4",
                     "--turns", "7"]) == 0
@@ -3005,7 +3005,7 @@ def test_resume_refuses_a_different_new_prompt_length(tmp_path, monkeypatch,
     assert "新增提示词" in capsys.readouterr().err
 
 
-def test_dry_plan_recommends_a_ladder_and_grades_yours(tmp_path, monkeypatch,
+def test_plan_recommends_a_ladder_and_grades_yours(tmp_path, monkeypatch,
                                                        capsys):
     """Same maths as `kvpress detect`, computed from the cached detection the
     plan already read -- and the ladder the caller passed gets graded against
@@ -3015,7 +3015,7 @@ def test_dry_plan_recommends_a_ladder_and_grades_yours(tmp_path, monkeypatch,
     _cached_detect(tmp_path, "http://e:1", {
         "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
         "hicache_ratio": 1.2, "chunked_prefill_size": 4096, "page_size": 32})
-    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--scenario",
+    assert cs.main(["--endpoint", "http://e:1", "--plan", "--scenario",
                     "coding", "--concurrency", "1,64"]) == 0
     out = capsys.readouterr().out
     assert "推荐采样点" in out
@@ -3025,21 +3025,21 @@ def test_dry_plan_recommends_a_ladder_and_grades_yours(tmp_path, monkeypatch,
     assert "只有 1 点" in out              # 1,64: one point in device band
     assert "没有样本" not in out            # but both flanks are covered
     # and a compliant ladder says so instead of nagging
-    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--scenario",
+    assert cs.main(["--endpoint", "http://e:1", "--plan", "--scenario",
                     "coding", "--concurrency",
                     "1,11,12,13,26,27,28,34,41"]) == 0
     out2 = capsys.readouterr().out
     assert "保证达标 ✓" in out2
 
 
-def test_dry_plan_shows_the_rounds_it_will_send(tmp_path, monkeypatch,
+def test_plan_shows_the_rounds_it_will_send(tmp_path, monkeypatch,
                                                 capsys):
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
     _cached_detect(tmp_path, "http://e:1", {
         "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
         "hicache_ratio": 1.2, "chunked_prefill_size": 4096, "page_size": 32})
-    assert cs.main(["--endpoint", "http://e:1", "--dry-plan", "--scenario", "8193+128",
+    assert cs.main(["--endpoint", "http://e:1", "--plan", "--scenario", "8193+128",
                     "--concurrency", "4", "--turns", "3"]) == 0
     out = capsys.readouterr().out
     assert "×3 轮（记录第 2..3 轮均值，末轮前缀 8449）" in out
@@ -3156,14 +3156,14 @@ def test_resume_inherits_the_round_count(tmp_path, monkeypatch, capsys):
                     "two"]) == 0
     js = sorted(tmp_path.glob("e2e-capacity-*.json"))[-1]
     capsys.readouterr()
-    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                     "--resume", str(js), "--scenario", "8193+128",
                     "--concurrency", "1,4"]) == 0
     out2 = capsys.readouterr().out
     assert "沿用已有 1 格" in out2 and "本次待跑 1 格" in out2
     assert "8193+128" in out2 or "×2 轮" in out2      # still the 2-round model
     capsys.readouterr()
-    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                     "--resume", str(js), "--scenario", "8193+128",
                     "--concurrency", "1,4", "--turns", "3"]) == 0
     out3 = capsys.readouterr().out
@@ -3372,3 +3372,56 @@ def test_a_line_missing_a_tier_is_not_a_measurement_of_lacking_it(
     assert "⚠" in dev_row and "⚠" not in both_row
     # the line that HAS both tiers is not accused of leaking
     assert "device+host 线的 TTFT 不是" not in md
+
+
+def test_plan_says_whether_storage_is_attached(monkeypatch, capsys,
+                                               tmp_path):
+    """The capacity header used to print one vague 未上报 string for every
+    storage tier without a number, so "no L3 at all" and "mooncake attached
+    but the backend reports no total" read identical.  kvpress detect
+    separates them; the plan must too."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
+
+    def _plan(monkeypatch, caps):
+        monkeypatch.setattr(cs, "probe_capacities",
+                            lambda ep, **kw: (dict(caps), "fake"))
+        rc = cs.main(["--endpoint", "http://ai4090:30000", "--plan",
+                      "--prompt-tokens", "8192", "--decode-tokens", "80",
+                      "--concurrency", "1,4"])
+        assert rc == 0
+        return capsys.readouterr().out
+
+    g3 = dict(GEO)
+    g3["detection"] = {
+        "cache": {"storage_backend": "mooncake", "storage_attached": True,
+                  "storage_total_tokens": None},
+        "capabilities": {"cache_layers": ["device", "host", "storage"]},
+        "server_info": {}}
+    assert "已接 mooncake（后端不报总容量）" in _plan(monkeypatch, g3)
+
+    with_total = json.loads(json.dumps(g3))
+    with_total["detection"]["cache"]["storage_total_tokens"] = 1048576
+    assert "已接 mooncake · 1,048,576 tokens" in _plan(monkeypatch, with_total)
+
+    g1 = dict(GEO)
+    g1["detection"] = {"cache": {},
+                       "capabilities": {"cache_layers": ["device", "host"]},
+                       "server_info": {}}
+    assert "storage  未接（引擎没有这一层）" in _plan(monkeypatch, g1)
+
+
+def test_dry_plan_alias_still_prints_the_plan(monkeypatch, capsys,
+                                              tmp_path):
+    """--plan is the name now; --dry-plan keeps working so old snippets do
+    not break."""
+    monkeypatch.setattr(cs, "RUNS", tmp_path)
+    monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
+    monkeypatch.setattr(cs, "KVPRESS", tmp_path / "kvpress")
+    monkeypatch.setattr(cs, "probe_capacities",
+                        lambda ep, **kw: (dict(GEO), "fake"))
+    assert cs.main(["--endpoint", "http://ai4090:30000", "--dry-plan",
+                    "--prompt-tokens", "8192", "--decode-tokens", "80",
+                    "--concurrency", "1,4"]) == 0
+    assert "plan: 2 cells" in capsys.readouterr().out

@@ -41,7 +41,7 @@ L3（Mooncake）全部 KV 键清空，因此重算轮是**真冷**，同一批 d
 ./e2e/cache_benefit.py --config ... --concurrency 1,4                       # 并发扫描
 ./e2e/cache_benefit.py --config ... --decode-tokens 1,64,256                # decode 扫描
 ./e2e/cache_benefit.py --config ... --repeats 3 --strict                    # 3 轮取中位
-./e2e/cache_benefit.py --config ... --dry-plan                              # 只打印计划
+./e2e/cache_benefit.py --config ... --plan                              # 只打印计划
 ./e2e/cache_benefit.py --config ... --layers host,storage                   # 子集
 ```
 
@@ -183,7 +183,7 @@ token，decode = 平均输出 token。
   照常以归属 tier 证明 L3 有货，快捷路径若判断错误会暴露为 ⚠ 而非静默。
 - **运行时长**：decode 长度参与每一轮（miss/warm/device/place/命中都解码），
   sci 的 5,000 token × 8 并发 × 7 轮是小时级 cell；做全遍历前先用
-  `--dry-plan` 看步数、按场景子集拆分。
+  `--plan` 看步数、按场景子集拆分。
 
 ## #2 `capacity_sweep.py` — 场景 × 并发曲线（直跑；`--no-warmup` 全量重算）
 
@@ -272,7 +272,7 @@ purge、整链重跑（最多 3 次尝试），修不干净就带 ⚠ 标记把�
 ./e2e/capacity_sweep.py --config ... --scenario coding --turns 2 --resume 20261210-183643
 
 # 零引擎流量：看计划（格数、链、冷重置次数、预计时长）
-./e2e/capacity_sweep.py --endpoint http://h:30000 --dry-plan --scenario coding
+./e2e/capacity_sweep.py --endpoint http://h:30000 --plan --scenario coding
 
 # 旧 payload 重渲染（含已移除的分层时代的运行；不再发任何请求）
 ./e2e/capacity_sweep.py --render-only runs/e2e-capacity-<运行名>-<场景>.json
@@ -312,7 +312,7 @@ purge、整链重跑（最多 3 次尝试），修不干净就带 ⚠ 标记把�
    miss 轮归属异常 → 加等 30s → 重 purge → 重跑（上限 2 次），归属
    门禁自己兜底（修不干净就带 ⚠ 照写）；被取代的污染尝试只进证据链
    （不参与聚合）。
-7. **重启过引擎就别信 `--dry-plan` 的默认容量**：`--dry-plan` 按设计不发请求，
+7. **重启过引擎就别信 `--plan` 的默认容量**：`--plan` 按设计不发请求，
    容量取自 `runs/` 里**最近一份**该端点的 detect——刚挂上/刚拆掉 L2 的话，那份
    缓存还是重启前的硬件，计划会按不存在的层来算（2026-12-09 实测：端点重启后
    新挂了 L2，计划吃的仍是 40 分钟前的无 L2 快照）。加 `--refresh-detect` 就是**只读地现问一次**（GET

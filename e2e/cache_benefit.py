@@ -43,7 +43,7 @@ Usage:
     ./e2e/cache_benefit.py --config experiments/ttft-benefit-ai4090.toml
     ./e2e/cache_benefit.py --config ... --prompt-tokens 8192,51201,200000
     ./e2e/cache_benefit.py --config ... --concurrency 1,4 --decode-tokens 1,64
-    ./e2e/cache_benefit.py --config ... --dry-plan          # no network
+    ./e2e/cache_benefit.py --config ... --plan          # no network
     ./e2e/cache_benefit.py --config ... -- --decode-tokens 8   # passthrough
 
 Python stdlib only; no imports from kvpress itself (black-box by design —
@@ -2223,7 +2223,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "(schema /4) without touching the engine, then "
                          "exit; --config not required")
     ap.add_argument("--verbose", action="store_true")
-    ap.add_argument("--dry-plan", action="store_true",
+    ap.add_argument("--plan", "--dry-plan", action="store_true",
                     help="print the ordered command plan and exit "
                          "(no network at all)")
     args = ap.parse_args(argv)
@@ -2297,8 +2297,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                                                in args.cell_specs))
     args.decode_list = list(dict.fromkeys(d for _s, _l, _c, d
                                            in args.cell_specs))
-    if args.tier_threshold is not None or args.dry_plan:
-        # CLI override wins; dry-plan stays offline (no engine detect)
+    if args.tier_threshold is not None or args.plan:
+        # CLI override wins; plan stays offline (no engine detect)
         args.tier_threshold, args.tier_page = args.tier_threshold, None
         args.detection = None
     else:
@@ -2324,8 +2324,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                len(args.cell_specs)))
     steps = build_steps(args, stamp)
 
-    if args.dry_plan:
-        print("# dry-plan: %d steps (cells: %s)"
+    if args.plan:
+        print("# plan: %d steps (cells: %s)"
               % (len(steps), ", ".join(
                   cell_name(sc, l, c, d)
                   for sc, l, c, d in args.cell_specs)))
