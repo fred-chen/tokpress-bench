@@ -442,8 +442,12 @@ class StepPlacementFailed(Exception):
 
 
 def latest_analysis(label: str, since: float) -> Optional[Path]:
+    # kvpress slugs the label into file names with the same rule as
+    # tokpress's dataset_slug: every non-[A-Za-z0-9._-] run (e.g. the
+    # "+" in a workload id like coding+n8400) becomes "-"
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", str(label))
     newest, newest_t = None, since
-    for p in RUNS.glob("kvpress-%s-*.analysis.json" % label):
+    for p in RUNS.glob("kvpress-%s-*.analysis.json" % safe):
         mtime = p.stat().st_mtime
         if mtime >= newest_t:
             newest, newest_t = p, mtime

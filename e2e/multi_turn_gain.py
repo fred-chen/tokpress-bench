@@ -640,7 +640,10 @@ def plan_chains(args, stamp: str) -> List[Dict[str, Any]]:
                 if not names:
                     continue
                 sfx = "-c%d" % conc
-                npl = int(getattr(args, "new_prompt_tokens", 0) or 0)
+                # the WORKLOAD carries the per-scenario derived L (the
+                # args-level value is only the manual-mode override)
+                npl = int(wl.get("new_prompt")
+                          or getattr(args, "new_prompt_tokens", 0) or 0)
                 # round 1 is the ONLY warm round: every later round is a
                 # recorded one (the run reports the mean over rounds 2..K),
                 # and its chunked answers are the raw material they replay.

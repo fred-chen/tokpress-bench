@@ -2897,6 +2897,19 @@ def test_scenario_hit_rates_derive_l():
     cs.resolve_coverage(a5)                  # NOTE only, stays answer-chain
     assert next(iter(a5.workloads.values()))["new_prompt"] == 0
 
+    # the derived L must reach the RECORDED steps (the engine-echo gate
+    # validates against turn_prompt, so a step without --new-prompt-tokens
+    # would send 47600 where 56000 is required and abort the cell)
+    a6 = _plan_args(scenario="coding", turns=2, concurrency="1,2",
+                    new_prompt_tokens=None, continuation="replay")
+    a6.workloads = None
+    a6.scenario, a6.prompt_tokens, a6.decode_tokens = "coding", None, None
+    cs.resolve_coverage(a6)
+    ch = next(c for c in cs.plan_chains(a6, "s") if "cells_seq" in c)
+    rec = ch["cells_seq"][0]["waves"][-1]["step"]
+    assert rec.get("new_prompt_tokens") == 8400
+    assert rec["prompt_tokens"] == 56000
+
 
 def test_three_segment_run_records_the_mean_of_rounds(tmp_path, monkeypatch):
     """End to end (fake engine): two recorded rounds, report = their mean;
