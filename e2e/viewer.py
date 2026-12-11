@@ -849,8 +849,22 @@ function capWlLabel(run, cell) {
   const w = (run.doc.workloads || {})[cell.workload];
   return (w && w.label) || cell.workload || "?";
 }
-function capAt(run, wlLabel, prof, conc) {
-  return capCells(run).find((c) => capWlLabel(run, c) === wlLabel &&
+function capWlKey(run, cell) {
+  /* Panels group by workload SHAPE -- scenario + prompt + decode -- not by
+     the display label.  A --no-warmup run of a workload (turns=1) and the
+     warm runs of the same workload (turns=2) describe the SAME ladder of
+     requests, and putting them on one chart is exactly the comparison the
+     runs were made for (recompute baseline vs hit curves).  The label,
+     with its turns wording, still shows: the shortest one titles the
+     panel, all of them are listed under it, and every series name carries
+     its run's label. */
+  const w = (run.doc.workloads || {})[cell.workload] || {};
+  return (cell.scenario || w.scenario || "") + ":" +
+    (w.prompt != null ? w.prompt : "?") + "+" +
+    (w.decode != null ? w.decode : "?");
+}
+function capAt(run, wlKey, prof, conc) {
+  return capCells(run).find((c) => capWlKey(run, c) === wlKey &&
     c.profile === prof && Number(c.conc) === conc) || null;
 }
 function capLeak(cell, prof) {
@@ -945,15 +959,17 @@ function capTable(runs, xs, wid, key, fmt, markLeak) {
 
 function capRender(runs) {
   const out = [engineBlock(runs)];
-  const wids = [];
+  const wids = [], titles = {};
   runs.forEach((r) => capCells(r).forEach((c) => {
-    const w = capWlLabel(r, c);
-    if (wids.indexOf(w) < 0) wids.push(w);
+    const k = capWlKey(r, c);
+    if (wids.indexOf(k) < 0) wids.push(k);
+    const l = capWlLabel(r, c);
+    if ((titles[k] = titles[k] || []).indexOf(l) < 0) titles[k].push(l);
   }));
   wids.forEach((wid) => {
     const xset = [], profs = [];
     runs.forEach((r) => capCells(r).forEach((c) => {
-      if (capWlLabel(r, c) !== wid) return;
+      if (capWlKey(r, c) !== wid) return;
       xset.push(Number(c.conc));
       if (profs.indexOf(c.profile) < 0) profs.push(c.profile);
     }));
@@ -1006,7 +1022,18 @@ function capRender(runs) {
             }).join("") + "</tr>";
         }).join("")).join("") + "</tbody></table>";
     }
-    out.push("<h3>" + esc(wid) + "</h3>" + charts.join("") + hits);
+    // one shape, many labels: the shortest wins the title, every variant
+    // is still named (1 轮的 recalc 基线与 ×2 轮的命中曲线同图共存)
+    const ls = titles[wid] || [];
+    const title = ls.length
+      ? ls.slice().sort((a, b) => a.length - b.length)[0] : wid;
+    const note = ls.length > 1
+      ? "<p class=hint>本图包含形态：" +
+        ls.map((s) => "<b>" + esc(s) + "</b>").join("；") +
+        " —— 各序列名自带其运行的轮次。</p>"
+      : "";
+    out.push("<h3>" + esc(title) + "</h3>" + note +
+      charts.join("") + hits);
   });
 
   runs.forEach((r) => {

@@ -313,6 +313,44 @@ def _smoke(page, payloads):
     return json.loads(line[0][len("SMOKE_JSON "):])
 
 
+def test_recalc_baseline_and_warm_runs_share_one_panel(tmp_path):
+    """The no-warmup recompute run (turns=1, workload id without -t2) and the
+    warm runs of the SAME shape -- same scenario + prompt + decode -- must
+    render on the SAME charts: that comparison (recompute baseline vs hit
+    curves) is exactly why the runs were made.  Panels used to group by the
+    workload's display label, whose ×N 轮 wording differs between turns=1
+    and turns=2, so the baseline vanished onto its own panels and looked
+    "selected but not drawn"."""
+    warm = _capacity_payload("C1", "g1")
+    rec = _capacity_payload("C2", "recalc")
+    warm["workloads"]["len8193xd128-t2"]["label"] = (
+        "自定义 8193×128 tok ×2 轮（记录第 2 轮，前缀 8321）")
+    rec["turns"] = 1
+    rec["profiles"] = ["nocache"]
+    rec["workloads"] = {"len8193xd128": {
+        "id": "len8193xd128", "label": "自定义 8193×128 tok",
+        "prompt": 8193, "decode": 128, "turns": 1}}
+    rec["cells"] = {"nocache-len8193xc1xd128": {
+        "cell": "nocache-len8193xc1xd128", "conc": 1, "profile": "nocache",
+        "workload": "len8193xd128", "hits": 0, "beyond": 0,
+        "measure": {"requests": 1, "ttft_mean_ms": 900.0,
+                    "per_req_ttft_mean": 900.0, "tpot_mean_ms": 14.0,
+                    "agg_tps": 4000.0, "prefill_tps_wall": 5100.0,
+                    "decode_tps_wall": 70.0, "wall_s": 2.6}}}
+    w = tmp_path / "e2e-capacity-C1-g1.json"
+    r = tmp_path / "e2e-capacity-C2-recalc.json"
+    w.write_text(json.dumps(warm), encoding="utf-8")
+    r.write_text(json.dumps(rec), encoding="utf-8")
+    page = vw.write_page(tmp_path, "capacity", css="body{}")[
+        "capacity-index.html"]
+    cap = _smoke(page, [w, r])["series"]["capacity"]
+    assert cap["facets"] == 1          # ONE shape, ONE panel set
+    assert cap["mixed"] is True        # and it says so: both labels named
+    assert cap["svg"] >= 7             # six metrics + the hits chart together
+    # a lone turns=1 run also renders -- the shape key must not need -t2
+    assert _smoke(page, [r])["series"]["capacity"]["facets"] == 1
+
+
 def test_timeout_cut_cells_are_marked_in_the_browser_page(tmp_path):
     """The chart draws a 600 s plateau when a request hits the client timeout;
     the page must mark that point (†) and explain that the rate is a floor."""
