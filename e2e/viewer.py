@@ -1627,8 +1627,6 @@ function capRender(runs) {
     }
     // 4.3 stacked hit tokens (device/host/storage), 4.4 the per-tier table
     const TIERS = ["device", "host", "storage"];
-    const TIER_COLORS = { device: "#d1495b", host: "#2f6feb",
-                          storage: "#2ea043" };
     // per (series, conc): tier_tokens gives the wave's proven hit tokens by
     // tier -- one number per series per step, NOT a sum across runs
     const tierAt = (r, pf, c, t) => {
@@ -1637,23 +1635,33 @@ function capRender(runs) {
       const v = tk ? Number(tk[t] || 0) : 0;
       return v > 0 ? v : null;
     };
-    const stacks = TIERS.map((t) => ({
-      name: t + " 命中 tok", color: TIER_COLORS[t],
-      points: xs.map((c) => {
-        let n = null;
-        runs.forEach((r) => profs.forEach((pf) => {
-          const v = tierAt(r, pf, c, t);
-          if (v != null) n = (n || 0) + v;
-        }));
-        return { y: n };
-      }) }));
-    const tierShown = TIERS.map((t) =>
-      stacks[TIERS.indexOf(t)].points.some((p) => p.y != null));
-    if (tierShown.some(Boolean)) {
-      body.push(sub("4.3 命中 token 数按层堆叠（device / host / storage）") +
-        stackBlock(xs, stacks.filter((s, i) => tierShown[i]),
-                   { yFmt: fmtTok, yUnit: "tokens", xUnit: X_UNIT_CONC,
-                     height: 300 }));
+    // 4.3 hit-token share per series: proven hit tokens / the wave's total
+    // prompt tokens, plain grouped bars (no tiers, no stacking)
+    const hitShare = (r, pf, c) => {
+      const cell = capAt(r, wid, pf, c);
+      if (!cell) return null;
+      const tk = (cell.measure || {}).tier_tokens;
+      const m = cell.measure || {};
+      const hit = tk ? TIERS.reduce((n, t) => n + Number(tk[t] || 0), 0)
+                     : 0;
+      const total = Number(m.requests || 0) *
+        Number(m.prompt_tokens || 0);
+      return total > 0 ? 100 * hit / total : null;
+    };
+    const shares = [];
+    runs.forEach((r) => profs.forEach((pf) => {
+      const pts = xs.map((c) => ({ y: hitShare(r, pf, c) }));
+      if (pts.some((p2) => p2.y != null)) {
+        shares.push({ name: seriesName(r, pf), color: colorOf(r, pf),
+                      points: pts });
+      }
+    }));
+    if (shares.length) {
+      body.push(sub("4.3 命中 token 占比（hit / 总 prompt tok，每运行一根柱）") +
+        barsBlock(xs, shares, { floor: 0,
+                                yFmt: (v) => v.toFixed(1) + "%",
+                                yUnit: "占比（%）", xUnit: X_UNIT_CONC,
+                                yTag: "pct", height: 300 }));
       let t4 = sub("4.4 tier 明细（tokens）") +
         "<table><thead><tr><th>系列</th>" +
         xs.map((c) => TIERS.map((t) => "<th>c" + c + " " + t +
