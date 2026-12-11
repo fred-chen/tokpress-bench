@@ -2848,6 +2848,50 @@ def test_new_prompt_tokens_shape_the_three_segment_chain():
     assert "+n256" in cs.workload_id("coding", 0, 0, 3, 256)
 
 
+def test_scenario_hit_rates_derive_l():
+    """Named scenarios carry an input hit rate (slide 03/22): resolve_coverage
+    derives L = (M/hit - M)/(rounds-1) - N per scenario; an explicit
+    --new-prompt-tokens must equal the derived value or it is refused; a
+    short-input/long-output scenario whose budget cannot fit the replayed
+    answer is refused as geometrically unreachable."""
+    a = _plan_args(scenario="coding", turns=2, concurrency="1,2",
+               new_prompt_tokens=None)
+    a.workloads = None
+    a.scenario, a.prompt_tokens, a.decode_tokens = "coding", None, None
+    cs.resolve_coverage(a)
+    wl = next(iter(a.workloads.values()))
+    assert wl["new_prompt"] == 9182          # 56000/0.85 - 56000 - 700
+    assert "+n9182" in wl["id"]
+
+    a2 = _plan_args(scenario="coding", turns=2, concurrency="1,2",
+                    new_prompt_tokens=9182)
+    a2.workloads = None
+    a2.scenario, a2.prompt_tokens, a2.decode_tokens = "coding", None, None
+    cs.resolve_coverage(a2)                  # explicit == derived: fine
+    assert next(iter(a2.workloads.values()))["new_prompt"] == 9182
+
+    a3 = _plan_args(scenario="coding", turns=2, concurrency="1,2",
+                    new_prompt_tokens=100)
+    a3.workloads = None
+    a3.scenario, a3.prompt_tokens, a3.decode_tokens = "coding", None, None
+    with pytest.raises(SystemExit):
+        cs.resolve_coverage(a3)              # explicit != derived: refused
+
+    a4 = _plan_args(scenario="math", turns=2, concurrency="1,2",
+                    new_prompt_tokens=None)
+    a4.workloads = None
+    a4.scenario, a4.prompt_tokens, a4.decode_tokens = "math", None, None
+    with pytest.raises(SystemExit):
+        cs.resolve_coverage(a4)              # 400 tok input vs 4000 answer
+
+    a5 = _plan_args(scenario="coding", turns=1, concurrency="1,2",
+                    new_prompt_tokens=None)
+    a5.workloads = None
+    a5.scenario, a5.prompt_tokens, a5.decode_tokens = "coding", None, None
+    cs.resolve_coverage(a5)                  # NOTE only, stays answer-chain
+    assert next(iter(a5.workloads.values()))["new_prompt"] == 0
+
+
 def test_three_segment_run_records_the_mean_of_rounds(tmp_path, monkeypatch):
     """End to end (fake engine): two recorded rounds, report = their mean;
     every recorded step carries the interleave flag; the payload and the
@@ -2916,15 +2960,20 @@ def test_plan_recommends_a_ladder_and_grades_yours(tmp_path, monkeypatch,
                     "coding", "--concurrency", "1,64"]) == 0
     out = capsys.readouterr().out
     assert "推荐采样点" in out
-    assert "K device=12" in out            # floor(0.9*798848 / 56700)
+    assert "K device=10" in out            # floor(0.9*798848 / 66582):
+                                           # hit 85% -> L=9182 -> 65882+700
     assert "storage=未挂载" in out          # fixture has no L3 backend
     assert "推荐 1," in out                 # a copyable ladder is printed
     assert "只有 1 点" in out              # 1,64: one point in device band
     assert "没有样本" not in out            # but both flanks are covered
-    # and a compliant ladder says so instead of nagging
+    # and a compliant ladder says so instead of nagging: feed the
+    # recommended one straight back (robust to the scenario hit-rate
+    # geometry, which moves the K knee)
+    rec = next(ln for ln in out.splitlines() if "推荐" in ln
+               and "," in ln)
+    ladder = re.search(r"[0-9][0-9,]*", rec.split("推荐", 1)[1]).group(0)
     assert cs.main(["--endpoint", "http://e:1", "--plan", "--scenario",
-                    "coding", "--concurrency",
-                    "1,11,12,13,26,27,28,34,41"]) == 0
+                    "coding", "--concurrency", ladder]) == 0
     out2 = capsys.readouterr().out
     assert "保证达标 ✓" in out2
 

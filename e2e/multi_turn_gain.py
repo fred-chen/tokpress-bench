@@ -2888,9 +2888,37 @@ def resolve_coverage(args) -> None:
                          cb.parse_int_list("concurrency", args.concurrency)})
                  if args.concurrency is not None else None)
     specs: List[Tuple[Optional[str], int, int]] = []
+    explicit_npt = getattr(args, "new_prompt_tokens", None)
+    args.new_prompt_tokens = explicit_npt or 0
+    args.scenario_new_prompt: Dict[str, int] = {}
     if scen_given or not manual_given:
         args.mode = "scenario"
         specs.extend(_parse_unit_tokens(args.scenario))
+        # named scenarios carry an input hit rate (slide 03/22): the
+        # recorded round's prompt is M+(rounds-1)*(N+L) and its cached
+        # prefix is M, so hit = M/measured derives
+        # L = (M/hit - M)/(rounds-1) - N  (>= 0, else unreachable)
+        rounds0 = int(getattr(args, "turns", None) or DEFAULT_TURNS)
+        for sid, pr, dec in specs:
+            if not sid or sid not in cb.SCENARIO_HIT:
+                continue
+            hit = cb.SCENARIO_HIT[sid]
+            if rounds0 < 2:
+                log("NOTE: --turns 1 无新增轮：场景 %s 的命中率 %d%% 无法"
+                    "模拟，按纯答案链执行" % (sid, hit))
+                continue
+            budget = pr * (100 - hit) / hit
+            if budget < (rounds0 - 1) * dec:
+                _die("场景 %s 命中率 %d%% 在 turns=%d 下几何不可达：新增预算 "
+                     "%.0f tok/轮 < 回答占用 %d tok/轮（短输入长输出的命中率"
+                     "无法用回放模拟，请提高 --turns 或改用手动长度）"
+                     % (sid, hit, rounds0, budget, dec))
+            L = int(round((pr * 100.0 / hit - pr) / (rounds0 - 1) - dec))
+            if explicit_npt is not None and explicit_npt != L:
+                _die("--new-prompt-tokens %d 与场景 %s 内置命中率 %d%% 推导的 "
+                     "L=%d 冲突：显式值必须等于推导值，或省略该参数"
+                     % (explicit_npt, sid, hit, L))
+            args.scenario_new_prompt[sid] = L
     else:
         args.mode = "manual"
         prompts = (cb.parse_int_list("prompt-tokens", args.prompt_tokens)
@@ -2906,9 +2934,10 @@ def resolve_coverage(args) -> None:
     workloads: Dict[str, Dict[str, Any]] = {}
     for scen, pr, dec in specs:
         rounds = int(getattr(args, "turns", None) or DEFAULT_TURNS)
-        wid = workload_id(scen, pr, dec, rounds,
-                          int(getattr(args, "new_prompt_tokens", 0) or 0))
         npl = int(getattr(args, "new_prompt_tokens", 0) or 0)
+        if scen and scen in (getattr(args, "scenario_new_prompt", None) or {}):
+            npl = int(args.scenario_new_prompt[scen])
+        wid = workload_id(scen, pr, dec, rounds, npl)
         workloads[wid] = {"id": wid, "scenario": scen, "label":
                           workload_label(scen, pr, dec, rounds, npl),
                           "prompt": pr, "decode": dec, "turns": rounds,
@@ -3339,7 +3368,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "since a cold wave may not ride the previous "
                          "point's KV).  Implies --turns 1")
     ap.add_argument("--new-prompt-tokens", dest="new_prompt_tokens",
-                    type=int, default=0, metavar="L",
+                    type=int, default=None, metavar="L",
                     help="new user tokens each round after the first: the "
                          "prompt of round t is [round t-1's prompt] + [the "
                          "engine's own answer of round t-1 (replayed ids)] "
