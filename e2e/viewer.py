@@ -635,8 +635,25 @@ function lineChart(opts) {
       const a = Math.min(q.y, p.y), b = Math.max(q.y, p.y);
       if (b < a * 1.5) return;
       [[i - 1, q.y], [i, p.y]].forEach((iv) => {
-        allMarks.push({ dk: sidx + ":" + iv[0],
-                        x: xOf(iv[0]), y: yOf(iv[1]), v: iv[1],
+        const ix = iv[0], py = yOf(iv[1]);
+        const nb = ser.points[ix - 1], na = ser.points[ix + 1];
+        const dPrev = nb && nb.y != null && isFinite(nb.y)
+          ? py - yOf(nb.y) : null;      // + : neighbour below the point
+        const dNext = na && na.y != null && isFinite(na.y)
+          ? py - yOf(na.y) : null;
+        const aboveClear = Math.min(dPrev == null ? 1e9 : dPrev,
+                                    dNext == null ? 1e9 : dNext);
+        const belowClear = Math.min(dPrev == null ? -1e9 : -dPrev,
+                                    dNext == null ? -1e9 : -dNext);
+        const below = aboveClear < belowClear;   // label the freer side
+        const leftHigh = dPrev != null && dPrev < 0;
+        const rightHigh = dNext != null && dNext < 0;
+        // horizontal drift: float AWAY from the segment that owns this band
+        const dx = below
+          ? (leftHigh ? -18 : rightHigh ? 18 : -18)
+          : (leftHigh ? 18 : rightHigh ? -18 : 18);
+        allMarks.push({ dk: sidx + ":" + ix,
+                        x: xOf(ix) + dx, y: py, v: iv[1], below: below,
                         t: (opts.yFmt || fmtTok)(iv[1]), color: ser.color });
       });
     });
@@ -647,7 +664,8 @@ function lineChart(opts) {
   allMarks.forEach((mk) => {
     if (seenPt[mk.dk]) return;
     seenPt[mk.dk] = true;
-    (byx[mk.x.toFixed(1)] = byx[mk.x.toFixed(1)] || []).push(mk);
+    (byx[mk.x.toFixed(1) + "|" + (mk.below ? "b" : "a")] =
+     byx[mk.x.toFixed(1) + "|" + (mk.below ? "b" : "a")] || []).push(mk);
   });
   Object.keys(byx).forEach((k) => {
     let prev = -1e9;
@@ -663,7 +681,8 @@ function lineChart(opts) {
       }
     });
     kept.forEach((mk) => {
-      let ly = mk.y - 8;
+      const ly0 = mk.below ? mk.y + 17 : mk.y - 9;
+      let ly = ly0;
       if (ly < prev + 11) ly = prev + 11;
       prev = ly;
       out += '<text x="' + mk.x.toFixed(1) + '" y="' + ly.toFixed(1) +
