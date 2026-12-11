@@ -43,7 +43,7 @@ def _css() -> str:
     global _CSS
     if _CSS is None:
         try:
-            import cache_benefit as cb
+            import tier_hit_gain as cb
             _CSS = cb.HTML_CSS
         except Exception:                        # noqa: BLE001
             _CSS = ""

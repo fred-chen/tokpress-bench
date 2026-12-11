@@ -1,4 +1,4 @@
-"""report_series — 报告中心里并列的报告系列（cache_benefit 与 multi_turn_gain 共用）。
+"""report_series — 报告中心里并列的报告系列（tier_hit_gain 与 multi_turn_gain 共用）。
 
 两份 e2e 报表是**并列**关系：同一台 http.server（根目录 runs/）下各有数据
 浏览器页（`capacity-index.html` 缓存扩容性能、`cache-benefit.html` 缓存收益阶梯），
@@ -18,7 +18,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 SERIES: List[Dict[str, str]] = [
     {"key": "cache-benefit", "label": "缓存收益阶梯",
-     "index": "cache-benefit.html", "prefix": "e2e-cache-benefit-",
+     "index": "cache-benefit.html", "prefix": "tier-hit-gain-",
      "desc": "逐层强制放置（device / host / storage）：每层相对重算与相对"
              "上一层的 TTFT、端到端 prefill/decode tok/s 收益。",
      "script": "e2e/cache_benefit.py"},
@@ -86,7 +86,8 @@ def _scan(runs_dir: Path, prefixes: List[str]) -> List[Dict[str, Any]]:
 
 
 def collect_benefit(runs_dir: Path) -> List[Dict[str, Any]]:
-    return _scan(runs_dir, ["e2e-cache-benefit-", "e2e-ttft-benefit-"])
+    return _scan(runs_dir, ["tier-hit-gain-", "e2e-cache-benefit-",
+                            "e2e-ttft-benefit-"])
 
 
 def collect_capacity_runs(runs_dir: Path) -> List[Dict[str, Any]]:

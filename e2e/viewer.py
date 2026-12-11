@@ -20,7 +20,7 @@ Two series, one catalogue
     runs/index.html                the loader at `/` (any series)
     runs/report-catalogue.json     what exists (rewritten after every run)
     runs/capacity-index.html       capacity sweeps   (e2e/multi_turn_gain.py)
-    runs/cache-benefit.html        cache benefit     (e2e/cache_benefit.py)
+    runs/cache-benefit.html        cache benefit     (e2e/tier_hit_gain.py)
 
 The home page has no per-series buttons: you pick data files there, and it
 dispatches on the payload's `schema` -- one series goes straight to that
@@ -49,7 +49,8 @@ SERIES: List[Dict[str, Any]] = [
      "title": "e2e 多轮会话收益分析 · 数据浏览器"},
     {"id": "benefit", "page": "cache-benefit.html",
      "alias": "benefit-viewer.html",
-     "prefixes": ("e2e-cache-benefit-", "e2e-ttft-benefit-"),
+     "prefixes": ("tier-hit-gain-", "e2e-cache-benefit-",
+                  "e2e-ttft-benefit-"),
      "schemas": ("kvpress.e2e.cache-benefit/",
                  "kvpress.e2e.ttft-benefit/"),
      "title": "e2e 缓存收益阶梯 · 数据浏览器"},

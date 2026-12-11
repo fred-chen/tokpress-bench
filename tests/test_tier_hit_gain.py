@@ -1,4 +1,4 @@
-"""Unit tests for the e2e/cache_benefit.py progress accounting.
+"""Unit tests for the e2e/tier_hit_gain.py progress accounting.
 
 The script is a standalone stdlib program (black box, never imported by
 kvpress), so load it by path the same way a shell would run it.
@@ -11,7 +11,7 @@ import importlib.util
 from tests.conftest import ROOT
 
 _spec = importlib.util.spec_from_file_location(
-    "cache_benefit", ROOT / "e2e" / "cache_benefit.py")
+    "tier_hit_gain", ROOT / "e2e" / "tier_hit_gain.py")
 cb = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cb)
 

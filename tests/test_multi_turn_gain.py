@@ -1193,7 +1193,7 @@ def test_coverage_lengths_switch_to_manual_mode():
 
 
 def test_coverage_concurrency_alone_is_manual_like_one():
-    """Same rule as cache_benefit.py: a bare --concurrency leaves scenario
+    """Same rule as tier_hit_gain.py: a bare --concurrency leaves scenario
     mode and falls back to the manual default lengths."""
     a = _cov(concurrency="4")
     assert a.mode == "manual"
@@ -1771,7 +1771,7 @@ def test_home_page_is_a_one_click_file_index(tmp_path):
     assert "暂无运行" in html
 
 
-def test_cache_benefit_centre_and_home(tmp_path):
+def test_tier_hit_gain_centre_and_home(tmp_path):
     """emit_index keeps runs/ clean (JSON only) and points at the page the
     SERVER renders from code; the viewer HTML stays in the repo, the switch
     bar keeps both centres reachable."""

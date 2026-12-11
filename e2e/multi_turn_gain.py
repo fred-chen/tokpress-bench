@@ -29,7 +29,7 @@
     预热数超过了容量推算，报告标 ⚠ 并以 --strict 退出 3。
 
 Default coverage: coding scenario, concurrency 1/2/4/8/16/32/64, three
-profiles.  Report is a separate artefact from e2e/cache_benefit.py:
+profiles.  Report is a separate artefact from e2e/tier_hit_gain.py:
 runs/multi-turn-gain-<stamp>[-<run-label>].{md,html,json} and
 runs/charts-capacity/<stamp>/,
 with its own centre page runs/capacity-index.html.
@@ -64,8 +64,8 @@ def _load_core():
     Same file-path import the test-suite uses; the module has no import-time
     side effects beyond defining those helpers.
     """
-    path = HERE / "cache_benefit.py"
-    spec = importlib.util.spec_from_file_location("cache_benefit", path)
+    path = HERE / "tier_hit_gain.py"
+    spec = importlib.util.spec_from_file_location("tier_hit_gain", path)
     if spec is None or spec.loader is None:      # pragma: no cover
         raise SystemExit("cannot load %s" % path)
     mod = importlib.util.module_from_spec(spec)
@@ -2854,7 +2854,7 @@ def _parse_unit_tokens(raw: str) -> List[Tuple[Optional[str], int, int]]:
         56001+700                a custom workload: 56001 prompt tokens
                                  plus 700 decode tokens
 
-    Parsing lives in cache_benefit.parse_unit_tokens so both e2e scripts
+    Parsing lives in tier_hit_gain.parse_unit_tokens so both e2e scripts
     accept exactly the same spelling; custom specs come back scenario-less,
     i.e. identical to what --prompt-tokens/--decode-tokens produce, so both
     share cell names, chart facets and the capacity maths (K = capacity ÷
@@ -2864,7 +2864,7 @@ def _parse_unit_tokens(raw: str) -> List[Tuple[Optional[str], int, int]]:
 
 
 def resolve_coverage(args) -> None:
-    """Same mental model as cache_benefit.py (#1):
+    """Same mental model as tier_hit_gain.py (#1):
 
       * nothing given            -> scenario mode, coding (its own lengths)
       * --scenario [...]         -> scenario mode (+ --concurrency as a sweep)
@@ -3286,7 +3286,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="e2e capacity sweep: how many concurrent requests each "
                     "cache-tier set can serve before per-request metrics "
-                    "collapse (separate report from e2e/cache_benefit.py)")
+                    "collapse (separate report from e2e/tier_hit_gain.py)")
     ap.add_argument("--config", type=Path, default=None,
                     help="experiment TOML (same file `kvpress run` takes)")
     ap.add_argument("--endpoint", default=None,
@@ -3301,7 +3301,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "carry their own lengths, custom specs carry the "
                          "lengths you give.  Mutually exclusive with "
                          "--prompt-tokens / --decode-tokens (same rule as "
-                         "cache_benefit.py); giving either length flag "
+                         "tier_hit_gain.py); giving either length flag "
                          "switches to manual mode, where a length not given "
                          "falls back to 51201 x 8" % DEFAULT_SCENARIO)
     ap.add_argument("--prompt-tokens", default=None, metavar="LIST",
@@ -3363,7 +3363,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--no-serve", action="store_true",
                     help="skip starting/reusing the report server (by "
                          "default the sweep ends by serving runs/ and "
-                         "printing the URLs, like cache_benefit.py)")
+                         "printing the URLs, like tier_hit_gain.py)")
     ap.add_argument("--serve-port", type=int, default=cb.REPORT_SERVER_PORT,
                     help="http.server port over runs/ (default %d, shared "
                          "with the cache-benefit series)"
