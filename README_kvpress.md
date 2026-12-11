@@ -525,11 +525,20 @@ BenchError（预留大页是管理员动作，工具只消费不配置）。
 
 ## 输出
 
-`kvpress run` 的 console 只打印三张表：
+`kvpress run` 的 console 报表分 4 大块：
 
-1. `#### TTFT / Latency`：n、mean、p50/p90/p95/p99、min/max；
-2. `#### Cache tiers`：tier、请求数、命中 token 数；
-3. `#### Per-request`：行号、状态、prompt token、TTFT、latency、completion、**device / host / storage 各自的命中 token 数**、tier。
+1. `#### 1. 吞吐分析`：总 tokens/s、总 prefill tokens/s、总 decode tokens/s
+   （按 wall 折算）+ 各自的 per-request 平均；per-request 表逐请求给出
+   tokens/s、prefill tok/s、decode tok/s（含 total/avg 行）；
+2. `#### 2. TTFT 时延分析`：per-request TTFT + n、mean、P50/P75/P95/P99、
+   min/max；
+3. `#### 3. 请求完成时间分析`：总完成时间（wall）+ per-request 完成时间
+   （含状态与 error）+ 同一组分位数；
+4. `#### 4. 命中率分析`：总命中率（token 加权）、分层命中（tier、请求数、
+   cached tokens）、per-request 命中率与 **device / host / storage 各自的
+   命中 token 数**。
+
+分位数口径 P50/P75/P95/P99（p90 仍留在 JSON，报表不再展示）。
 
 `tokpress` 自己的完整报告不会打到 console；需要细节时看结果文件，或加
 `--verbose` 让探测与 telemetry 过程输出到 stderr。

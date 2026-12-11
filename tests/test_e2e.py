@@ -44,11 +44,12 @@ def test_sglang_end_to_end(workdir, dataset, sglang_server):
     analysis_files = sorted(workdir.glob("runs/kvpress-e2e-sglang-*.analysis.json"))
     assert analysis_files, proc.stdout
     analysis = json.loads(analysis_files[-1].read_text())
-    assert "#### TTFT / TPOT / Latency / TPS" in proc.stdout
-    assert "#### Cache tiers" in proc.stdout
-    assert "#### Per-request" in proc.stdout
-    assert "prompt (target/server)" in proc.stdout
-    assert "device | host | storage" in proc.stdout
+    for head in ("#### 1. 吞吐分析", "#### 2. TTFT 时延分析",
+                 "#### 3. 请求完成时间分析", "#### 4. 命中率分析"):
+        assert head in proc.stdout, proc.stdout
+    assert "total/avg" in proc.stdout       # per-request summary rows
+    assert "prefill tok/s" in proc.stdout
+    assert "decode tok/s" in proc.stdout
     # the full tokspress report and kvpress details stay in the files
     assert "### tokpress run report" not in proc.stdout
     assert "Telemetry" not in proc.stdout
@@ -84,30 +85,72 @@ metrics = true
     assert list(workdir.glob("runs/kvpress-run-*.analysis.json")), proc.stdout
 
 
-def test_decode_report_has_tpot_and_throughput(workdir, dataset,
-                                               sglang_server):
+def test_decode_report_four_blocks(workdir, dataset, sglang_server):
     config = experiment(workdir / "exp.toml", dataset, sglang_server.endpoint,
                         "e2e-decode")
     proc = run_kvpress(workdir, "run", "--config", str(config),
                        "--decode-tokens", "4")
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "TPOT (ms)" in proc.stdout
-    assert "| TPS " in proc.stdout
-    assert "#### Wall-clock totals" in proc.stdout
-    assert "aggregate TPS (decode, wall)" in proc.stdout
-    assert "aggregate TPS (prefill, wall)" in proc.stdout
-    assert "decode tokens" in proc.stdout
-    assert "TPOT ms | decode tok/s" in proc.stdout  # per-request columns
-    assert "prefill ms (TTFT)" in proc.stdout
+    for head in ("#### 1. 吞吐分析", "#### 2. TTFT 时延分析",
+                 "#### 3. 请求完成时间分析", "#### 4. 命中率分析"):
+        assert head in proc.stdout, proc.stdout
+    assert "总完成时间（wall" in proc.stdout
+    assert "p75" in proc.stdout            # P50/P75/P95/P99 统计行
+    assert "total/avg" in proc.stdout
     assert "prefill tok/s" in proc.stdout
-    assert "decode ms" in proc.stdout
-    assert "wall ms" in proc.stdout
-    assert "total/avg" in proc.stdout      # per-request summary row
+    assert "decode tok/s" in proc.stdout
     analysis_files = sorted(workdir.glob("runs/kvpress-e2e-decode-*.analysis.json"))
     analysis = json.loads(analysis_files[-1].read_text())
     summary = analysis["run"]["summary"]
     assert summary["tpot_ms"]["n"] == 1
     assert summary["output_tokens_per_s"]["mean"] > 0
+    assert summary["ttft_ms"]["p75"] is not None
+    assert summary["total_tokens_per_s"] > 0
+    assert summary["request_prefill_tokens_per_s"]["n"] == 1
+    assert summary["request_total_tokens_per_s"]["n"] == 1
+
+
+def test_report_four_blocks_render():
+    """The console report is exactly the four user-specified blocks, with
+    P50/P75/P95/P99 stats (p90 stays JSON-only)."""
+    from kvpress_pkg.report import render_markdown
+
+    md = render_markdown({
+        "detection": {},
+        "run": {"summary": {
+            "ok": 2, "failed": 0, "requests": 2, "wall_s": 3.5,
+            "total_tokens_per_s": 900.0, "prefill_tokens_per_s": 800.0,
+            "completion_tokens_per_s": 100.0,
+            "ttft_ms": {"n": 2, "mean": 10.0, "p50": 9.0, "p75": 11.0,
+                        "p95": 12.0, "p99": 13.0, "min": 8.0, "max": 12.0},
+            "latency_ms": {"n": 2, "mean": 30.0, "p50": 29.0, "p75": 31.0,
+                           "p95": 32.0, "p99": 33.0, "min": 28.0,
+                           "max": 32.0},
+            "cache_hit_token_rate": 0.25, "cached_tokens_total": 100,
+            "prompt_tokens_total": 400,
+            "cache_hit_rate": {"n": 2, "mean": 0.25, "p50": 0.25,
+                               "p75": 0.3, "p95": 0.4, "p99": 0.5,
+                               "min": 0.2, "max": 0.3},
+        }},
+    })
+    for head in ("#### 1. 吞吐分析", "#### 2. TTFT 时延分析",
+                 "#### 3. 请求完成时间分析", "#### 4. 命中率分析"):
+        assert head in md
+    assert "总完成时间（wall，首请求发出 → 末请求完成）：3.5 s" in md
+    assert "总命中率（按 token 加权）：25.00%（cached 100 / prompt 400 tok）" in md
+
+    def cells(line_start):
+        row = [ln for ln in md.splitlines()
+               if ln.startswith("| " + line_start)][0]
+        return [c.strip() for c in row.split("|")[1:-1]]
+
+    assert cells("TTFT (ms)")[1:] == ["2", "10", "9", "11", "12", "13",
+                                      "8", "12"]
+    assert cells("完成时间 (ms)")[1:] == ["2", "30", "29", "31", "32", "33",
+                                           "28", "32"]
+    assert cells("命中率 (%)")[1:] == ["2", "25", "25", "30", "40", "50",
+                                        "20", "30"]
+    assert "p90" not in md
 
 
 def test_warnings_printed_inline():

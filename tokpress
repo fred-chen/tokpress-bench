@@ -513,13 +513,15 @@ def percentile(values: Sequence[float], p: float) -> Optional[float]:
 
 def stat_block(values: Sequence[float]) -> Dict[str, Optional[float]]:
     if not values:
-        return {"n": 0, "mean": None, "p50": None, "p90": None,
-                "p95": None, "p99": None, "min": None, "max": None}
+        return {"n": 0, "mean": None, "p50": None, "p75": None,
+                "p90": None, "p95": None, "p99": None, "min": None,
+                "max": None}
     vals = [float(v) for v in values]
     return {
         "n": len(vals),
         "mean": sum(vals) / len(vals),
         "p50": percentile(vals, 0.50),
+        "p75": percentile(vals, 0.75),
         "p90": percentile(vals, 0.90),
         "p95": percentile(vals, 0.95),
         "p99": percentile(vals, 0.99),
@@ -1135,6 +1137,19 @@ class Sample:
             "output_tokens_per_s": (
                 round(1.0 / self.tpot_s, 3)
                 if self.tpot_s and self.tpot_s > 0 else None),
+            "prefill_tokens_per_s": (
+                round(self.prompt_tokens / self.ttft_s, 3)
+                if self.prompt_tokens and self.ttft_s
+                and self.ttft_s > 0 else None),
+            "total_tokens_per_s": (
+                round((self.prompt_tokens + (self.completion_tokens or 0))
+                      / self.latency_s, 3)
+                if self.prompt_tokens and self.latency_s
+                and self.latency_s > 0 else None),
+            "cache_hit_rate": (
+                round(self.cached_tokens / self.prompt_tokens, 6)
+                if self.cached_tokens is not None and self.prompt_tokens
+                else None),
             "completion_tokens": self.completion_tokens,
             "completion_tokens_estimated": self.completion_tokens_estimated,
             "output_ids": list(self.output_ids) or None,
@@ -1712,6 +1727,18 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
                if s.tpot_s is not None and s.tpot_s > 0]
     tpot_stats = stat_block([v * 1000.0 for v in tpot])
     out_tps_stats = stat_block(out_tps)
+    # Per-request whole-request / prefill throughput and cache-hit rate --
+    # same definitions as the per-sample fields in Sample.to_json().
+    req_total_tps = [
+        (s.prompt_tokens + (s.completion_tokens or 0)) / s.latency_s
+        for s in ok
+        if s.prompt_tokens and s.latency_s and s.latency_s > 0]
+    req_prefill_tps = [
+        s.prompt_tokens / s.ttft_s for s in ok
+        if s.prompt_tokens and s.ttft_s and s.ttft_s > 0]
+    hit_rates = [
+        s.cached_tokens / s.prompt_tokens for s in ok
+        if s.cached_tokens is not None and s.prompt_tokens]
     prompt_tokens_total = sum(
         s.prompt_tokens for s in ok if s.prompt_tokens is not None)
     cached_total = sum(s.cached_tokens or 0 for s in ok)
@@ -1739,10 +1766,22 @@ async def run_async(args: argparse.Namespace, dataset: Dataset,
         "decode_tokens_total": sum(completion),
         "completion_tokens_per_s": round(sum(completion) / wall_s, 3)
         if wall_s > 0 else None,
+        "total_tokens_per_s": round(
+            (prompt_tokens_total + sum(completion)) / wall_s, 3)
+        if wall_s > 0 else None,
         "ttft_ms": {k: _number(v) for k, v in ttft_stats.items()},
         "latency_ms": {k: _number(v) for k, v in latency_stats.items()},
         "tpot_ms": {k: _number(v) for k, v in tpot_stats.items()},
         "output_tokens_per_s": {k: _number(v) for k, v in out_tps_stats.items()},
+        # output_tokens_per_s above IS the per-request decode-throughput
+        # distribution (1/TPOT); the two blocks below mirror it for the whole
+        # request and its prefill phase.
+        "request_total_tokens_per_s": {
+            k: _number(v) for k, v in stat_block(req_total_tps).items()},
+        "request_prefill_tokens_per_s": {
+            k: _number(v) for k, v in stat_block(req_prefill_tps).items()},
+        "cache_hit_rate": {
+            k: _number(v) for k, v in stat_block(hit_rates).items()},
         "prompt_tokens_exact_all_ok": all(s.token_exact is True for s in ok),
         "prompt_tokens_mismatch": sum(
             1 for s in samples if s.token_exact is False),
@@ -1980,14 +2019,14 @@ def print_markdown_report(result: Dict[str, Any]) -> None:
 
     print("#### TTFT / latency")
     print()
-    stat_headers = ["metric", "n", "mean", "p50", "p90", "p95", "p99", "min", "max"]
+    stat_headers = ["metric", "n", "mean", "p50", "p75", "p95", "p99", "min", "max"]
     stat_rows: List[List[Any]] = []
     for label, key in (("TTFT (ms)", "ttft_ms"), ("Latency (ms)", "latency_ms")):
         block = s.get(key) or {}
         stat_rows.append([
             label, block.get("n", 0),
             _md_number(block.get("mean")), _md_number(block.get("p50")),
-            _md_number(block.get("p90")), _md_number(block.get("p95")),
+            _md_number(block.get("p75")), _md_number(block.get("p95")),
             _md_number(block.get("p99")), _md_number(block.get("min")),
             _md_number(block.get("max")),
         ])

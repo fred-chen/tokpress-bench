@@ -104,6 +104,27 @@ def test_result_schema_and_exact_tokens(workdir, dataset, sglang_server):
         assert "cache_source" not in sample
 
 
+def test_summary_carries_p75_and_per_request_rates(workdir, dataset,
+                                                   sglang_server):
+    """The four-block report feeds off the summary: P75 must be a first-class
+    percentile and the per-request rate distributions must be in the JSON."""
+    result = run_send(workdir, dataset, sglang_server,
+                      "--request-extra",
+                      '{"return_cached_tokens_details": true}')
+    summ = result["summary"]
+    for key in ("ttft_ms", "latency_ms"):
+        assert "p75" in summ[key]
+    assert summ["total_tokens_per_s"] > 0
+    assert summ["request_total_tokens_per_s"]["n"] == 2
+    assert summ["request_prefill_tokens_per_s"]["n"] == 2
+    assert summ["cache_hit_rate"]["n"] == 2
+    assert 0.0 <= summ["cache_hit_rate"]["mean"] <= 1.0
+    for sample in result["samples"]:
+        assert sample["prefill_tokens_per_s"] > 0
+        assert sample["total_tokens_per_s"] > 0
+        assert 0.0 <= sample["cache_hit_rate"] <= 1.0
+
+
 def test_extras_are_raw_and_tier_fields_absent(workdir, dataset, sglang_server):
     result = run_send(workdir, dataset, sglang_server,
                       "--request-extra", '{"return_cached_tokens_details": true}')
