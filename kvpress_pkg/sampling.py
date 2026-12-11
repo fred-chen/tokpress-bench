@@ -176,6 +176,7 @@ def recommend(cache: Dict[str, Any], prompt: int, decode: int,
     last_finite = 0
     total = 0.0
     open_band: Optional[str] = None
+    arm_pts: set = set()
     for name, key in TIERS:
         k: Optional[int] = None
         tok = cache.get(key)
@@ -217,9 +218,14 @@ def recommend(cache: Dict[str, Any], prompt: int, decode: int,
             continue
         out["benefit_intervals"][name] = [prev + 1, k]
         # bracket the knee: one point below, on, and above the saturation
-        for c in (k - 1, k, k + 1):
+        # -- plus a geometric arm at ~1.3x, because the 0.9 safety derate
+        # pulls K below the un-derated crossing (K+1 can be the LAST
+        # fitting point, leaving the actual jump unsampled)
+        for c in (k - 1, k, k + 1, int(math.ceil(k * 1.3))):
             if 1 <= c <= cap:
                 points.add(c)
+        if k + 1 <= cap:
+            arm_pts.add(int(math.ceil(k * 1.3)))
         if k - 1 < 1:
             out["notes"].append(
                 "%s saturates at K=%d: nothing exists below the knee to "
@@ -237,7 +243,8 @@ def recommend(cache: Dict[str, Any], prompt: int, decode: int,
         # instead of hugging the knee
         d = max(2, int(math.ceil(last_finite * 0.5)))
         guard = last_finite
-        while len([p for p in points if last_finite < p <= cap]) < min_points:
+        while len([p for p in points if last_finite < p <= cap
+                   and p not in arm_pts]) < min_points:
             nxt = guard + d
             if nxt > cap:
                 out["notes"].append(
@@ -249,6 +256,29 @@ def recommend(cache: Dict[str, Any], prompt: int, decode: int,
             points.add(nxt)
             guard = nxt
             d *= 2
+    # knee estimates carry error: never leave a hole wider than ~1.6x
+    # between consecutive samples inside the bounded region, or the actual
+    # transition hides between two clusters (geometric midpoints)
+    bridged = 0
+    while bridged < 200 and last_finite:
+        seq = sorted(p for p in points if 1 <= p <= last_finite)
+        hole = None
+        for a, b in zip(seq, seq[1:]):
+            if b > max(int(math.ceil(a * 1.6)), a + 2):
+                hole = (a, b)
+                break
+        if hole is None:
+            break
+        mid = int(round(math.sqrt(hole[0] * hole[1])))
+        if mid <= hole[0] or mid >= hole[1]:
+            mid = (hole[0] + hole[1]) // 2
+        points.add(mid)
+        bridged += 1
+    if bridged:
+        out["notes"].append(
+            "bridged %d gap(s) wider than 1.6x with geometric midpoints "
+            "(knee estimates carry error; a transition must not hide "
+            "between two clusters)" % bridged)
     clamped = sorted(p for p in points if 1 <= p <= cap)
     dropped = len([p for p in points if p > cap])
     if dropped:

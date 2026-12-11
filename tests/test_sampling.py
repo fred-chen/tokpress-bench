@@ -54,7 +54,8 @@ def test_standard_three_tier_engine():
     # no storage tier reported at all: a note, not a fake band
     assert any("no storage tier" in n for n in rec["notes"])
     # and min_points probes past the last finite knee, geometric
-    assert [p for p in rec["concurrency"] if p > 73] == [74, 110, 184]
+    assert [p for p in rec["concurrency"] if p > 73] == \
+        [74, 95, 110, 184]   # + the 1.3x arm, tail quota excludes it
 
 
 def test_device_only_engine():
@@ -93,7 +94,8 @@ def test_reported_storage_total_is_still_treated_as_unbounded():
     assert rec["saturation"] == {"device": 28, "host": 85, "storage": None}
     assert rec["benefit_intervals"]["storage"] == [86, None]
     _props(rec)
-    assert [p for p in rec["concurrency"] if p > 85] == [86, 128, 214]
+    assert [p for p in rec["concurrency"] if p > 85] == \
+        [86, 111, 128, 214]
 
 
 def test_storage_capacity_is_never_turned_into_a_knee():
@@ -110,7 +112,8 @@ def test_storage_capacity_is_never_turned_into_a_knee():
     assert rec["benefit_intervals"]["storage"] == [62, None]
     assert any("unbounded" in n for n in rec["notes"])
     _props(rec)
-    assert [p for p in rec["concurrency"] if p > 61] == [62, 92, 154]
+    assert [p for p in rec["concurrency"] if p > 61] == \
+        [62, 80, 92, 154]
 
 
 def test_attached_storage_without_convertible_size_probes_the_open_band():
@@ -124,7 +127,8 @@ def test_attached_storage_without_convertible_size_probes_the_open_band():
     assert rec["benefit_intervals"]["storage"] == [72, None]
     assert any("geometric probes" in n for n in rec["notes"])
     _props(rec)
-    assert [p for p in rec["concurrency"] if p > 71] == [72, 107, 179]
+    assert [p for p in rec["concurrency"] if p > 71] == \
+        [72, 93, 107, 179]
 
 
 def test_review_grades_a_ladder_against_the_same_guarantees():
@@ -178,8 +182,9 @@ def test_cli_json_carries_the_ladder(monkeypatch, capsys):
         "--json", "--prompt-tokens", "8193", "--decode-tokens", "128",
         "--turns", "3", "--new-prompt-tokens", "512"])
     doc = json.loads(out)
-    assert doc["recommend"]["concurrency"] == [1, 23, 24, 25, 72, 73, 74,
-                                               110, 184]
+    assert doc["recommend"]["concurrency"] == [
+        1, 2, 3, 5, 7, 11, 16, 23, 24, 25, 32, 48, 72, 73, 74, 95,
+        110, 184]
     assert doc["recommend"]["saturation"]["host"] == 73
 
 
