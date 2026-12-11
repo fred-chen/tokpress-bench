@@ -1908,43 +1908,37 @@ def test_cache_benefit_centre_and_home(tmp_path):
     assert "进入容量阶梯中心" not in home
 
 
-def test_plan_runs_offline(monkeypatch, capsys, tmp_path):
-    """--plan must not touch the engine: probe is forced offline."""
+def test_plan_probes_the_engine_and_errors_when_it_is_down(
+        monkeypatch, capsys, tmp_path):
+    """--plan has no cached fallback any more: it live-probes the engine (one
+    read-only detect), and an endpoint that is not there is a hard error --
+    never a silent replay of some older detect lying in runs/."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    (tmp_path / "kvpress-run-x.analysis.json").write_text(json.dumps({
+    (tmp_path / "kvpress-stale.analysis.json").write_text(json.dumps({
         "detection": {"engine": "sglang", "endpoint": "http://ai4090:30000",
-                      "server_info": {"max_total_num_tokens": 656768,
-                                      "enable_hierarchical_cache": True,
-                                      "hicache_ratio": 2.0,
-                                      "hicache_storage_backend": "mooncake"},
-                      "metrics": {"sglang:hicache_host_total_tokens": 1313600},
-                      "version": "0.5.20"},
+                      "server_info": {"max_total_num_tokens": 656768},
+                      "metrics": {}, "version": "0.5.20"},
     }), encoding="utf-8")
 
-    def _boom(cmd, *a, **k):
-        # plan may still ASK kvpress for a ladder, but only through a
-        # replayed detection (--from-analysis: argv in, JSON out, zero
-        # network).  Anything else -- live detect, control, load -- booms.
-        if "--from-analysis" not in [str(x) for x in cmd]:
-            raise AssertionError("plan must not run kvpress live")
-        return cs.subprocess.CompletedProcess([str(x) for x in cmd], 1,
-                                              "", "")
+    asked = []
 
-    monkeypatch.setattr(cs.subprocess, "run", _boom)
-    rc = cs.main(["--endpoint", "http://ai4090:30000", "--plan", "--concurrency", "1,8"])
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "plan:" in out and "warm=" in out
-    assert "形态：直跑（默认）" in out
-    assert "仅 HBM" not in out               # tier labels are gone
-    # and the default (no --tiers) plans a single flat curve, offline too
-    capsys.readouterr()
-    assert cs.main(["--endpoint", "http://ai4090:30000", "--plan",
-                    "--concurrency", "1,8"]) == 0
-    out2 = capsys.readouterr().out
-    assert "形态：直跑（默认）" in out2
-    assert "仅 HBM" not in out2
+    class Down:
+        returncode = 1
+        stdout = ""
+        stderr = "connection refused"
+
+    def fake_run(cmd, *a, **k):
+        asked.append([str(x) for x in cmd])
+        return Down()
+
+    monkeypatch.setattr(cs.subprocess, "run", fake_run)
+    with pytest.raises(SystemExit):
+        cs.main(["--endpoint", "http://ai4090:30000", "--plan",
+                 "--concurrency", "1,8"])
+    # it really asked the engine for a live detect -- and that is what failed,
+    # instead of falling back to the stale file above
+    assert any("detect" in c for c in asked)
 
 
 def test_legacy_runs_are_described_as_unchained(tmp_path, monkeypatch):
@@ -2259,7 +2253,7 @@ def test_no_warmup_plans_cold_waves_only(tmp_path, monkeypatch, capsys):
     engine with an L3, the wave-front clear."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    _cached_detect(tmp_path, "http://ai4090:30000", {
+    _cached_detect(monkeypatch, tmp_path, "http://ai4090:30000", {
         "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
         "hicache_ratio": 2.0, "chunked_prefill_size": 4096, "page_size": 32,
         "hicache_storage_backend": "mooncake"})
@@ -2666,13 +2660,32 @@ def test_probe_reports_which_tiers_the_engine_has(monkeypatch):
     assert "host" in cs.probe_capacities("http://e:1")[0]["cache_layers"]
 
 
-def _cached_detect(tmp_path, endpoint, server_info, metrics=None):
-    """--plan never touches the engine: it reads the newest cached detect,
-    so that is what a plan test has to plant."""
+def _cached_detect(monkeypatch, tmp_path, endpoint, server_info, metrics=None):
+    """--plan live-probes the engine now, so a plan test mocks that probe to
+    report `server_info`/`metrics`.  The analysis file is still planted (harmless,
+    and any path that reads a saved detection keeps working); --from-analysis
+    replays for the ladder reach the real kvpress (offline), so ladder maths
+    stay real."""
     (tmp_path / "kvpress-fake.analysis.json").write_text(json.dumps(
         {"detection": {"endpoint": endpoint, "engine": "sglang",
                        "version": "0.5.22", "server_info": server_info,
                        "metrics": metrics or {}}}), encoding="utf-8")
+
+    class P:
+        returncode = 0
+        stderr = ""
+        stdout = json.dumps({"endpoint": endpoint, "engine": "sglang",
+                             "version": "0.5.22", "server_info": server_info,
+                             "metrics": metrics or {}})
+
+    real_run = cs.subprocess.run
+
+    def smart_run(cmd, *a, **k):
+        if "--from-analysis" in [str(x) for x in cmd]:
+            return real_run(cmd, *a, **k)
+        return P()
+
+    monkeypatch.setattr(cs.subprocess, "run", smart_run)
 
 
 def test_no_clear_of_an_absent_l3_in_the_plan(tmp_path, monkeypatch, capsys):
@@ -2684,14 +2697,14 @@ def test_no_clear_of_an_absent_l3_in_the_plan(tmp_path, monkeypatch, capsys):
     plain = {"max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
              "hicache_ratio": 1.2, "chunked_prefill_size": 4096,
              "page_size": 32, "hicache_storage_backend": None}
-    _cached_detect(tmp_path, "http://e:1", plain)          # no L3 attached
+    _cached_detect(monkeypatch, tmp_path, "http://e:1", plain)          # no L3 attached
     assert cs.main(["--endpoint", "http://e:1", "--plan", "--no-warmup",
                     "--prompt-tokens", "16385",
                     "--concurrency", "64"]) == 0
     out = capsys.readouterr().out
     assert "波前清空 L3 0 次" in out and "波前清 L3" not in out
     # same engine, now reporting a mooncake backend: the clear comes back
-    _cached_detect(tmp_path, "http://e:1",
+    _cached_detect(monkeypatch, tmp_path, "http://e:1",
                    dict(plain, hicache_storage_backend="mooncake"))
     assert cs.main(["--endpoint", "http://e:1", "--plan", "--no-warmup",
                     "--prompt-tokens", "16385",
@@ -2720,24 +2733,25 @@ def test_the_grace_floor_is_still_requested(tmp_path, monkeypatch):
     assert 30.0 in slept or 30 in slept
 
 
-def test_probe_prefers_the_cache_block_the_engine_resolved(tmp_path,
-                                                           monkeypatch):
+def test_probe_prefers_the_cache_block_the_engine_resolved(monkeypatch):
     """kvpress resolves tier sizes once (adaptor.cache_tiers).  The sweep reads
     that block instead of re-guessing from raw metrics, and only falls back for
-    detections written before it existed."""
-    monkeypatch.setattr(cs, "RUNS", tmp_path)
-    (tmp_path / "kvpress-new.analysis.json").write_text(json.dumps({
-        "detection": {
-            "endpoint": "http://e:1", "engine": "sglang", "version": "0.5.22",
+    detects that lack it."""
+    class P:
+        returncode = 0
+        stderr = ""
+        stdout = json.dumps({
+            "engine": "sglang", "version": "0.5.22",
             "cache": {"layers": ["device", "host"],
                       "device_tokens": 111000, "host_tokens": 222000,
                       "storage_total_tokens": None},
             # deliberately different: if the fallback ran, these would show up
             "server_info": {"max_total_num_tokens": 999, "page_size": 16,
                             "chunked_prefill_size": 256},
-            "metrics": {"hicache_host_total_tokens": 888}}}),
-        encoding="utf-8")
-    caps, source = cs.probe_capacities("http://e:1", offline=True)
+            "metrics": {"hicache_host_total_tokens": 888}})
+
+    monkeypatch.setattr(cs.subprocess, "run", lambda *a, **k: P())
+    caps, source = cs.probe_capacities("http://e:1")
     assert caps["device_tokens"] == 111000.0
     assert caps["host_tokens"] == 222000.0
     assert caps["cache_layers"] == ["device", "host"]
@@ -2746,25 +2760,26 @@ def test_probe_prefers_the_cache_block_the_engine_resolved(tmp_path,
     assert caps["chunked_prefill_size"] == 256.0
 
 
-def test_plan_can_ask_the_engine_instead_of_the_stale_cache(
+def test_plan_ignores_a_stale_cache_and_asks_the_engine(
         tmp_path, monkeypatch, capsys):
-    """--plan is offline by design, which silently plans against yesterday's
-    hardware after a server restart (hit on 2026-12-09: the endpoint had just
-    come back with L2, the cached detect still said device-only, and the L2
-    line was refused).  --refresh-detect does a read-only probe instead."""
+    """Regression for the stale-topology bug: --plan used to read the newest
+    cached detect, so after a restart it planned against yesterday's hardware
+    (hit 2026-12-11: engine back as g2/no-L3, a cached g3 detect still said
+    mooncake).  It now always live-probes -- a stale analysis file on disk
+    must not leak into the plan."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    _cached_detect(tmp_path, "http://e:1", {
-        "max_total_num_tokens": 798848, "enable_hierarchical_cache": False,
-        "hicache_size": 0, "hicache_ratio": 0, "chunked_prefill_size": 4096,
-        "page_size": 32})
-    argv = ["--endpoint", "http://e:1", "--plan", "--prompt-tokens", "8193",
-            "--decode-tokens", "128", "--concurrency", "96"]
-    assert cs.main(list(argv)) == 0
-    stale = capsys.readouterr()
-    # yesterday's cache says there is no L2 at all -- the plan rides it
-    assert "未上报（无此层或开放段）" in stale.out
-
+    # a stale cache on disk insists there is no L2 ...
+    (tmp_path / "kvpress-stale.analysis.json").write_text(json.dumps(
+        {"detection": {"endpoint": "http://e:1", "engine": "sglang",
+                       "version": "0.5.22",
+                       "server_info": {"max_total_num_tokens": 798848,
+                                       "enable_hierarchical_cache": False,
+                                       "hicache_size": 0, "hicache_ratio": 0,
+                                       "chunked_prefill_size": 4096,
+                                       "page_size": 32},
+                       "metrics": {}}}), encoding="utf-8")
+    # ... but the live engine now reports L2, and the plan must ride THAT:
     class P:
         returncode = 0
         stderr = ""
@@ -2779,12 +2794,12 @@ def test_plan_can_ask_the_engine_instead_of_the_stale_cache(
                       "device_tokens": 798848, "host_tokens": 1597728}})
 
     monkeypatch.setattr(cs.subprocess, "run", lambda *a, **k: P())
-    argv.append("--refresh-detect")
-    assert cs.main(list(argv)) == 0
-    fresh = capsys.readouterr()
-    # today's engine answers for itself: the plan carries its real L2
-    assert "capacity : live detect" in fresh.out
-    assert "host     1,597,728 tokens" in fresh.out
+    assert cs.main(["--endpoint", "http://e:1", "--plan", "--prompt-tokens",
+                    "8193", "--decode-tokens", "128", "--concurrency",
+                    "96"]) == 0
+    out = capsys.readouterr().out
+    assert "capacity : live detect" in out
+    assert "host     1,597,728 tokens" in out
 
 
 # ------------------------------------------------- multi-turn cells ----
@@ -2908,7 +2923,7 @@ def test_run_too_many_rounds_for_the_dataset_rows_is_refused_up_front(
     and say how many rounds DO fit."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    _cached_detect(tmp_path, "http://e:1", {
+    _cached_detect(monkeypatch, tmp_path, "http://e:1", {
         "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
         "hicache_ratio": 1.2, "chunked_prefill_size": 4096, "page_size": 32})
     with pytest.raises(SystemExit) as exc:
@@ -3007,12 +3022,12 @@ def test_resume_refuses_a_different_new_prompt_length(tmp_path, monkeypatch,
 
 def test_plan_recommends_a_ladder_and_grades_yours(tmp_path, monkeypatch,
                                                        capsys):
-    """Same maths as `kvpress detect`, computed from the cached detection the
-    plan already read -- and the ladder the caller passed gets graded against
+    """Same maths as `kvpress detect`, computed from the detection the plan
+    just probed live -- and the ladder the caller passed gets graded against
     the very guarantees the recommendation promises."""
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    _cached_detect(tmp_path, "http://e:1", {
+    _cached_detect(monkeypatch, tmp_path, "http://e:1", {
         "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
         "hicache_ratio": 1.2, "chunked_prefill_size": 4096, "page_size": 32})
     assert cs.main(["--endpoint", "http://e:1", "--plan", "--scenario",
@@ -3036,7 +3051,7 @@ def test_plan_shows_the_rounds_it_will_send(tmp_path, monkeypatch,
                                                 capsys):
     monkeypatch.setattr(cs, "RUNS", tmp_path)
     monkeypatch.setattr(cs.cb, "RUNS", tmp_path)
-    _cached_detect(tmp_path, "http://e:1", {
+    _cached_detect(monkeypatch, tmp_path, "http://e:1", {
         "max_total_num_tokens": 798848, "enable_hierarchical_cache": True,
         "hicache_ratio": 1.2, "chunked_prefill_size": 4096, "page_size": 32})
     assert cs.main(["--endpoint", "http://e:1", "--plan", "--scenario", "8193+128",

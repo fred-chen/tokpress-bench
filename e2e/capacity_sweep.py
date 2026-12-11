@@ -274,43 +274,20 @@ def _pct(num: Optional[float], den: Optional[float]) -> str:
 
 
 # ------------------------------------------------------------- capacities --
-def probe_capacities(endpoint: str, *, offline: bool = False,
-                     cache_from: Optional[Path] = None
-                     ) -> Tuple[Dict[str, Any], str]:
-    """(tokens per tier + source, engine name).  One read-only detect when
-    online; offline reads the newest cached detect in runs/."""
-    doc: Dict[str, Any] = {}
-    if offline:
-        want = (endpoint or "").rstrip("/")
-        for jp in sorted(RUNS.glob("*.analysis.json"), reverse=True):
-            try:
-                det = (json.loads(jp.read_text(encoding="utf-8"))
-                       .get("detection") or {})
-            except Exception:                        # noqa: BLE001
-                continue
-            if (det.get("server_info") or det.get("metrics")) is None:
-                continue
-            if not det.get("server_info") and not det.get("metrics"):
-                continue
-            same = (det.get("endpoint") or "").rstrip("/") == want
-            if doc and not same:
-                continue
-            doc, cache_from = det, jp
-            if same:
-                break
-        source = "cached detect (%s)" % (cache_from.name if cache_from
-                                         else "none found")
-    else:
-        started = time.time()
-        proc = subprocess.run([str(KVPRESS), "detect", "--endpoint", endpoint,
-                               "--json"], capture_output=True, text=True,
-                              timeout=90)
-        if proc.returncode != 0:
-            _die("detect failed (rc=%d)\n%s"
-                 % (proc.returncode, proc.stderr[-800:]))
-        doc = json.loads(proc.stdout)
-        del started
-        source = "live detect"
+def probe_capacities(endpoint: str) -> Tuple[Dict[str, Any], str]:
+    """(tokens per tier + source, engine name).  One read-only detect against
+    the live engine (kvpress: GET /server_info + /metrics, no load).  There is
+    no cached-detect fallback: a plan or a sweep must size against the engine
+    that is actually up, so an unreachable endpoint is an error rather than a
+    silent replay of yesterday's topology."""
+    proc = subprocess.run([str(KVPRESS), "detect", "--endpoint", endpoint,
+                           "--json"], capture_output=True, text=True,
+                          timeout=90)
+    if proc.returncode != 0:
+        _die("detect failed (rc=%d)\n%s"
+             % (proc.returncode, proc.stderr[-800:]))
+    doc = json.loads(proc.stdout)
+    source = "live detect"
 
     global _DETECT_DOC
     _DETECT_DOC = doc          # the ladder call replays THIS, no second probe
@@ -339,9 +316,9 @@ def probe_capacities(endpoint: str, *, offline: bool = False,
     # sweep must neither clear L3 nor offer an L2 line -- on 2026-12-09 a run
     # against an a100 endpoint without L2/L3 died on the L3 clear returning 400.
     if not doc:
-        # offline with nothing cached: the engine's layers are UNKNOWN, not
-        # "device only".  Absence of evidence must not become evidence of
-        # absence -- the validator below refuses lines only on real evidence.
+        # defensive: a detect that came back empty.  The engine's layers are
+        # UNKNOWN, not "device only" -- absence of evidence must not become
+        # evidence of absence.
         layers = []
     elif cache.get("layers"):
         layers = list(cache["layers"])
@@ -3530,10 +3507,9 @@ def _guarantees_zh(rows):
 
 def _log_recommended_ladders(args) -> None:
     """Recommended sampling points per workload, obtained by INVOKING
-    `kvpress detect --json`.  Works for --dry-run (caps fresh from the live
-    probe) and --plan (caps from the cached detect): both stash the
-    detection document, and the call replays it via --from-analysis --
-    the plan never touches the engine for a ladder it can be handed."""
+    `kvpress detect --json`.  --plan and --dry-run both probe the engine once
+    for caps and stash that detection document; the ladder call then replays
+    it via --from-analysis, so no engine traffic beyond that one detect."""
     if args.caps.get("device_tokens") is None or not _DETECT_DOC:
         log("# 推荐采样点：容量未知（没有 detect 文档可回放），跳过；"
             "--dry-run 现场探测（只读）或跑一场真实扫描后就有")
@@ -3832,13 +3808,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--plan", "--dry-plan", action="store_true",
                     help=argparse.SUPPRESS)
     ap.add_argument("--refresh-detect", action="store_true",
-                    help="with --plan: ask the engine what it has RIGHT "
-                         "NOW (GET /server_info and /metrics only, still no "
-                         "requests) instead of trusting the newest cached "
-                         "detect.  Use it after restarting the server: a "
-                         "plan built from a pre-restart detect sizes the "
-                         "deployments against hardware that is no longer "
-                         "there")
+                    help=argparse.SUPPRESS)  # no-op kept: --plan probes now
     ap.add_argument("--run-label", default=None, metavar="NAME",
                     help="name this run (e.g. hicache-on / l3-off); used as "
                          "its series name on the viewer pages (default: the "
@@ -3913,8 +3883,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     resolve_coverage(args)          # scenarios vs manual lengths (see above)
 
-    caps, source = probe_capacities(
-        args.endpoint, offline=args.plan and not args.refresh_detect)
+    caps, source = probe_capacities(args.endpoint)
 
     args.caps = caps
     args.capacity_source = source
@@ -4031,11 +4000,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.plan:
         if args.caps.get("device_tokens") is None and args.capacity is None:
-            log("# WARNING: no cached detect found -- capacities unknown; "
-                "warm counts below assume every profile can hold all "
-                "concurrency.  Run `kvpress detect --endpoint <ep>` once "
-                "(read-only) or a real sweep, then re-plan for exact "
-                "numbers.")
+            log("# WARNING: 引擎未上报 device 容量，warm 计数按「所有并发都放得"
+                "下」估算；可用 --capacity 手工覆盖。")
         if getattr(args, "resume_rows", None):
             log("# 补跑 %s：沿用已有 %d 格（不重跑），本次待跑 %d 格"
                 % (args.resume_stamp, len(args.resume_rows), len(cells)))
