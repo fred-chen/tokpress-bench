@@ -254,6 +254,13 @@ button:disabled { opacity: .45; cursor: default; }
    chart.  The accent lives in --blk so the dark block below only restyles it
    -- same one-line pattern the base sheet uses for its own colours. */
 :root { --blk: #2563eb; }
+.gmin { stroke: currentColor; stroke-opacity: .14; }
+.ax-t { display: flex; align-items: center; gap: 6px; margin: 12px 0 2px; }
+.ax-l { font-size: 11px; color: #8b949e; }
+.ax-b { font-size: 11px; padding: 2px 10px; border-radius: 999px;
+        border: 1px solid #d0d7de; background: transparent; color: inherit;
+        cursor: pointer; }
+.ax-b.on { border-color: var(--blk); color: var(--blk); font-weight: 600; }
 .blk-h { display: flex; align-items: baseline; gap: 12px; margin: 34px 0 6px;
          padding-bottom: 7px; border-bottom: 2px solid;
          border-image: linear-gradient(90deg, var(--blk), transparent) 1; }
@@ -497,7 +504,7 @@ function lineChart(opts) {
     logMinor(lo, hi).forEach((v) => {
       const y = yOf(v).toFixed(1);
       out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
-        '" y2="' + y + '" stroke="#f1f4f8"/>';
+        '" y2="' + y + '" class="gmin"/>';
     });
   }
   ticks.forEach((v) => {
@@ -610,7 +617,7 @@ function barFrame(opts) {
     logMinor(lo, hi).forEach((v) => {
       const y = yOf(v).toFixed(1);
       out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
-        '" y2="' + y + '" stroke="#f1f4f8"/>';
+        '" y2="' + y + '" class="gmin"/>';
     });
   }
   ticks.forEach((v) => {
@@ -1270,10 +1277,35 @@ function blk(no, t, tag) {
     '</span><span class="blk-tag">' + esc(tag) + "</span></div>";
 }
 function sub(t) { return '<h5 class="blk-sub">' + t + "</h5>"; }
-function capLineMet(runs, xs, profs, wid, key) {
+function axChart(renderFn) {
+  /* per-chart Y-axis mode: log by default, one click to a uniform axis --
+     a uniform axis flattens a 0.1s..200s span, so both views stay one
+     click away instead of one being wrong */
+  const id = "ax" + (++AX_SEQ);
+  AX_REG[id] = renderFn;
+  return '<div class="ax-t"><span class="ax-l">Y 轴</span>' +
+    '<button type="button" class="ax-b on" id="' + id + '-log" ' +
+    "onclick=\"axSet('" + id + "','log')\">对数</button>" +
+    '<button type="button" class="ax-b" id="' + id + '-lin" ' +
+    "onclick=\"axSet('" + id + "','lin')\">均匀</button>" +
+    '</div><div id="' + id + '">' + renderFn("log") + "</div>";
+}
+function axSet(id, mode) {
+  const renderFn = AX_REG[id], el = document.getElementById(id);
+  if (renderFn && el) el.innerHTML = renderFn(mode);
+  const lg = document.getElementById(id + "-log"),
+        ln = document.getElementById(id + "-lin");
+  if (lg) lg.className = "ax-b" + (mode === "log" ? " on" : "");
+  if (ln) ln.className = "ax-b" + (mode === "lin" ? " on" : "");
+}
+const AX_REG = {};
+let AX_SEQ = 0;
+function capLineMet(runs, xs, profs, wid, key, mode) {
   const s = capSeries(runs, xs, profs, wid, key);
   if (!s.length) return "";
-  return chartBlock(xs, s, { log: key === "ttft_mean_ms" || key === "tpot_mean_ms",
+  const logy = (key === "ttft_mean_ms" || key === "tpot_mean_ms" ||
+                key === "wall_s") && mode !== "lin";
+  return chartBlock(xs, s, { log: logy,
     yFmt: key === "wall_s" ? (v) => fmtSecV(v)
       : (key === "ttft_mean_ms" ? fmtSec
       : (key === "tpot_mean_ms" ? fmtMs : fmtTps)),
@@ -1370,8 +1402,10 @@ function capRender(runs) {
     [["1.1", "总 tokens/s（prefill + decode，wall 口径）", "agg_tps"],
      ["1.2", "prefill tokens/s（wall 口径）", "prefill_tps_wall"],
      ["1.3", "decode tokens/s（wall 口径，整波合计）", "decode_tps_wall"],
-     ["1.4", "每请求 TPOT（ms/token，对数轴）", "tpot_mean_ms"]].forEach((row) => {
-      const ch = capLineMet(runs, xs, profs, wid, row[2]);
+     ["1.4", "每请求 TPOT（ms/token）", "tpot_mean_ms"]].forEach((row) => {
+      const ch = row[2] === "tpot_mean_ms"
+        ? axChart((m) => capLineMet(runs, xs, profs, wid, row[2], m))
+        : capLineMet(runs, xs, profs, wid, row[2]);
       if (!ch) return;
       body.push(sub(row[0] + " " + row[1]) + ch +
         capTable(runs, xs, wid, row[2],
@@ -1395,24 +1429,24 @@ function capRender(runs) {
 
     // ██ 2 · TTFT latency: mean trend + P50→P99 band + quantile table
     body.push(blk(2, "TTFT 时延分析", "TTFT LATENCY"));
-    const ttftLine = capLineMet(runs, xs, profs, wid, "ttft_mean_ms");
-    if (ttftLine) {
-      body.push(sub("2.1 每请求 TTFT 随并发（均值，对数轴）") + ttftLine +
+    if (capSeries(runs, xs, profs, wid, "ttft_mean_ms").length) {
+      body.push(sub("2.1 每请求 TTFT 随并发（均值）") +
+        axChart((m) => capLineMet(runs, xs, profs, wid, "ttft_mean_ms", m)) +
         capTable(runs, xs, wid, "ttft_mean_ms", fmtSec, true));
     }
-    body.push(sub("2.2 TTFT 分位数区间（P50→P99，对数轴）") +
+    body.push(sub("2.2 TTFT 分位数区间（P50→P99）") +
       capPctlBlock(runs, xs, profs, wid, "ttft", colorOf));
     body.push(sub("2.3 TTFT 分位数表") +
       capPctlTable(runs, xs, wid, "ttft", colorOf));
 
     // ██ 3 · completion time: whole-wave wall + per-request wall quantiles
     body.push(blk(3, "请求完成时间分析", "COMPLETION TIME"));
-    const wallLine = capLineMet(runs, xs, profs, wid, "wall_s");
-    if (wallLine) {
-      body.push(sub("3.1 整波完成时间随并发（对数轴）") + wallLine +
+    if (capSeries(runs, xs, profs, wid, "wall_s").length) {
+      body.push(sub("3.1 整波完成时间随并发") +
+        axChart((m) => capLineMet(runs, xs, profs, wid, "wall_s", m)) +
         capTable(runs, xs, wid, "wall_s", (v) => fmtSecV(v), false));
     }
-    body.push(sub("3.2 完成时间分位数区间（P50→P99，对数轴）") +
+    body.push(sub("3.2 完成时间分位数区间（P50→P99）") +
       capPctlBlock(runs, xs, profs, wid, "wall", colorOf));
     body.push(sub("3.3 完成时间分位数表") +
       capPctlTable(runs, xs, wid, "wall", colorOf));
