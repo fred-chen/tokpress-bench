@@ -58,7 +58,7 @@ def _capacity_meta() -> dict:
         try:
             import importlib.util
             spec = importlib.util.spec_from_file_location(
-                "_capacity_page_meta", HERE / "capacity_sweep.py")
+                "_capacity_page_meta", HERE / "multi_turn_gain.py")
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             _CAPACITY_META = {

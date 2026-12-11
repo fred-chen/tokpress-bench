@@ -19,7 +19,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "e2e"))
 
-import capacity_sweep as cs          # noqa: E402
+import multi_turn_gain as cs          # noqa: E402
 import cache_benefit as cb          # noqa: E402
 def test_catalogue_lists_one_row_per_run_not_per_facet(tmp_path):
     """facets (split_of) are the external-tool contract; the picker shows

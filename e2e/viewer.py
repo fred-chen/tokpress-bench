@@ -19,7 +19,7 @@ Two series, one catalogue
 -------------------------
     runs/index.html                the loader at `/` (any series)
     runs/report-catalogue.json     what exists (rewritten after every run)
-    runs/capacity-index.html       capacity sweeps   (e2e/capacity_sweep.py)
+    runs/capacity-index.html       capacity sweeps   (e2e/multi_turn_gain.py)
     runs/cache-benefit.html        cache benefit     (e2e/cache_benefit.py)
 
 The home page has no per-series buttons: you pick data files there, and it
@@ -44,9 +44,9 @@ HOME_NAME = "index.html"
 SERIES: List[Dict[str, Any]] = [
     {"id": "capacity", "page": "capacity-index.html",
      "alias": "capacity-viewer.html",
-     "prefixes": ("e2e-capacity-",),
+     "prefixes": ("multi-turn-gain-", "e2e-capacity-"),
      "schemas": ("kvpress.e2e.capacity-sweep/",),
-     "title": "e2e 缓存扩容性能 · 数据浏览器"},
+     "title": "e2e 多轮会话收益分析 · 数据浏览器"},
     {"id": "benefit", "page": "cache-benefit.html",
      "alias": "benefit-viewer.html",
      "prefixes": ("e2e-cache-benefit-", "e2e-ttft-benefit-"),
@@ -55,7 +55,7 @@ SERIES: List[Dict[str, Any]] = [
      "title": "e2e 缓存收益阶梯 · 数据浏览器"},
 ]
 
-# Same vocabulary as capacity_sweep.PROFILES; payloads also carry
+# Same vocabulary as multi_turn_gain.PROFILES; payloads also carry
 # `profile_meta`, so a page from an older checkout still labels a newer run.
 DEFAULT_PROFILE_META: Dict[str, Dict[str, Any]] = {
     "device": {"label": "仅 HBM（device）", "tiers": ["device"],
@@ -1030,7 +1030,7 @@ function renderHomeList() {
         '</td><td class="num">' + (run.cells || 0) + "</td></tr>";
     });
     h += "</tbody></table>" +
-      '<p class="hint">点一行即进入该文件对应的页面（缓存扩容性能 → 容量页，' +
+      '<p class="hint">点一行即进入该文件对应的页面（多轮会话收益分析 → 容量页，' +
       "缓存收益 → 收益页）；到那边可以再勾选多个文件做对比。排序/筛选只" +
       "影响本列表。</p>";
     $("picker").innerHTML = h;
@@ -1872,7 +1872,7 @@ function render() {
       '<span class="chip"><b>' + esc(labelOf(r)) + "</b> · " +
       esc(r.file) + "</span>").join("") + "</div>" + summaryTable(STATE.runs);
   if (cap.length) {
-    h += "<h2>2. 缓存扩容性能（4 大块：吞吐 / TTFT / 完成时间 / 命中率）</h2>" +
+    h += "<h2>2. 多轮会话收益分析（4 大块：吞吐 / TTFT / 完成时间 / 命中率）</h2>" +
       capRender(cap).join("");
   }
   if (ben.length) {
@@ -1947,7 +1947,7 @@ def render_page(*, series: Optional[str], css: str, switcher: str = "",
     if series is None:                      # home: a one-click file index
         body = (
             "<p class=hint>下面是 <code>runs/</code> 里的数据文件，每次运行"
-            "一个。<b>点一行就进入该文件对应的页面</b>（缓存扩容性能 → 容量页，"
+            "一个。<b>点一行就进入该文件对应的页面</b>（多轮会话收益分析 → 容量页，"
             "缓存收益 → 收益页）；到了那边还能再勾选多个文件做对比。"
             "本页不含数据，列表与统计都在浏览器里从 "
             "<code>" + CATALOGUE_NAME + "</code> 现取。</p>"
@@ -1960,7 +1960,7 @@ def render_page(*, series: Optional[str], css: str, switcher: str = "",
             "<button class=sbtn data-sort=series>按系列</button>"
             "<span class=sep>筛选</span>"
             "<button class=fbtn data-series=\"\">全部</button>"
-            "<button class=fbtn data-series=capacity>缓存扩容性能</button>"
+            "<button class=fbtn data-series=capacity>多轮会话收益分析</button>"
             "<button class=fbtn data-series=benefit>缓存收益阶梯</button>"
             "<input id=q placeholder=\"搜文件名 / 系列名\">"
             "<span id=status></span></div>"

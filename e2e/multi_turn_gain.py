@@ -30,14 +30,14 @@
 
 Default coverage: coding scenario, concurrency 1/2/4/8/16/32/64, three
 profiles.  Report is a separate artefact from e2e/cache_benefit.py:
-runs/e2e-capacity-<stamp>[-<run-label>].{md,html,json} and
+runs/multi-turn-gain-<stamp>[-<run-label>].{md,html,json} and
 runs/charts-capacity/<stamp>/,
 with its own centre page runs/capacity-index.html.
 
 Usage:
-  ./e2e/capacity_sweep.py --config experiments/ttft-benefit-ai4090.toml
-  ./e2e/capacity_sweep.py --config ... --plan          # 离线看计划
-  ./e2e/capacity_sweep.py --render-only runs/e2e-capacity-<stamp>.json
+  ./e2e/multi_turn_gain.py --config experiments/ttft-benefit-ai4090.toml
+  ./e2e/multi_turn_gain.py --config ... --plan          # 离线看计划
+  ./e2e/multi_turn_gain.py --render-only runs/multi-turn-gain-<stamp>.json
 """
 import argparse
 import importlib.util
@@ -1216,9 +1216,9 @@ def render_markdown(args, stamp: str, cells: List[Dict[str, Any]],
         "%s（前缀 %d + decode %d ⇒ 每请求 KV %d tok）"
         % (w["label"], w["prompt"], w["decode"], row_footprint(w))
         for w in args.workloads.values())
-    A(lines, "# %s" % ("无预热·全量重算曲线：场景 × 并发"
+    A(lines, "# %s" % ("多轮会话收益分析（无预热·全量重算）"
                        if getattr(args, "no_warmup", False)
-                       else "实测曲线：场景 × 并发"))
+                       else "多轮会话收益分析"))
     A(lines, "")
     A(lines, "- 目标：同一份工作集（每请求一个**不同**前缀）在并发 "
       "%s 下，这台引擎各能撑住多少并发；越界之后每请求平均 TTFT / "
@@ -2064,8 +2064,8 @@ def run_files(args, stamp: str,
               set_wids: Optional[List[str]] = None) -> Dict[str, Path]:
     """ONE RESULT FILE PER SCENARIO, named after what it carries.
 
-    Single scenario:  e2e-capacity-<运行名>-<场景>.json
-    M+N combined run: e2e-capacity-<运行名>-<M+N>-<场景>.json for every
+    Single scenario:  multi-turn-gain-<运行名>-<场景>.json
+    M+N combined run: multi-turn-gain-<运行名>-<M+N>-<场景>.json for every
     scenario -- the combo segment names the RUN (so the files of one mixed
     sweep group together and carry the full specification in their names),
     the tail names WHICH scenario this file is.  A run is no longer one
@@ -2283,7 +2283,9 @@ def _resume_doc(path: str) -> Optional[Dict[str, Any]]:
     (load_resume does the loud version, including the salvage fallback)."""
     cand = Path(str(path))
     if not cand.is_file() and "/" not in str(path):
-        cand = RUNS / ("e2e-capacity-%s.json" % path)
+        cand = RUNS / ("multi-turn-gain-%s.json" % path)
+        if not cand.is_file():
+            cand = RUNS / ("e2e-capacity-%s.json" % path)
     try:
         return json.loads(cand.read_text(encoding="utf-8"))
     except Exception:                                # noqa: BLE001
@@ -2436,14 +2438,16 @@ def _merge_scenario_files(tok: str):
     """Every per-scenario file of one run, merged back into a whole.
 
     A run IS its scenario files now; `--resume <stamp-or-stem>` therefore
-    collects `e2e-capacity-<tok>*.json`, drops legacy facets (`split_of`)
+    collects `multi-turn-gain-<tok>*.json` (legacy `e2e-capacity-<tok>*` too), drops legacy facets (`split_of`)
     and foreign schemas, and unions their cells/workloads.  Legacy single
     bundles match the same glob and need no special case: one file, one
     doc.  Metadata comes from the file that measured the most cells.
     """
     docs = []
-    for c in [RUNS / ("e2e-capacity-%s.json" % tok)] + sorted(
-            RUNS.glob("e2e-capacity-%s-*.json" % tok)):
+    old = RUNS.glob("e2e-capacity-%s-*.json" % tok)
+    for c in [RUNS / ("multi-turn-gain-%s.json" % tok),
+              RUNS / ("e2e-capacity-%s.json" % tok)] + sorted(
+            old) + sorted(RUNS.glob("multi-turn-gain-%s-*.json" % tok)):
         if not c.is_file():
             continue
         try:
@@ -2535,7 +2539,8 @@ def load_resume(args) -> None:
         _die("%s 是按场景切分的数据切面（split_of=%s），不能作补跑起点；"
              "请用完整 bundle：--resume %s"
              % (path.name, doc["split_of"],
-                str(doc["split_of"]).replace("e2e-capacity-", "", 1)))
+                str(doc["split_of"]).replace("multi-turn-gain-", "", 1)
+                  .replace("e2e-capacity-", "", 1)))
     # carried rows are keyed by (workload, profile, conc); a run written under
     # the old vocabulary would otherwise never match the plan and every cell
     # would be re-measured while the stale-named one is merged in as a duplicate
@@ -2620,7 +2625,7 @@ def load_resume(args) -> None:
         # the crashed run never wrote a bundle, so there is nothing to keep
         # the old name for: the stamp (what the wave files carry) + this
         # run's label is the identity a fresh run would have produced
-        args.out_stem = "e2e-capacity-%s%s" % (
+        args.out_stem = "multi-turn-gain-%s%s" % (
             doc.get("stamp"), ("-" + _slug) if _slug else "")
     else:
         # the resumed file IS the run's identity; under the per-scenario
@@ -2635,7 +2640,7 @@ def load_resume(args) -> None:
                 " JSON 的 label 字段"
                 % (args.run_label, args.out_stem))
     args.resume_stamp = str(doc.get("stamp") or path.stem.replace(
-        "e2e-capacity-", ""))
+        "multi-turn-gain-", "").replace("e2e-capacity-", ""))
     args.resume_rows = old_rows
     args.resume_from = (list(doc.get("resumed_runs") or []) + [
         {"stamp": args.resume_stamp,
@@ -2727,7 +2732,8 @@ def render_only(json_path: Path) -> int:
     if doc.get("split_of"):
         _die("render-only: %s 是数据切面，渲染请用完整 bundle（%s）"
              % (json_path.name, doc["split_of"]))
-    stamp = doc.get("stamp") or json_path.stem.replace("e2e-capacity-", "")
+    stamp = doc.get("stamp") or json_path.stem.replace(
+        "multi-turn-gain-", "").replace("e2e-capacity-", "")
     normalise_doc_profiles(doc)
     args = _args_from_doc(doc)
     # re-rendering rewrites THIS run's per-scenario files: the run's own
@@ -2790,9 +2796,13 @@ def render_only(json_path: Path) -> int:
     set_wids = sorted(doc.get("scenario_set") or wls)
     # identity is by RESOLVED path: a relative invocation of an already
     # migrated file must not read as "some other file" and delete itself
+    if json_path:
+        # the run's identity is the file it salvages: keep its stem (a
+        # legacy e2e-capacity-* file keeps its name, new runs theirs)
+        args.out_stem = _base_stem_of(json_path.stem, set_wids)
     paths = run_files(args, stamp, set_wids)
-    here = json_path.resolve()
-    if here not in {p.resolve() for p in paths.values()}:
+    here = json_path.resolve() if json_path else None
+    if here and here not in {p.resolve() for p in paths.values()}:
         args.out_stem = _base_stem_of(json_path.stem, set_wids)
         paths = run_files(args, stamp, set_wids)
     written = []
@@ -3242,11 +3252,11 @@ def run_stem(stamp: str, label: Optional[str] = None,
 
     The label belongs in the FILE NAME, not only in the payload: a run is
     identified by what it measured ("a100-l1+l2"), and stamp-only names leave a
-    folder of a dozen `e2e-capacity-2026*.json` files that nothing but opening
+    folder of a dozen `multi-turn-gain-2026*.json` files that nothing but opening
     the JSONs can tell apart.  A resume or --render-only passes `base` (the file it is
     continuing), so one run stays exactly one file even when the label changes.
     """
-    stem = base or ("e2e-capacity-%s" % stamp)
+    stem = base or ("multi-turn-gain-%s" % stamp)
     slug = run_slug(label)
     if base:
         # a resume or --render-only continues an EXISTING file, and that name is

@@ -1,4 +1,4 @@
-"""report_series — 报告中心里并列的报告系列（cache_benefit 与 capacity_sweep 共用）。
+"""report_series — 报告中心里并列的报告系列（cache_benefit 与 multi_turn_gain 共用）。
 
 两份 e2e 报表是**并列**关系：同一台 http.server（根目录 runs/）下各有数据
 浏览器页（`capacity-index.html` 缓存扩容性能、`cache-benefit.html` 缓存收益阶梯），
@@ -23,15 +23,16 @@ SERIES: List[Dict[str, str]] = [
              "上一层的 TTFT、端到端 prefill/decode tok/s 收益。",
      "script": "e2e/cache_benefit.py"},
     {"key": "capacity", "label": "缓存扩容性能",
-     "index": "capacity-index.html", "prefix": "e2e-capacity-",
+     "index": "capacity-index.html", "prefix": "multi-turn-gain-",
      "desc": "每加一层缓存（HBM → +L2 → +L3）能多撑多少并发、越界后推理性能"
              "（TTFT / 吞吐 / TPOT / 整波完成时间）怎么退化。默认直跑（不假设"
              "层级配置，一条「当前部署」曲线，适合改引擎参数前后各跑一次、"
              "在浏览器页叠加对比）；加 --tiers device,host,storage 则按容量分层测。",
-     "script": "e2e/capacity_sweep.py"},
+     "script": "e2e/multi_turn_gain.py"},
 ]
 
-CAPACITY_PREFIX = "e2e-capacity-"
+CAPACITY_PREFIX = "multi-turn-gain-"
+CAPACITY_PREFIX_LEGACY = "e2e-capacity-"
 
 
 def _scan(runs_dir: Path, prefixes: List[str]) -> List[Dict[str, Any]]:
@@ -89,7 +90,7 @@ def collect_benefit(runs_dir: Path) -> List[Dict[str, Any]]:
 
 
 def collect_capacity_runs(runs_dir: Path) -> List[Dict[str, Any]]:
-    return _scan(runs_dir, [CAPACITY_PREFIX])
+    return _scan(runs_dir, [CAPACITY_PREFIX, CAPACITY_PREFIX_LEGACY])
 
 
 def switcher_bar(active: str) -> str:
@@ -114,9 +115,17 @@ def collect_capacity(runs_dir: Path) -> List[Dict[str, Any]]:
     """Every capacity-sweep run on disk, newest first (stamp desc).
     Unreadable JSON degrades to a bare row; files stay linked."""
     out: List[Dict[str, Any]] = []
-    for jp in sorted(runs_dir.glob(CAPACITY_PREFIX + "*.json"),
-                     reverse=True):
-        stamp = jp.stem[len(CAPACITY_PREFIX):]
+    files = sorted(runs_dir.glob(CAPACITY_PREFIX + "*.json"))
+    files += sorted(runs_dir.glob(CAPACITY_PREFIX_LEGACY + "*.json"))
+
+    def _strip(stem: str) -> str:
+        for pre in (CAPACITY_PREFIX, CAPACITY_PREFIX_LEGACY):
+            if stem.startswith(pre):
+                return stem[len(pre):]
+        return stem
+
+    for jp in files:
+        stamp = _strip(jp.stem)
         try:
             d = json.loads(jp.read_text(encoding="utf-8"))
         except Exception:                            # noqa: BLE001
@@ -152,7 +161,7 @@ def capacity_pointer(runs_dir: Path) -> str:
     runs = collect_capacity(runs_dir)
     if not runs:
         return ("<div class='meta'>并列系列：<a href='./capacity-index.html'>"
-                "缓存扩容性能</a>（暂无运行——跑一次 <code>capacity_sweep.py</code>"
+                "多轮会话收益分析</a>（暂无运行——跑一次 <code>multi_turn_gain.py</code>"
                 " 就会出现在那里）</div>")
     bad = sum(1 for r in runs if r["flagged"])
     return ("<div class='meta'>并列系列：<a href='./capacity-index.html'>"

@@ -1,4 +1,4 @@
-"""Tests for e2e/capacity_sweep.py (offline: no engine traffic)."""
+"""Tests for e2e/multi_turn_gain.py (offline: no engine traffic)."""
 import importlib.util
 import json
 import re
@@ -9,13 +9,13 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-MODULE = ROOT / "e2e" / "capacity_sweep.py"
+MODULE = ROOT / "e2e" / "multi_turn_gain.py"
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location("capacity_sweep", MODULE)
+    spec = importlib.util.spec_from_file_location("multi_turn_gain", MODULE)
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["capacity_sweep"] = mod
+    sys.modules["multi_turn_gain"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -427,7 +427,7 @@ def test_main_clean_run_offline(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "run_step", fake_run)
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--concurrency", "8"])
     assert rc == 0
-    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
+    doc = json.loads(next(tmp_path.glob("multi-turn-gain-*.json"))
                      .read_text(encoding="utf-8"))
     cell = next(iter(doc["cells"].values()))
     assert cell["hits"] == 0 and cell["false_hits"] == []
@@ -459,7 +459,7 @@ def test_executor_retries_contaminated_measure(tmp_path, monkeypatch):
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--concurrency",
                   "8", "--no-warmup"])
     assert rc == 0
-    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
+    doc = json.loads(next(tmp_path.glob("multi-turn-gain-*.json"))
                      .read_text(encoding="utf-8"))
     cell = next(iter(doc["cells"].values()))
     # one reset + one L3 clear per attempt (a cold wave may not ride L3)
@@ -488,7 +488,7 @@ def test_executor_reports_unfixable_contamination(tmp_path, monkeypatch):
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--concurrency",
                   "8", "--no-warmup"])
     assert rc == 0                        # reported, flagged, never hidden
-    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json"))
+    doc = json.loads(next(tmp_path.glob("multi-turn-gain-*.json"))
                      .read_text(encoding="utf-8"))
     cell = next(iter(doc["cells"].values()))
     assert tries["measure"] == 3             # 1 try + 2 repair retries
@@ -513,7 +513,7 @@ def test_attribution_blind_engine_aborts_at_first_cell(tmp_path, monkeypatch,
         cs.main(["--endpoint", "http://ai4090:30000", "--concurrency", "4"])
     assert exc.value.code == 4
     assert "capture_raw" in capsys.readouterr().err
-    assert not list(tmp_path.glob("e2e-capacity-*.json"))   # no empty report
+    assert not list(tmp_path.glob("multi-turn-gain-*.json"))   # no empty report
 
 
 def test_allow_unproven_runs_anyway_and_flags_them(tmp_path, monkeypatch):
@@ -531,7 +531,7 @@ def test_allow_unproven_runs_anyway_and_flags_them(tmp_path, monkeypatch):
     rc = cs.main(["--endpoint", "http://ai4090:30000", "--concurrency",
                   "4", "--allow-unproven"])
     assert rc == 0
-    jp = next(tmp_path.glob("e2e-capacity-*.json"))
+    jp = next(tmp_path.glob("multi-turn-gain-*.json"))
     doc = json.loads(jp.read_text(encoding="utf-8"))
     assert next(iter(doc["cells"].values()))["unproven"] == 4
     md = _md_of(jp)
@@ -555,7 +555,7 @@ def test_zero_measured_waves_refuses_to_write_a_report(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         cs.main(["--endpoint", "http://ai4090:30000", "--concurrency", "2"])
     assert exc.value.code == 5
-    assert not list(tmp_path.glob("e2e-capacity-*.json"))
+    assert not list(tmp_path.glob("multi-turn-gain-*.json"))
 
 
 def test_run_step_sends_scenario_length_and_verifies_it(tmp_path, monkeypatch,
@@ -751,7 +751,7 @@ def test_resume_falls_back_to_salvage_without_a_bundle(tmp_path, monkeypatch,
     cs.load_resume(a)
     assert len(a.resume_rows) == 1
     assert a.resume_stamp == stamp
-    assert a.out_stem == "e2e-capacity-%s" % stamp
+    assert a.out_stem == "multi-turn-gain-%s" % stamp
     assert {(r.get("workload"), r["profile"], r["conc"])
             for r in a.resume_rows} == {("len16385xd128-t2", "live", 1)}
     # a different endpoint IS refused: salvaging across engines would stitch
@@ -870,11 +870,11 @@ def test_every_scenario_owns_its_result_file(tmp_path, monkeypatch):
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--turns", "2", "--concurrency",
                     "1,2"]) == 0
-    files = sorted(tmp_path.glob("e2e-capacity-2*.json"))
+    files = sorted(tmp_path.glob("multi-turn-gain-2*.json"))
     assert len(files) == 1, [f.name for f in files]
     doc = json.loads(files[0].read_text(encoding="utf-8"))
     wid = list(doc["workloads"])[0]
-    assert files[0].stem == "e2e-capacity-%s-%s" % (doc["stamp"], wid)
+    assert files[0].stem == "multi-turn-gain-%s-%s" % (doc["stamp"], wid)
     assert "split_of" not in doc and doc["scenario_set"] == [wid]
     assert doc["cells"] and all(c.get("workload") == wid
                                 for c in doc["cells"].values())
@@ -941,7 +941,7 @@ def test_M_plus_N_combo_lives_in_every_file_name(tmp_path, monkeypatch):
     _fake_engine(monkeypatch)
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "4096+128,8193+128", "--concurrency", "1"]) == 0
-    files = sorted(tmp_path.glob("e2e-capacity-2*.json"))
+    files = sorted(tmp_path.glob("multi-turn-gain-2*.json"))
     assert len(files) == 2, [f.name for f in files]
     assert all("len4096xd128-t2+len8193xd128-t2" in f.name for f in files)
     assert files[0].name.endswith("-len4096xd128-t2.json")
@@ -1049,7 +1049,7 @@ def test_runs_keep_only_json_never_md_html_or_charts(tmp_path, monkeypatch):
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--concurrency", "1", "--run-label",
                     "json", "--no-serve"]) == 0
-    js = next(x for x in tmp_path.glob("e2e-capacity-*.json")
+    js = next(x for x in tmp_path.glob("multi-turn-gain-*.json")
               if "-json-" in x.stem)
     doc = json.loads(js.read_text(encoding="utf-8"))
     assert doc["charts"] == [] and "json_only" not in doc
@@ -1165,7 +1165,7 @@ def test_dry_run_uses_the_default_and_sends_nothing(tmp_path, monkeypatch,
     out = got.out + got.err
     assert "并发采样点用默认 10 档：1,2,4,8,12,16,20,24,28,32" in out
     assert "只探测与折算，不发送任何负载" in out
-    assert not list(tmp_path.glob("e2e-capacity-*"))
+    assert not list(tmp_path.glob("multi-turn-gain-*"))
 
 
 def test_explicit_concurrency_wins_verbatim():
@@ -1409,13 +1409,13 @@ def test_report_documents_the_chain_strategy(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cs, "run_step", fake_run)
     cs.main(["--endpoint", "http://ai4090:30000", "--concurrency", "1,4,8"])
-    assert not list(tmp_path.glob("e2e-capacity-*.md"))
-    md = _md_of(next(tmp_path.glob("e2e-capacity-*.json")))
+    assert not list(tmp_path.glob("multi-turn-gain-*.md"))
+    md = _md_of(next(tmp_path.glob("multi-turn-gain-*.json")))
     assert "replay 链" in md                 # ascending K rides one cold reset
     assert "grace **30s 不缩短**" in md
     assert "本场执行账" in md
     assert "ch0·继承" in md                  # later cells name their source
-    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json")
+    doc = json.loads(next(tmp_path.glob("multi-turn-gain-*.json")
                           ).read_text(encoding="utf-8"))
     assert doc["cost"]["purges"] == 1 and doc["cost"]["naive_purges"] == 3
     assert doc["chains"][0]["waves"][0]["cells"] and len(
@@ -1980,7 +1980,7 @@ def test_live_run_reports_without_tier_claims(tmp_path, monkeypatch):
     rc = cs.main(["--endpoint", "http://ai4090:30000",
                   "--scenario", "coding", "--concurrency", "1,4"])
     assert rc == 0
-    md = _md_of(next(tmp_path.glob("e2e-capacity-*.json")))
+    md = _md_of(next(tmp_path.glob("multi-turn-gain-*.json")))
     # one live curve: no deployment columns, no old axis spellings
     assert "—（不分层，不预热）" not in md
     assert "| 并发 | 实测（命中/请求） |" in md
@@ -1989,7 +1989,7 @@ def test_live_run_reports_without_tier_claims(tmp_path, monkeypatch):
     assert "直跑" not in md                         # retired mode word
     assert "容量推算依据" not in md               # no tier claim made
     assert "执行策略：**replay 链**" in md        # one purge serves the ladder
-    doc = json.loads(next(tmp_path.glob("e2e-capacity-*.json")
+    doc = json.loads(next(tmp_path.glob("multi-turn-gain-*.json")
                           ).read_text(encoding="utf-8"))
     assert "flat" not in doc and doc["profiles"] == ["live"]
     assert doc["continuation"] == "replay"
@@ -2026,7 +2026,7 @@ def test_legacy_payloads_normalise_to_the_current_vocabulary(tmp_path,
     assert cs.render_only(jp) == 0
     out = next(tmp_path.glob("e2e-capacity-OLDV-*.json"))
     md = _md_of(out)
-    assert "KeyError" not in md and "实测曲线" in md
+    assert "KeyError" not in md and "多轮会话收益分析" in md
     normalised = json.loads(out.read_text(encoding="utf-8"))
     args = cs._args_from_doc(normalised)
     assert args.profiles == ["live"]      # every legacy name collapses here
@@ -2182,7 +2182,7 @@ def test_no_warmup_run_records_the_regime(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "run_step", fake)
     assert cs.main(["--endpoint", "http://ai4090:30000", "--concurrency",
                     "2", "--no-warmup"]) == 0
-    jp = next(tmp_path.glob("e2e-capacity-*.json"))
+    jp = next(tmp_path.glob("multi-turn-gain-*.json"))
     doc = json.loads(jp.read_text(encoding="utf-8"))
     assert doc["warmup"] is False
     assert doc["profiles"] == ["nocache"]
@@ -2499,7 +2499,7 @@ def test_help_is_ascii_and_advertises_the_stripped_surface(tmp_path):
     """the tier era is gone from the CLI: no --tiers/--safety/--capacity/
     --warm-cap/--repeats/--strict; one new knob --no-warmup; pure ASCII."""
     out = subprocess.run([sys.executable, str(ROOT / "e2e" /
-                                              "capacity_sweep.py"),
+                                              "multi_turn_gain.py"),
                           "--help"], capture_output=True, text=True)
     assert out.returncode == 0
     assert not [c for c in out.stdout if ord(c) > 126]
@@ -2870,7 +2870,7 @@ def test_three_segment_run_records_the_mean_of_rounds(tmp_path, monkeypatch):
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--turns", "3", "--new-prompt-tokens", "64",
                     "--concurrency", "1", "--no-serve"]) == 0
-    jp = next(tmp_path.glob("e2e-capacity-*.json"))
+    jp = next(tmp_path.glob("multi-turn-gain-*.json"))
     assert "+n64" in jp.stem
     doc = json.loads(jp.read_text(encoding="utf-8"))
     assert doc["new_prompt_tokens"] == 64
@@ -3020,7 +3020,7 @@ def test_replay_two_turn_run_end_to_end(tmp_path, monkeypatch):
                     ("measure", 2, 8321, True, 8193),
                     ("warm", 1, 8193, False, None),
                     ("measure", 2, 8321, True, 8193)]
-    js = sorted(tmp_path.glob("e2e-capacity-*.json"))[-1]
+    js = sorted(tmp_path.glob("multi-turn-gain-*.json"))[-1]
     doc = json.loads(js.read_text(encoding="utf-8"))
     assert doc["turns"] == 2 and "flat" not in doc
     cells = sorted(doc["cells"].values(), key=lambda c: c["conc"])
@@ -3050,7 +3050,7 @@ def test_resume_inherits_the_round_count(tmp_path, monkeypatch, capsys):
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--concurrency", "1", "--run-label",
                     "two"]) == 0
-    js = sorted(tmp_path.glob("e2e-capacity-*.json"))[-1]
+    js = sorted(tmp_path.glob("multi-turn-gain-*.json"))[-1]
     capsys.readouterr()
     assert cs.main(["--endpoint", "http://ai4090:30000", "--plan",
                     "--resume", str(js), "--scenario", "8193+128",
@@ -3107,7 +3107,7 @@ def test_run_label_is_part_of_every_output_file(tmp_path, monkeypatch):
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--concurrency", "1", "--run-label",
                     "a100 l1/2"]) == 0
-    got = sorted(tmp_path.glob("e2e-capacity-*.json"))
+    got = sorted(tmp_path.glob("multi-turn-gain-*.json"))
     # ONE file for the single scenario; the name carries label AND scenario
     assert len(got) == 1 and all("-a100-l1-2" in g.stem for g in got), got
     stem = got[0].stem
@@ -3125,7 +3125,7 @@ def test_resume_updates_the_same_file_even_under_a_new_label(tmp_path,
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--concurrency", "1", "--run-label",
                     "first"]) == 0
-    before = sorted(tmp_path.glob("e2e-capacity-*.json"))
+    before = sorted(tmp_path.glob("multi-turn-gain-*.json"))
     bundle = [x for x in before if "-first-" in x.stem]
     assert len(bundle) == 1 and len(before) == 1   # one scenario, one file
     bundle = bundle[0]
@@ -3133,7 +3133,7 @@ def test_resume_updates_the_same_file_even_under_a_new_label(tmp_path,
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--concurrency", "1,4", "--resume",
                     str(bundle), "--run-label", "renamed"]) == 0
-    after = sorted(tmp_path.glob("e2e-capacity-*.json"))
+    after = sorted(tmp_path.glob("multi-turn-gain-*.json"))
     # merging into a run must not spawn a second copy of it under the new
     # name -- and the facet family (same stem) moves with it, never forks
     assert [x.name for x in after] == [x.name for x in before]
@@ -3151,7 +3151,7 @@ def test_render_only_keeps_the_name_and_refreshes_the_label(tmp_path,
     assert cs.main(["--endpoint", "http://ai4090:30000", "--scenario",
                     "8193+128", "--concurrency", "1", "--run-label",
                     "keep"]) == 0
-    js = next(x for x in tmp_path.glob("e2e-capacity-*.json")
+    js = next(x for x in tmp_path.glob("multi-turn-gain-*.json")
               if "-keep-" in x.stem)
     doc = json.loads(js.read_text(encoding="utf-8"))
     for w in doc["workloads"].values():
@@ -3165,7 +3165,7 @@ def test_render_only_keeps_the_name_and_refreshes_the_label(tmp_path,
         "×2 轮（记录第 2 轮，前缀 8321）") > 0
     # no parallel unlabeled copy was created (the facet hangs off the SAME
     # stem, so a re-render refreshes it in place instead of forking a family)
-    names = sorted(x.name for x in tmp_path.glob("e2e-capacity-*.json"))
+    names = sorted(x.name for x in tmp_path.glob("multi-turn-gain-*.json"))
     # re-rendering touches exactly this file: no fork, no facet family
     assert names == [js.name]
 
