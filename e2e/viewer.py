@@ -254,7 +254,6 @@ button:disabled { opacity: .45; cursor: default; }
    chart.  The accent lives in --blk so the dark block below only restyles it
    -- same one-line pattern the base sheet uses for its own colours. */
 :root { --blk: #2563eb; }
-.gmin { stroke: currentColor; stroke-opacity: .14; }
 .ax-t { display: flex; align-items: center; gap: 6px; margin: 12px 0 2px; }
 .ax-l { font-size: 11px; color: #8b949e; }
 .ax-b { font-size: 11px; padding: 2px 10px; border-radius: 999px;
@@ -456,20 +455,6 @@ function logTicks(lo, hi) {
   }
   return t;
 }
-function logMinor(lo, hi) {
-  /* unlabeled guide lines at 3/4/6/7/8/9 per decade (1-2-5 keep the
-     labels): a taller axis with more reference lines is what makes the
-     gaps between series readable on a log scale */
-  const t = [];
-  for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi));
-       e += 1) {
-    [3, 4, 6, 7, 8, 9].forEach((m2) => {
-      const v = Number((m2 * Math.pow(10, e)).toPrecision(12));
-      if (v >= lo - 1e-9 && v <= hi + 1e-9) t.push(v);
-    });
-  }
-  return t;
-}
 function measAttrs(lo, hi, log, top, bot, l, r, fmt) {
   /* measurement-line hook: the pixel<->value round trip lives in a data-y
      JSON attr so ONE delegated handler serves every chart frame */
@@ -589,13 +574,6 @@ function lineChart(opts) {
   let out = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
             '" height="' + H + '"' + measAttrs(lo, hi, opts.log, m.t,
             H - m.b, m.l, W - m.r, opts.yTag) + '>';
-  if (opts.log) {
-    logMinor(lo, hi).forEach((v) => {
-      const y = yOf(v).toFixed(1);
-      out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
-        '" y2="' + y + '" class="gmin"/>';
-    });
-  }
   ticks.forEach((v) => {
     const y = yOf(v).toFixed(1);
     out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
@@ -620,7 +598,8 @@ function lineChart(opts) {
   if (opts.xUnit) out += '<text x="' + ((m.l + W - m.r) / 2).toFixed(1) +
     '" y="' + (H - 6) + '" text-anchor="middle" font-size="11">' +
     esc(opts.xUnit) + "</text>";
-  (opts.series || []).forEach((ser) => {
+  const allMarks = [];
+  (opts.series || []).forEach((ser, sidx) => {
     const dash = ser.dash ? ' stroke-dasharray="' + ser.dash + '"' : "";
     let d = "", pen = false;
     ser.points.forEach((p, i) => {
@@ -646,10 +625,9 @@ function lineChart(opts) {
                      "s，不是真实完成时间）" : "")) +
         "</title></circle>";
     });
-    // label the values where the line makes a large transition: both the
-    // take-off and the landing point of every >=1.5x step (c15->c41 style
-    // jumps are exactly what the eye wants numbers for)
-    const marks = [];
+    // large transitions (>=1.5x): collect the take-off and landing point
+    // values; a point that lands one jump and launches the next is labeled
+    // once (dedupe by series+point)
     ser.points.forEach((p, i) => {
       if (i === 0 || !p || p.y == null || !isFinite(p.y)) return;
       const q = ser.points[i - 1];
@@ -657,26 +635,31 @@ function lineChart(opts) {
       const a = Math.min(q.y, p.y), b = Math.max(q.y, p.y);
       if (b < a * 1.5) return;
       [[i - 1, q.y], [i, p.y]].forEach((iv) => {
-        marks.push({ x: xOf(iv[0]).toFixed(1), y: yOf(iv[1]),
-                     t: (opts.yFmt || fmtTok)(iv[1]), color: ser.color });
+        allMarks.push({ dk: sidx + ":" + iv[0],
+                        x: xOf(iv[0]), y: yOf(iv[1]),
+                        t: (opts.yFmt || fmtTok)(iv[1]), color: ser.color });
       });
     });
-    const byx = {};
-    marks.forEach((mk) => {
-      (byx[mk.x] = byx[mk.x] || []).push(mk);
-    });
-    Object.keys(byx).forEach((k) => {
-      let prev = -1e9;
-      byx[k].sort((a2, b2) => a2.y - b2.y).forEach((mk) => {
-        let ly = mk.y - 8;
-        if (ly < prev + 11) ly = prev + 11;
-        prev = ly;
-        out += '<text x="' + mk.x + '" y="' + ly.toFixed(1) +
-          '" text-anchor="middle" font-size="10.5" font-weight="600" ' +
-          'fill="' + mk.color + '" style="paint-order:stroke;' +
-          'stroke:rgba(0,0,0,.4);stroke-width:3px">' +
-          esc(mk.t) + "</text>";
-      });
+  });
+  // stack the labels per concurrency ACROSS series so coinciding lines
+  // (g2/g3 at c13/c15/c41) never print on top of each other
+  const seenPt = {}, byx = {};
+  allMarks.forEach((mk) => {
+    if (seenPt[mk.dk]) return;
+    seenPt[mk.dk] = true;
+    (byx[mk.x.toFixed(1)] = byx[mk.x.toFixed(1)] || []).push(mk);
+  });
+  Object.keys(byx).forEach((k) => {
+    let prev = -1e9;
+    byx[k].sort((a2, b2) => a2.y - b2.y).forEach((mk) => {
+      let ly = mk.y - 8;
+      if (ly < prev + 11) ly = prev + 11;
+      prev = ly;
+      out += '<text x="' + mk.x.toFixed(1) + '" y="' + ly.toFixed(1) +
+        '" text-anchor="middle" font-size="10.5" font-weight="600" ' +
+        'fill="' + mk.color + '" style="paint-order:stroke;' +
+        'stroke:rgba(0,0,0,.45);stroke-width:2.5px">' +
+        esc(mk.t) + "</text>";
     });
   });
   out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) +
@@ -735,13 +718,6 @@ function barFrame(opts) {
   let out = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
             '" height="' + H + '"' + measAttrs(lo, hi, opts.log, m.t,
             H - m.b, m.l, W - m.r, opts.yTag) + '>';
-  if (opts.log) {
-    logMinor(lo, hi).forEach((v) => {
-      const y = yOf(v).toFixed(1);
-      out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
-        '" y2="' + y + '" class="gmin"/>';
-    });
-  }
   ticks.forEach((v) => {
     const y = yOf(v).toFixed(1);
     out += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y +
