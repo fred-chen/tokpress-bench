@@ -1124,9 +1124,18 @@ function selectedFiles() {
   return out;
 }
 async function loadFiles(files) {
+  // the selection is the WHOLE truth: runs whose file is no longer checked
+  // drop out here, so unchecking + 加载选中 removes its series
+  const wantSet = new Set(files.filter(Boolean));
+  STATE.runs = STATE.runs.filter((r) => wantSet.has(r.file));
   const want = files.filter((f) => f &&
     !STATE.runs.some((r) => r.file === f));
-  if (!want.length) { setStatus("没有新的文件要加载"); return; }
+  if (!want.length) {
+    renderPicker();
+    render();
+    setStatus("已加载 " + STATE.runs.length + " 个运行（与勾选一致）");
+    return;
+  }
   setStatus("加载 " + want.length + " 个文件…");
   const got = await Promise.all(want.map(async (f) => {
     try { return { file: f, doc: await jget(f) }; }
