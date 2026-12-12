@@ -552,6 +552,7 @@ function lineChart(opts) {
     if (p && p.y != null && isFinite(p.y)) all.push(p.y);
   }));
   if (!all.length) return '<p class="empty">没有可画的数据点</p>';
+  const rawMax = Math.max.apply(null, all);
   let lo = Math.min.apply(null, all), hi = Math.max.apply(null, all);
   if (opts.log) {
     lo = logBound(Math.max(lo, 1e-3), -1);
@@ -572,6 +573,11 @@ function lineChart(opts) {
     ? m.l + (W - m.l - m.r) / 2
     : m.l + i * (W - m.l - m.r) / (xs.length - 1);
   const ticks = opts.log ? logTicks(lo, hi) : niceTicks(lo, hi);
+  if (!opts.log && isFinite(rawMax) && hi > lo &&
+      !ticks.some((t) => Math.abs(t - rawMax) < (hi - lo) * 0.04)) {
+    ticks.push(rawMax);
+    ticks.sort((a, b) => a - b);
+  }
   let out = '<svg viewBox="0 0 ' + W + " " + H + '" width="' + W +
             '" height="' + H + '"' + measAttrs(lo, hi, opts.log, m.t,
             H - m.b, m.l, W - m.r, opts.yTag) + '>';
@@ -655,6 +661,18 @@ function lineChart(opts) {
                         t: (opts.yFmt || fmtTok)(iv[1]), color: ser.color });
       });
     });
+    // the series PEAK is always labeled: the reader should not have to
+    // hunt for a line's best value (g3's c16 peak had no label because
+    // nothing around it moved by 1.5x)
+    let mi = -1, mv = -Infinity;
+    ser.points.forEach((p, i) => {
+      if (p && p.y != null && isFinite(p.y) && p.y > mv) { mv = p.y; mi = i; }
+    });
+    if (mi >= 0) {
+      allMarks.push({ dk: sidx + ":peak" + mi, x: xOf(mi), y: yOf(mv),
+                      v: mv, high: true,
+                      t: (opts.yFmt || fmtTok)(mv), color: ser.color });
+    }
   });
   // stack the labels per concurrency ACROSS series so coinciding lines
   // (g2/g3 at c13/c15/c41) never print on top of each other
