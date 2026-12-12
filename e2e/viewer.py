@@ -506,7 +506,7 @@ function measAttrs(lo, hi, log, top, bot, l, r, fmt) {
     d.label.setAttribute("font-weight", "600");
     d.label.setAttribute("fill", "currentColor");
     d.label.setAttribute("style",
-      "paint-order:stroke;stroke:rgba(0,0,0,.4);stroke-width:3px");
+      "paint-order:stroke;stroke:#fff;stroke-width:3px");
     svg.appendChild(d.line);
     svg.appendChild(d.label);
     svg.__meas = d;
@@ -684,7 +684,7 @@ function lineChart(opts) {
       prev = ly;
       out += '<text x="' + mk.x.toFixed(1) + '" y="' + ly.toFixed(1) +
         '" text-anchor="middle" font-size="11" font-weight="600" ' +
-        'style="paint-order:stroke;stroke:rgba(0,0,0,.45);' +
+        'style="paint-order:stroke;stroke:#fff;' +
         'stroke-width:2.5px;fill:' + mk.color + '">' +
         esc(mk.t) + "</text>";
     });
