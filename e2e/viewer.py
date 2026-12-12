@@ -1141,9 +1141,14 @@ async function loadFiles(files) {
     try { return { file: f, doc: await jget(f) }; }
     catch (e) { return { file: f, error: e.message }; }
   }));
+  const bad = [];
   got.forEach((g) => {
-    if (g.error) { console.warn(g.error); return; }
-    if (!g.doc.cells) { console.warn(g.file + ": 不是单次运行的数据"); return; }
+    if (g.error) { bad.push({ file: g.file, why: g.error }); return; }
+    if (!g.doc.cells) {
+      bad.push({ file: g.file,
+                 why: "不是单次运行的数据（对比报表或数据切面）" });
+      return;
+    }
     if (g.doc.profile_meta) {
       STATE.profileMeta = Object.assign({}, STATE.profileMeta || {},
                                        g.doc.profile_meta);
@@ -1151,7 +1156,6 @@ async function loadFiles(files) {
     g.series = seriesOf(g.doc);
     STATE.runs.push(g);
   });
-  const bad = got.filter((g) => g.error);
   if (SERIES === null) {                       // home page: route by kind
     const target = routeTarget(STATE.runs);
     if (target) {
@@ -1301,9 +1305,15 @@ function capWlKey(run, cell) {
      panel, all of them are listed under it, and every series name carries
      its run's label. */
   const w = (run.doc.workloads || {})[cell.workload] || {};
-  return (cell.scenario || w.scenario || "") + ":" +
-    (w.prompt != null ? w.prompt : "?") + "+" +
-    (w.decode != null ? w.decode : "?");
+  // Panels group by the workload ID's shape stem: strip the recorded-turns
+  // (-t2) and fresh-L (+n8400) suffixes and a no-warmup baseline
+  // ("coding-t1") lands on the same panels as its warm hit-rate runs
+  // ("coding+n8400-t2") -- that recompute-vs-hits comparison is exactly
+  // why the runs were made.  Different shapes (len16385xd128 vs coding)
+  // still get their own panel sets.
+  const id = String(cell.workload || w.id || "");
+  const stem = id.replace(/-t\d+$/, "").replace(/\+n\d+$/, "");
+  return (cell.scenario || w.scenario || "") + ":" + (stem || id);
 }
 function capAt(run, wlKey, prof, conc) {
   return capCells(run).find((c) => capWlKey(run, c) === wlKey &&
