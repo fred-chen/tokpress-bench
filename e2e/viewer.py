@@ -1245,21 +1245,62 @@ function engineRows(doc) {
   if (det.probed_at) rows.push(["探测时间", det.probed_at]);
   return rows;
 }
-function engineCard(run, many) {
-  const rows = engineRows(run.doc);
-  const head = many ? "<h4>引擎与缓存 · " + esc(labelOf(run)) + "</h4>"
-    : "<h4>引擎与缓存（detect 结果）</h4>";
-  if (!rows.length) {
-    return head + '<p class="hint">这份数据文件没带引擎探测结果（旧文件）；' +
-      "重跑一次或 --render-only 之后即可显示引擎型号与每层缓存容量。</p>";
-  }
-  return head + '<table class="eng"><tbody>' + rows.map(([k, v]) =>
-    "<tr><th>" + esc(k) + "</th><td>" + esc(v) + "</td></tr>").join("") +
-    "</tbody></table>";
+const SCENARIO_HIT = { coding: 85, agent: 70, chat: 50,
+                       math: 10, doc: 25, sci: 30 };
+function scenarioInfo(run) {
+  /* 场景描述（首个工作负载）：测量轮输入 / 输出长度 / 模拟命中率。
+     命名场景的命中率来自场景内置表（与 tier_hit_gain.SCENARIO_HIT 一致）；
+     自定义规格由 L 反推；turns=1 或无新增段即未模拟。 */
+  const w = Object.values(run.doc.workloads || {})[0] || {};
+  const turns = Math.max(1, Number(w.turns || 1));
+  const L = Number(w.new_prompt || 0);
+  const N = Number(w.decode || 0);
+  const input = Number(w.prompt || 0) + (turns - 1) * (N + L);
+  const sid = String(w.scenario || "");
+  const tbl = SCENARIO_HIT[sid];
+  let hit;
+  if (!w.prompt && !sid) hit = null;
+  else if (turns < 2 || L === 0) hit = "未模拟（无新增段，全命中口径）";
+  else if (tbl != null) hit = tbl + "%（场景内置）";
+  else hit = Math.round(100 * (1 - L / input)) + "%（由 L 推导）";
+  return { label: w.label || sid || null,
+           input: input > 0 ? input : null, decode: N || null, hit: hit };
 }
 function engineBlock(runs) {
-  const many = runs.length > 1;
-  return runs.map((r) => engineCard(r, many)).join("");
+  const infos = runs.map(scenarioInfo);
+  const rowSets = runs.map((r) => engineRows(r.doc));
+  const keys = [];
+  rowSets.forEach((rows) => rows.forEach(([k]) => {
+    if (keys.indexOf(k) < 0) keys.push(k);
+  }));
+  const noDetect = runs.filter((r, i) => !rowSets[i].length)
+    .map((r) => labelOf(r));
+  let h = "<h4>引擎与缓存（detect 结果" +
+    (runs.length > 1 ? "，各运行合并对比" : "") + "）</h4>";
+  h += '<table class="eng"><thead><tr><th>项目</th>' +
+    runs.map((r) => "<th>" + esc(labelOf(r)) + "</th>").join("") +
+    "</tr></thead><tbody>";
+  const srow = (label, get) => "<tr><th>" + esc(label) + "</th>" +
+    infos.map((i) => "<td>" + esc(get(i)) + "</td>").join("") + "</tr>";
+  h += srow("场景", (i) => i.label || "—");
+  h += srow("输入长度（测量轮）",
+            (i) => (i.input ? tokN(i.input) + " tok" : "—"));
+  h += srow("输出长度", (i) => (i.decode ? tokN(i.decode) + " tok" : "—"));
+  h += srow("模拟命中率", (i) => (i.hit == null ? "—" : i.hit));
+  keys.forEach((k) => {
+    h += "<tr><th>" + esc(k) + "</th>" + rowSets.map((rows) => {
+      const hit = rows.find(([kk]) => kk === k);
+      return "<td>" + esc(hit ? hit[1] : "—") + "</td>";
+    }).join("") + "</tr>";
+  });
+  h += "</tbody></table>";
+  if (noDetect.length) {
+    h += '<p class="hint">这' +
+      (noDetect.length > 1 ? "些数据文件" : "份数据文件") + "（" +
+      esc(noDetect.join("、")) + "）没带引擎探测结果（旧文件）；重跑一次或 " +
+      "--render-only 之后即可显示引擎型号与每层缓存容量。</p>";
+  }
+  return h;
 }
 function summaryTable(runs) {
   let h = "<table><thead><tr><th>系列</th><th>数据文件</th><th>时间戳</th>" +
