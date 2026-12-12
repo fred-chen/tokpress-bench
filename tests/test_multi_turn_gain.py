@@ -2897,6 +2897,16 @@ def test_scenario_hit_rates_derive_l():
     cs.resolve_coverage(a5)                  # NOTE only, stays answer-chain
     assert next(iter(a5.workloads.values()))["new_prompt"] == 0
 
+    # an explicit --new-prompt-tokens 0 opts OUT of the built-in hit rate:
+    # pure answer chaining on the full scenario prompt (the old shape)
+    a7 = _plan_args(scenario="coding", turns=2, concurrency="1,2",
+                    new_prompt_tokens=0)
+    a7.workloads = None
+    a7.scenario, a7.prompt_tokens, a7.decode_tokens = "coding", None, None
+    cs.resolve_coverage(a7)
+    wl7 = next(iter(a7.workloads.values()))
+    assert wl7["new_prompt"] == 0 and wl7["prompt"] == 56000
+
     # the derived L must reach the RECORDED steps (the engine-echo gate
     # validates against turn_prompt, so a step without --new-prompt-tokens
     # would send 47600 where 56000 is required and abort the cell)

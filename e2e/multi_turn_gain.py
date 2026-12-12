@@ -2916,6 +2916,13 @@ def resolve_coverage(args) -> None:
                 log("NOTE: --turns 1 无新增轮：场景 %s 的命中率 %d%% 无法"
                     "模拟，按纯答案链执行" % (sid, hit))
                 continue
+            if explicit_npt == 0:
+                # an explicit 0 is a deliberate opt-out: reproduce the pure
+                # answer-chaining shape (the old-script default) instead of
+                # the scenario's built-in hit rate
+                log("NOTE: --new-prompt-tokens 0 显式关闭场景 %s 的命中率"
+                    "模拟（内置 %d%%），按纯答案链执行" % (sid, hit))
+                continue
             L = int(round(pr * (100 - hit) / 100.0))
             slice_len = pr - (rounds0 - 1) * (dec + L)
             if slice_len < 1:
