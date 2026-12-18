@@ -12,9 +12,12 @@ CFG_LABEL = {
     "pp":  "TP2×PP2（4 卡）",
     "dp":  "TP2×DP2（4 卡）",
     "pd":  "PD 分离 P+D（4 卡）",
+    "g3":  "TP2 + L2/SSD 缓存（g3）",
 }
-CFG_ORDER = ["tp2", "tp4", "pp", "dp", "pd"]
-CONCS = [1, 4, 8]
+MAIN_ORDER = ["tp4", "pp", "dp", "pd"]   # 正文只对比 4 卡形态（TP2 已按要求移除）
+EXTRA_ORDER = ["g3"]                      # g3 作附录参考（2 卡 + 缓存形态）
+CFG_ORDER = MAIN_ORDER + EXTRA_ORDER
+CONCS = [1, 4, 8, 16]
 
 def pct(vals, q):
     if not vals:
@@ -45,6 +48,7 @@ def load():
         last_ttft = max(ttfts) / 1000.0 if ttfts else float("nan")
         out.setdefault(cfg, {})[conc] = {
             "n": len(ss), "ok": len(ok),
+            "ttfts": ttfts, "lats": lat,
             "ttft_mean": statistics.fmean(ttfts) if ttfts else None,
             "ttft_p50": pct(ttfts, .5), "ttft_p95": pct(ttfts, .95),
             "prefill_agg": prompts / last_ttft if last_ttft else None,
@@ -58,12 +62,12 @@ def load():
 def svg_bars(data, key, title, unit, fmt, fname):
     """分组柱状图：x=并发，组=配置。"""
     W, H, m = 860, 400, {"l": 78, "r": 14, "t": 66, "b": 44}
-    cfgs = [c for c in CFG_ORDER if c in data]
+    cfgs = [c for c in MAIN_ORDER if c in data]
     iw, ih = W - m["l"] - m["r"], H - m["t"] - m["b"]
     hi = max((data[c][k][key] or 0) for c in cfgs for k in CONCS
              if k in data[c] and data[c][k][key]) * 1.12
     colors = {"tp2": "#8a94a3", "tp4": "#2f6fed", "pp": "#8e44ad",
-              "dp": "#27ae60", "pd": "#e05c2a"}
+              "dp": "#27ae60", "pd": "#e05c2a", "g3": "#d81b60"}
     gw = iw / len(CONCS)
     bw = (gw - 24) / max(len(cfgs), 1)
     x = [m["l"]]
@@ -129,10 +133,15 @@ def main():
              "`/v1/completions` 的整型 token 数组（422），为口径一致全部改用 /generate",
              "- PD c1 单独用未用过的行（offset 256）在干净重启后复测（首轮 offset 0 "
              "被探针预热污染，已作废）",
+             "- c16 与 g3 轮（TP2 + L2 buffer_only + mooncake L3/SSD 卸载，"
+             "write_through）为 12-18 下午补测：全部用 offset≥320 的从未使用行，"
+             "规避 g3 持久化 SSD 上可能残留的历史前缀（12 月各轮只碰过 rows 0..31）",
              "- 口径：并发 = 同时在飞请求数；聚合 prefill 吞吐 = Σprompt ÷ 最慢 TTFT；"
-             "TTFT 含引擎排队时间；所有形态均为纯 HBM（无 L2/L3）",
-             "- 各形态 max-running-requests：TP2/TP4/PP = 4（全局），DP = 4/副本（≈8），"
-             "PD = P、D 各 4", ""]
+             "TTFT 含引擎排队时间；正文四形态均为纯 HBM（无 L2/L3），附录 g3 除外",
+             "- 各形态 max-running-requests：TP4/PP = 4（全局），DP = 4/副本（≈8），"
+             "PD = P、D 各 4",
+             "- 对比范围：4 种 4 卡形态（TP2 双卡基线按要求不纳入；g3 为 2 卡 + "
+             "L2/SSD 缓存形态，见文末附录）", ""]
     lines += ["![聚合 prefill 吞吐](report_cold_prefill_throughput.svg)", "",
               "![平均 TTFT](report_cold_prefill_ttft.svg)", ""]
     for key, title, fmt in (
@@ -140,14 +149,13 @@ def main():
              lambda v: "{:,.0f}".format(v) if v else "—"),
             ("ttft_mean", "平均 TTFT（秒，越低越好）",
              lambda v: "{:,.1f}".format(v / 1000) if v else "—"),
-            ("ttft_p95", "P95 TTFT（秒）",
-             lambda v: "{:,.1f}".format(v / 1000) if v else "—"),
+
             ("tps_total", "波内总吞吐（(prompt+decode)÷墙钟，tok/s）",
              lambda v: "{:,.0f}".format(v) if v else "—")):
         lines += ["## " + title, "",
                   "| 配置 | " + " | ".join("c%d" % c for c in CONCS) + " |",
                   "|---|" + "---|" * len(CONCS)]
-        for c in CFG_ORDER:
+        for c in MAIN_ORDER:
             if c not in data:
                 continue
             row = ["| " + CFG_LABEL[c]]
@@ -155,6 +163,62 @@ def main():
                 cell = data[c].get(conc) or {}
                 row.append(" " + fmt(cell.get(key)))
             lines.append("|".join(row) + " |")
+        lines.append("")
+    # 分位统计表：每并发一张，n = 该波请求数（n 小的分位数仅作形状参考）
+    pcts = [0.5, 0.75, 0.9, 0.95, 0.99]
+    def pctile_section(key, title, note):
+        out = ["## " + title, "", note, ""]
+        for conc in CONCS:
+            have = [c for c in MAIN_ORDER if c in data
+                    and conc in data[c] and data[c][conc].get(key)]
+            if not have:
+                continue
+            out += ["**c%d**" % conc, "",
+                    "| 配置 | n | " + " | ".join("P%d" % int(x * 100)
+                                                 for x in pcts) + " |",
+                    "|---|---|" + "---|" * len(pcts)]
+            for c in have:
+                vals = data[c][conc][key]
+                row = ["| " + CFG_LABEL[c], str(len(vals))]
+                row += [" " + "{:,.1f}".format(pct(vals, x) / 1000)
+                        for x in pcts]
+                out.append("|".join(row) + " |")
+            out.append("")
+        return out
+
+    lines += pctile_section(
+        "ttfts", "TTFT 分位统计（秒）",
+        "冷 prefill 的排队效应直接体现在分位间距上：n 为该并发下成功请求数，"
+        "n=1 时各分位同值。")
+    lines += pctile_section(
+        "lats", "单请求完成时间分位统计（秒）",
+        "prefill + 700 tok 解码的端到端单请求耗时。")
+
+    # 附录：非 4 卡形态参考（g3 = TP2 + L2/SSD 缓存）
+    extra = [c for c in EXTRA_ORDER if c in data]
+    if extra:
+        lines += ["## 附：缓存形态参考（g3，TP2 + L2 + SSD）", "",
+                  "g3 只有 2 卡，不参与 4 卡形态对比，单列以观察"
+                  "「分层缓存」在纯冷载下的代价/收益（冷前缀全部未命中，"
+                  "L3 查询是纯开销；cached 列应为 0）。", "",
+                  "| 配置 | 指标 | " + " | ".join("c%d" % c
+                                                   for c in CONCS) + " |",
+                  "|---|---|" + "---|" * len(CONCS)]
+        for c in extra:
+            for key, mlabel, fmt in (
+                    ("prefill_agg", "聚合 prefill tok/s",
+                     lambda v: "{:,.0f}".format(v) if v else "—"),
+                    ("ttft_mean", "平均 TTFT 秒",
+                     lambda v: "{:,.1f}".format(v / 1000) if v else "—"),
+                    ("ttft_p95", "P95 TTFT 秒",
+                     lambda v: "{:,.1f}".format(v / 1000) if v else "—"),
+                    ("cached", "cached tokens",
+                     lambda v: "{:,}".format(int(v)) if v is not None
+                     else "—")):
+                row = ["| " + CFG_LABEL[c], mlabel]
+                for conc in CONCS:
+                    row.append(" " + fmt((data[c].get(conc) or {}).get(key)))
+                lines.append("|".join(row) + " |")
         lines.append("")
     # 数据完整性
     miss = []
