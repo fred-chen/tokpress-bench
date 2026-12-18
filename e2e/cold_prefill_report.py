@@ -153,11 +153,11 @@ def svg_lines(fname, title, series, yfmt, legend_note):
         pts = [(x, v) for x, v in pts if v is not None]
         if not pts:
             continue
+        style = ('stroke-dasharray="5 4" opacity="0.6" ' if st == "dash"
+                 else "")
         body.append('<polyline fill="none" stroke="%s" stroke-width="%s" %s'
                     'points="%s"/>' % (
-                        col, "2.5" if st == "solid" else "1.6",
-                        'stroke-dasharray="5 4" opacity="0.6"'
-                        if st == "dash" else "",
+                        col, "2.5" if st == "solid" else "1.6", style,
                         " ".join("%.1f,%.1f" % (x, yat(v)) for x, v in pts)))
         n = len(pts)
         placed = label_slots[0]
@@ -426,8 +426,18 @@ def main():
                                  % (c, conc, cd))
     Path("report_cold_prefill_20261218.md").write_text(
         "\n".join(lines) + "\n", encoding="utf-8")
+    check_xml()
     print("report written")
     return 0
+
+def check_xml():
+    import xml.etree.ElementTree as ET
+    for f in ("report_cold_prefill_throughput.svg",
+              "report_cold_prefill_ttft.svg", "report_cold_decode.svg",
+              "report_cold_latency.svg"):
+        if Path(f).exists():
+            ET.parse(f)  # 非法则抛异常，拒绝提交坏图
+
 
 if __name__ == "__main__":
     sys.exit(main())
