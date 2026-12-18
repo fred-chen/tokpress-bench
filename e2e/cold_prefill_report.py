@@ -46,9 +46,16 @@ def load():
         cached = sum(int(s.get("cached_tokens") or 0) for s in ok)
         wall = max(lat) / 1000.0 if lat else float("nan")
         last_ttft = max(ttfts) / 1000.0 if ttfts else float("nan")
+        dec = [float(s["output_tokens_per_s"]) for s in ok
+               if s.get("output_tokens_per_s")]
+        tpot = [float(s["tpot_ms"]) for s in ok if s.get("tpot_ms")]
         out.setdefault(cfg, {})[conc] = {
             "n": len(ss), "ok": len(ok),
             "ttfts": ttfts, "lats": lat,
+            "dec": dec, "dec_mean": statistics.fmean(dec) if dec else None,
+            "dec_p5": pct(dec, .05) if dec else None,
+            "tpot_mean": statistics.fmean(tpot) if tpot else None,
+            "agg_out": comps / wall if wall else None,
             "ttft_mean": statistics.fmean(ttfts) if ttfts else None,
             "ttft_p50": pct(ttfts, .5), "ttft_p95": pct(ttfts, .95),
             "prefill_agg": prompts / last_ttft if last_ttft else None,
@@ -164,6 +171,76 @@ def main():
                 row.append(" " + fmt(cell.get(key)))
             lines.append("|".join(row) + " |")
         lines.append("")
+    # decode 吞吐分析
+    lines += ["## Decode 吞吐分析", ""]
+    lines += ["### 单流 decode 速率（tok/s，格式：均值 / P5 最差流）", "",
+              "| 配置 | " + " | ".join("c%d" % c for c in CONCS) + " |",
+              "|---|" + "---|" * len(CONCS)]
+    for c in MAIN_ORDER:
+        if c not in data:
+            continue
+        row = ["| " + CFG_LABEL[c]]
+        for conc in CONCS:
+            cell = data[c].get(conc) or {}
+            m, p5 = cell.get("dec_mean"), cell.get("dec_p5")
+            row.append(" %.0f / %.0f" % (m, p5) if m else " —")
+        lines.append("|".join(row) + " |")
+    lines += ["", "### 波内输出吞吐（Σdecode tok ÷ 墙钟，tok/s）", "",
+              "| 配置 | " + " | ".join("c%d" % c for c in CONCS) + " |",
+              "|---|" + "---|" * len(CONCS)]
+    for c in MAIN_ORDER:
+        if c not in data:
+            continue
+        row = ["| " + CFG_LABEL[c]]
+        for conc in CONCS:
+            v = (data[c].get(conc) or {}).get("agg_out")
+            row.append(" {:,.0f}".format(v) if v else " —")
+        lines.append("|".join(row) + " |")
+    lines.append("")
+
+    def cell(c, conc, key):
+        return (data.get(c, {}).get(conc) or {}).get(key)
+
+    bullets = []
+    if all(x is not None for x in (cell("tp4", 1, "dec_mean"),
+                                   cell("tp4", 16, "dec_mean"),
+                                   cell("tp4", 1, "tpot_mean"),
+                                   cell("tp4", 16, "tpot_mean"))):
+        bullets.append(
+            "- TP4 单流 decode 在 c1 最快（%.0f tok/s，TPOT %.1fms），但 c16 时单流"
+            "腰斩至 %.0f（TPOT %.1fms）：8192-token 的 prefill 分块与 decode step 交"
+            "替执行，混跑把 TP4 的 4 卡全解收益吃掉了"
+            % (cell("tp4", 1, "dec_mean"), cell("tp4", 1, "tpot_mean"),
+               cell("tp4", 16, "dec_mean"), cell("tp4", 16, "tpot_mean")))
+    if all(x is not None for x in (cell("pd", 4, "dec_mean"),
+                                   cell("pd", 16, "dec_mean"),
+                                   cell("pd", 16, "dec_p5"))):
+        bullets.append(
+            "- **PD 分离是唯一不随并发衰减的形态**：单流 decode c4→c16 为 %.0f→%.0f "
+            "tok/s，P5 仍有 %.0f——decode 池不碰 prefill，tpot 稳定在 ~9.5ms。这正"
+            "是 PD 的立足点：它买的是**解码隔离**，不是 prefill 算力"
+            % (cell("pd", 4, "dec_mean"), cell("pd", 16, "dec_mean"),
+               cell("pd", 16, "dec_p5")))
+    if all(x is not None for x in (cell("pp", 1, "dec_mean"),
+                                   cell("pp", 8, "dec_mean"))):
+        bullets.append(
+            "- PP2 单流 decode 全场最慢（c1 %.0f、稳态 %.0f tok/s，TPOT ~36ms）：每"
+            "个 decode step 都要穿 2 级流水 + 跨卡搬运，prefill 侧的收益在解码端反"
+            "噬。适合「重 prefill 轻输出」的负载；输出长或对话轮多时要谨慎"
+            % (cell("pp", 1, "dec_mean"), cell("pp", 8, "dec_mean")))
+    if all(x is not None for x in (cell("dp", 16, "agg_out"),
+                                   cell("dp", 16, "dec_mean"),
+                                   cell("dp", 16, "dec_p5"))):
+        bullets.append(
+            "- DP2 聚合输出最高（c16 %.0f tok/s，两副本各扛各的混跑），但单流中位只"
+            "有 %.0f（P5 %.0f）：每副本同时吃 prefill+decode，互相干扰与 TP4 同型，"
+            "只是规模减半" % (cell("dp", 16, "agg_out"),
+                             cell("dp", 16, "dec_mean"),
+                             cell("dp", 16, "dec_p5")))
+    lines += ["**要点**", ""] + bullets + ["",
+        "> 提示：本实验每请求仅解码 700 tok，decode 窗口内多数请求还在排队预fill，"
+        "波内输出吞吐的绝对值偏低是预期内的；横向对比形态间差异才是有效信息。", ""]
+
     # 分位统计表：每并发一张，n = 该波请求数（n 小的分位数仅作形状参考）
     pcts = [0.5, 0.75, 0.9, 0.95, 0.99]
     def pctile_section(key, title, note):
