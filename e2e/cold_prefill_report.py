@@ -18,6 +18,9 @@ MAIN_ORDER = ["tp4", "pp", "dp", "pd"]   # 正文只对比 4 卡形态（TP2 已
 EXTRA_ORDER = ["g3"]                      # g3 作附录参考（2 卡 + 缓存形态）
 CFG_ORDER = MAIN_ORDER + EXTRA_ORDER
 CONCS = [1, 4, 8, 16]
+COLORS = {"tp2": "#8a94a3", "tp4": "#2f6fed", "pp": "#8e44ad",
+          "dp": "#27ae60", "pd": "#e05c2a", "g3": "#d81b60"}
+series_payload = [None]
 
 def pct(vals, q):
     if not vals:
@@ -73,8 +76,7 @@ def svg_bars(data, key, title, unit, fmt, fname):
     iw, ih = W - m["l"] - m["r"], H - m["t"] - m["b"]
     hi = max((data[c][k][key] or 0) for c in cfgs for k in CONCS
              if k in data[c] and data[c][k][key]) * 1.12
-    colors = {"tp2": "#8a94a3", "tp4": "#2f6fed", "pp": "#8e44ad",
-              "dp": "#27ae60", "pd": "#e05c2a", "g3": "#d81b60"}
+    colors = COLORS
     gw = iw / len(CONCS)
     bw = (gw - 24) / max(len(cfgs), 1)
     x = [m["l"]]
@@ -120,6 +122,82 @@ def svg_bars(data, key, title, unit, fmt, fname):
            '</svg>' % (W, H, W, H, m["l"], title, "".join(ticks),
                        "".join(body), xl, "".join(lg)))
     Path(fname).write_text(svg, encoding="utf-8")
+
+def svg_lines(fname, title, series, yfmt, legend_note):
+    """折线图：x=并发。series: [(cfg, fn(data,conc), style)] style=solid|dash。"""
+    W, H, m = 860, 400, {"l": 78, "r": 52, "t": 66, "b": 44}
+    data = series_payload[0]
+    iw, ih = W - m["l"] - m["r"], H - m["t"] - m["b"]
+    xat = lambda i: m["l"] + 40 + i * (iw - 80) / max(len(CONCS) - 1, 1)
+    pts_all = []
+    for c, fn, _st in series:
+        for i, k in enumerate(CONCS):
+            v = fn(data.get(c, {}).get(k))
+            if v is not None:
+                pts_all.append((i, v))
+    hi = max(v for _i, v in pts_all) * 1.18 if pts_all else 1.0
+    yat = lambda v: H - m["b"] - ih * v / hi
+    ticks = []
+    for i in range(5):
+        v = hi * i / 4
+        y = yat(v)
+        ticks.append('<line x1="%d" x2="%d" y1="%.1f" y2="%.1f" stroke="#e8edf3"/>'
+                     '<text x="%d" y="%.1f" font-size="11" text-anchor="end" '
+                     'fill="#6a737d">%s</text>'
+                     % (m["l"], W - m["r"], y, y, m["l"] - 6, y + 4, yfmt(v)))
+    body = []
+    label_slots = [[]]
+    for c, fn, st in series:
+        col = COLORS[c]
+        pts = [(xat(i), fn(data.get(c, {}).get(k))) for i, k in enumerate(CONCS)]
+        pts = [(x, v) for x, v in pts if v is not None]
+        if not pts:
+            continue
+        body.append('<polyline fill="none" stroke="%s" stroke-width="%s" %s'
+                    'points="%s"/>' % (
+                        col, "2.5" if st == "solid" else "1.6",
+                        'stroke-dasharray="5 4" opacity="0.6"'
+                        if st == "dash" else "",
+                        " ".join("%.1f,%.1f" % (x, yat(v)) for x, v in pts)))
+        n = len(pts)
+        placed = label_slots[0]
+        for j, (x, v) in enumerate(pts):
+            last = j == n - 1
+            if st == "dash" and n > 2 and not (j == 0 or last):
+                continue  # 虚线只标端点，避免糊
+            body.append('<circle cx="%.1f" cy="%.1f" r="2.6" fill="%s"/>' % (x, yat(v), col))
+            ly = yat(v) + (-7 if (last or j == 0) else 14)
+            if any(abs(ly - py) < 9 and abs(x - px) < 14 for px, py in placed):
+                continue  # 与已放置标签重叠则跳过（点本身仍可见）
+            placed.append((x, ly))
+            body.append('<text x="%.1f" y="%.1f" font-size="10.5" text-anchor="%s" '
+                        'fill="#333">%s</text>'
+                        % (x + (5 if last else 0), ly,
+                           "start" if last else "middle", yfmt(v)))
+    xl = "".join('<text x="%.1f" y="%d" font-size="12" text-anchor="middle" '
+                 'fill="#57606a">c%d</text>' % (xat(i), H - m["b"] + 20, k)
+                 for i, k in enumerate(CONCS))
+    lg, lx = [], m["l"]
+    seen = []
+    for c, _fn, _st in series:
+        if c not in seen:
+            seen.append(c)
+    for c in seen:
+        name = CFG_LABEL[c].split("（")[0]
+        est = sum(2 if ord(ch) > 0x2E7F else 1 for ch in name) * 7
+        lg.append('<rect x="%d" y="38" width="12" height="12" fill="%s"/>'
+                  '<text x="%d" y="48" font-size="12" fill="#333">%s</text>'
+                  % (lx, COLORS[c], lx + 16, name))
+        lx += 16 + est + 26
+    lg.append('<text x="%d" y="48" font-size="12" fill="#6a737d">%s</text>'
+              % (lx, legend_note))
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
+           'font-family="system-ui"><rect width="%d" height="%d" fill="#fff"/>'
+           '<text x="%d" y="22" font-size="14" font-weight="600">%s</text>%s%s%s%s'
+           '</svg>' % (W, H, W, H, m["l"], title, "".join(ticks),
+                       "".join(body), xl, "".join(lg)))
+    Path(fname).write_text(svg, encoding="utf-8")
+
 
 def main():
     data = load()
@@ -185,7 +263,23 @@ def main():
             m, p5 = cell.get("dec_mean"), cell.get("dec_p5")
             row.append(" %.0f / %.0f" % (m, p5) if m else " —")
         lines.append("|".join(row) + " |")
-    lines += ["", "### 波内输出吞吐（Σdecode tok ÷ 墙钟，tok/s）", "",
+    def dec_mean(d, c):
+        return (d or {}).get("dec_mean")
+
+    def dec_p5(d, c):
+        return (d or {}).get("dec_p5")
+
+    series_payload[0] = data
+    svg_lines("report_cold_decode.svg",
+              "单流 decode 速率（tok/s，越高越好）",
+              [(c, lambda d, c=c: d and d.get("dec_mean"), "solid")
+               for c in MAIN_ORDER]
+              + [(c, lambda d, c=c: d and d.get("dec_p5"), "dash")
+                 for c in MAIN_ORDER],
+              lambda v: "{:,.0f}".format(v), "（实线均值，虚线 P5 最差流）")
+    lines += ["",
+              "![单流 decode 速率](report_cold_decode.svg)", "",
+              "### 波内输出吞吐（Σdecode tok ÷ 墙钟，tok/s）", "",
               "| 配置 | " + " | ".join("c%d" % c for c in CONCS) + " |",
               "|---|" + "---|" * len(CONCS)]
     for c in MAIN_ORDER:
@@ -267,9 +361,25 @@ def main():
         "ttfts", "TTFT 分位统计（秒）",
         "冷 prefill 的排队效应直接体现在分位间距上：n 为该并发下成功请求数，"
         "n=1 时各分位同值。")
+    def lat_q(q):
+        def f(d):
+            v = (d or {}).get("lats")
+            return pct(v, q) if v else None
+        return f
+
+    svg_lines("report_cold_latency.svg",
+              "单请求完成时间（秒，越低越好）",
+              [(c, lat_q(0.5), "solid") for c in MAIN_ORDER]
+              + [(c, lat_q(0.95), "dash") for c in MAIN_ORDER],
+              lambda v: "{:,.0f}".format(v / 1000.0),
+              "（实线 P50，虚线 P95）")
     lines += pctile_section(
         "lats", "单请求完成时间分位统计（秒）",
         "prefill + 700 tok 解码的端到端单请求耗时。")
+    idx = next(i for i, ln in enumerate(lines)
+               if ln.startswith("## 单请求完成时间分位统计"))
+    lines.insert(idx + 3, "![单请求完成时间](report_cold_latency.svg)")
+    lines.insert(idx + 4, "")
 
     # 附录：非 4 卡形态参考（g3 = TP2 + L2/SSD 缓存）
     extra = [c for c in EXTRA_ORDER if c in data]
