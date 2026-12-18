@@ -69,7 +69,7 @@ def load():
         }
     return out
 
-def svg_bars(data, key, title, unit, fmt, fname):
+def svg_bars(data, key, title, unit, fmt, fname, ylab, xlab):
     """分组柱状图：x=并发，组=配置。"""
     W, H, m = 860, 400, {"l": 78, "r": 14, "t": 66, "b": 44}
     cfgs = [c for c in MAIN_ORDER if c in data]
@@ -116,14 +116,20 @@ def svg_bars(data, key, title, unit, fmt, fname):
                   '<text x="%d" y="48" font-size="12" fill="#333">%s</text>'
                   % (lx, colors[c], lx + 16, name))
         lx += 16 + est + 26
+    cy = (m["t"] + H - m["b"]) / 2
+    axes = ('<text transform="rotate(-90 15 %.1f)" x="15" y="%.1f" '
+            'font-size="12" fill="#57606a" text-anchor="middle">%s</text>'
+            '<text x="%.1f" y="%d" font-size="12" fill="#57606a" '
+            'text-anchor="middle">%s</text>'
+            % (cy, cy, ylab, (m["l"] + W - m["r"]) / 2.0, H - 6, xlab))
     svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
            'font-family="system-ui"><rect width="%d" height="%d" fill="#fff"/>'
-           '<text x="%d" y="22" font-size="14" font-weight="600">%s</text>%s%s%s%s'
+           '<text x="%d" y="22" font-size="14" font-weight="600">%s</text>%s%s%s%s%s'
            '</svg>' % (W, H, W, H, m["l"], title, "".join(ticks),
-                       "".join(body), xl, "".join(lg)))
+                       "".join(body), xl, "".join(lg), axes))
     Path(fname).write_text(svg, encoding="utf-8")
 
-def svg_lines(fname, title, series, yfmt, legend_note):
+def svg_lines(fname, title, series, yfmt, legend_note, ylab, xlab):
     """折线图：x=并发。series: [(cfg, fn(data,conc), style)] style=solid|dash。"""
     W, H, m = 860, 400, {"l": 78, "r": 52, "t": 66, "b": 44}
     data = series_payload[0]
@@ -191,11 +197,17 @@ def svg_lines(fname, title, series, yfmt, legend_note):
         lx += 16 + est + 26
     lg.append('<text x="%d" y="48" font-size="12" fill="#6a737d">%s</text>'
               % (lx, legend_note))
+    cy = (m["t"] + H - m["b"]) / 2
+    axes = ('<text transform="rotate(-90 15 %.1f)" x="15" y="%.1f" '
+            'font-size="12" fill="#57606a" text-anchor="middle">%s</text>'
+            '<text x="%.1f" y="%d" font-size="12" fill="#57606a" '
+            'text-anchor="middle">%s</text>'
+            % (cy, cy, ylab, (m["l"] + W - m["r"]) / 2.0, H - 6, xlab))
     svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
            'font-family="system-ui"><rect width="%d" height="%d" fill="#fff"/>'
-           '<text x="%d" y="22" font-size="14" font-weight="600">%s</text>%s%s%s%s'
+           '<text x="%d" y="22" font-size="14" font-weight="600">%s</text>%s%s%s%s%s'
            '</svg>' % (W, H, W, H, m["l"], title, "".join(ticks),
-                       "".join(body), xl, "".join(lg)))
+                       "".join(body), xl, "".join(lg), axes))
     Path(fname).write_text(svg, encoding="utf-8")
 
 
@@ -206,11 +218,13 @@ def main():
         return 1
     svg_bars(data, "prefill_agg",
              "冷 prefill 聚合吞吐（Σprompt ÷ 最慢 TTFT，tok/s）",
-             "", lambda v: "{:,.0f}".format(v), "report_cold_prefill_throughput.svg")
+             "", lambda v: "{:,.0f}".format(v),
+             "report_cold_prefill_throughput.svg",
+             "聚合 prefill 吞吐 (tok/s)", "并发（同时在飞请求数）")
     svg_bars(data, "ttft_mean",
              "冷 prefill 平均 TTFT（秒，越低越好）",
              "", lambda v: "{:,.1f}".format(v / 1000.0),
-             "report_cold_prefill_ttft.svg")
+             "report_cold_prefill_ttft.svg", "平均 TTFT (秒)", "并发（同时在飞请求数）")
     lines = ["# 冷 Prefill 对比报告（ai4090 · 2026-12-18）", "",
              "- 工作负载：prompt 56,000 tok / decode 700 tok，每请求唯一数据集行，"
              "**全部不命中**（cached=0，冷启动后测量）",
@@ -276,7 +290,8 @@ def main():
                for c in MAIN_ORDER]
               + [(c, lambda d, c=c: d and d.get("dec_p5"), "dash")
                  for c in MAIN_ORDER],
-              lambda v: "{:,.0f}".format(v), "（实线均值，虚线 P5 最差流）")
+              lambda v: "{:,.0f}".format(v), "（实线均值，虚线 P5 最差流）",
+              "单流 decode 速率 (tok/s)", "并发（同时在飞请求数）")
     lines += ["",
               "![单流 decode 速率](report_cold_decode.svg)", "",
               "### 波内输出吞吐（Σdecode tok ÷ 墙钟，tok/s）", "",
@@ -372,7 +387,7 @@ def main():
               [(c, lat_q(0.5), "solid") for c in MAIN_ORDER]
               + [(c, lat_q(0.95), "dash") for c in MAIN_ORDER],
               lambda v: "{:,.0f}".format(v / 1000.0),
-              "（实线 P50，虚线 P95）")
+              "（实线 P50，虚线 P95）", "单请求完成时间 (秒)", "并发（同时在飞请求数）")
     lines += pctile_section(
         "lats", "单请求完成时间分位统计（秒）",
         "prefill + 700 tok 解码的端到端单请求耗时。")
