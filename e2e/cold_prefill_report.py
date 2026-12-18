@@ -57,7 +57,7 @@ def load():
 
 def svg_bars(data, key, title, unit, fmt, fname):
     """分组柱状图：x=并发，组=配置。"""
-    W, H, m = 860, 380, {"l": 78, "r": 14, "t": 44, "b": 44}
+    W, H, m = 860, 400, {"l": 78, "r": 14, "t": 66, "b": 44}
     cfgs = [c for c in CFG_ORDER if c in data]
     iw, ih = W - m["l"] - m["r"], H - m["t"] - m["b"]
     hi = max((data[c][k][key] or 0) for c in cfgs for k in CONCS
@@ -94,15 +94,20 @@ def svg_bars(data, key, title, unit, fmt, fname):
                  'fill="#57606a">c%d</text>'
                  % (m["l"] + i * gw + gw / 2, H - m["b"] + 20, c)
                  for i, c in enumerate(CONCS))
-    lg = "".join('<rect x="%d" y="14" width="12" height="12" fill="%s"/>'
-                 '<text x="%d" y="24" font-size="12" fill="#333">%s</text>'
-                 % (m["l"] + i * 150, colors[c], m["l"] + 16 + i * 150,
-                    CFG_LABEL[c].split("（")[0]) for i, c in enumerate(cfgs))
+    # 图例走测量排距：标题第 1 行、图例第 2 行，CJK 宽度按 2 个西文估算
+    lg, lx = [], m["l"]
+    for c in cfgs:
+        name = CFG_LABEL[c].split("（")[0]
+        est = sum(2 if ord(ch) > 0x2E7F else 1 for ch in name) * 7
+        lg.append('<rect x="%d" y="38" width="12" height="12" fill="%s"/>'
+                  '<text x="%d" y="48" font-size="12" fill="#333">%s</text>'
+                  % (lx, colors[c], lx + 16, name))
+        lx += 16 + est + 26
     svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
            'font-family="system-ui"><rect width="%d" height="%d" fill="#fff"/>'
-           '<text x="%d" y="30" font-size="14" font-weight="600">%s</text>%s%s%s%s'
+           '<text x="%d" y="22" font-size="14" font-weight="600">%s</text>%s%s%s%s'
            '</svg>' % (W, H, W, H, m["l"], title, "".join(ticks),
-                       "".join(body), xl, lg))
+                       "".join(body), xl, "".join(lg)))
     Path(fname).write_text(svg, encoding="utf-8")
 
 def main():
